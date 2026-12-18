@@ -1,9 +1,9 @@
-import LeanMachine.Concurrent
+import LeanMachine.Prim
 
 /-!
 # The core instruction set
 
-A small pure language with closures, constructors and task-owned references
+A small language with closures, constructors, references and cooperative threads
 (spec sections 2, 3 and 5), given as a task language for the concurrent layer.
 
 Every operand is checked: anything that does not fit is a `CoreTrap`, never an
@@ -12,182 +12,83 @@ assumption.
 
 namespace LeanMachine.Core
 
-abbrev FnId := Nat
-
-/-- A variable is a de Bruijn index: `0` is the most recent binding. -/
-abbrev Var := Nat
-
-/-- The fixed-width unsigned integer types. `usize` is taken to have 64 bits. -/
-inductive IntTy where
-  | u8 | u16 | u32 | u64 | usize
-  deriving Repr, DecidableEq
-
-def IntTy.bits : IntTy → Nat
-  | .u8 => 8 | .u16 => 16 | .u32 => 32 | .u64 | .usize => 64
-
-/-- Plain data: a value that names no reference, promise or task. Used as memo keys. -/
-inductive Data where
-  | nat (n : Nat)
-  | uint (ty : IntTy) (n : Nat)
-  | ctor (tag : Nat) (fields : List Data)
-  | clo (fn : FnId) (args : List Data)
-  | erased
-  | str (s : String)
-  | array (xs : List Data)
-  deriving Repr
-
--- Lean cannot derive this for a type nested in `List`.
-mutual
-def Data.decEq : (a b : Data) → Decidable (a = b)
-  | .nat a, .nat b => decidable_of_iff (a = b) (by simp)
-  | .uint a m, .uint b n => decidable_of_iff (a = b ∧ m = n) (by simp)
-  | .ctor a as, .ctor b bs =>
-    have := Data.decEqList as bs
-    decidable_of_iff (a = b ∧ as = bs) (by simp)
-  | .clo a as, .clo b bs =>
-    have := Data.decEqList as bs
-    decidable_of_iff (a = b ∧ as = bs) (by simp)
-  | .erased, .erased => isTrue rfl
-  | .str a, .str b => decidable_of_iff (a = b) (by simp)
-  | .array as, .array bs =>
-    have := Data.decEqList as bs
-    decidable_of_iff (as = bs) (by simp)
-  | .nat _, .uint .. | .nat _, .ctor .. | .nat _, .clo .. | .nat _, .erased
-  | .nat _, .str _ | .nat _, .array _ | .uint .., .nat _ | .uint .., .ctor ..
-  | .uint .., .clo .. | .uint .., .erased | .uint .., .str _ | .uint .., .array _
-  | .ctor .., .nat _ | .ctor .., .uint .. | .ctor .., .clo .. | .ctor .., .erased
-  | .ctor .., .str _ | .ctor .., .array _ | .clo .., .nat _ | .clo .., .uint ..
-  | .clo .., .ctor .. | .clo .., .erased | .clo .., .str _ | .clo .., .array _
-  | .erased, .nat _ | .erased, .uint .. | .erased, .ctor .. | .erased, .clo ..
-  | .erased, .str _ | .erased, .array _ | .str _, .nat _ | .str _, .uint ..
-  | .str _, .ctor .. | .str _, .clo .. | .str _, .erased | .str _, .array _
-  | .array _, .nat _ | .array _, .uint .. | .array _, .ctor .. | .array _, .clo ..
-  | .array _, .erased | .array _, .str _ => isFalse (by simp)
-
-def Data.decEqList : (as bs : List Data) → Decidable (as = bs)
-  | [], [] => isTrue rfl
-  | a :: as, b :: bs =>
-    have := Data.decEq a b
-    have := Data.decEqList as bs
-    decidable_of_iff (a = b ∧ as = bs) (by simp)
-  | [], _ :: _ | _ :: _, [] => isFalse (by simp)
-end
-
-instance : DecidableEq Data := Data.decEq
-
-abbrev TaskId := LeanMachine.TaskId Data
-abbrev PromiseId := LeanMachine.PromiseId Data
-
-inductive Val where
-  | nat (n : Nat)
-  | uint (ty : IntTy) (n : Nat)
-  | ctor (tag : Nat) (fields : List Val)
-  /-- A function applied to fewer arguments than it takes. -/
-  | clo (fn : FnId) (args : List Val)
-  /-- The `i`-th reference created by task `owner`. -/
-  | ref (owner : TaskId) (i : Nat)
-  | promise (p : PromiseId)
-  | task (t : TaskId)
-  /-- A type or proof removed by the compiler. -/
-  | erased
-  | str (s : String)
-  | array (xs : Array Val)
+/-- A use of a binding. Bindings are numbered from the outermost, so the first
+argument of a function is `0`. `move` marks the last use: it leaves `erased`
+behind, so that the machine holds no copy of a value that is about to be updated. -/
+structure Var where
+  i : Nat
+  move : Bool := false
   deriving Repr, BEq, Inhabited
 
-def Val.unit : Val := .ctor 0 []
+instance : OfNat Var n := ⟨{ i := n }⟩
 
-/-- The value as plain data, if it is. -/
-def Val.toData? : Val → Option Data
-  | .nat n => some (.nat n)
-  | .uint ty n => some (.uint ty n)
-  | .ctor tag fs => (fs.mapM Val.toData?).map (.ctor tag)
-  | .clo fn args => (args.mapM Val.toData?).map (.clo fn)
-  | .erased => some .erased
-  | .str s => some (.str s)
-  | .array ⟨xs⟩ => (xs.mapM Val.toData?).map .array
-  | .ref .. | .promise _ | .task _ => none
-
-def Data.toVal : Data → Val
-  | .nat n => .nat n
-  | .uint ty n => .uint ty n
-  | .ctor tag fs => .ctor tag (fs.map Data.toVal)
-  | .clo fn args => .clo fn (args.map Data.toVal)
-  | .erased => .erased
-  | .str s => .str s
-  | .array xs => .array (xs.map Data.toVal).toArray
-
-/-- A comparison result: Lean represents `Bool` as a byte. -/
-def Val.bool (b : Bool) : Val := .uint .u8 b.toNat
-
-inductive BinOp where
-  | add | sub | mul | div | mod | pow | gcd | land | lor | xor | shl | shr
-  deriving Repr, BEq
-
-inductive Cmp where
-  | eq | lt | le
-  deriving Repr, BEq
-
-/-- Operations on plain values. Each is defined by the Lean function it implements;
-`Prim.eval` gives the meanings. -/
-inductive Prim where
-  | natBin (op : BinOp) | natCmp (op : Cmp) | natLog2 | natPred
-  | uintBin (ty : IntTy) (op : BinOp) | uintCmp (ty : IntTy) (op : Cmp)
-  | uintNot (ty : IntTy) | uintNeg (ty : IntTy) | uintLog2 (ty : IntTy)
-  | uintOfNat (ty : IntTy) | uintToNat (ty : IntTy)
-  /-- Convert between widths, dropping the high bits if need be. -/
-  | uintCast (src dst : IntTy)
-  | boolAnd | boolOr
-  /-- The number of bits in `usize`, given the unit value. -/
-  | platformBits
-  /-- Return the last argument: for operations that only matter to Lean's runtime. -/
-  | last (arity : Nat)
+/-- Operations on a task's own state. -/
+inductive Sys where
+  | mkRef | getRef | setRef
+  /-- Read a reference and leave `erased` in it, until it is set again. -/
+  | takeRef
+  | swapRef
+  /-- Suspend a closure, to be applied to the unit value when first needed. -/
+  | mkThunk
+  | thunkPure
+  /-- A number that identifies an object, standing in for its address. -/
+  | addr
+  /-- A Lean task that applies a closure to the unit value. -/
+  | threadSpawn
+  | threadPure
+  /-- Given a function and a task, a task that applies the function to its result. -/
+  | threadMap
+  /-- The same for a function that returns a task, which is waited for in turn. -/
+  | threadBind
+  /-- The same two for functions that are `IO` actions, which take one more argument. -/
+  | threadMapIO | threadBindIO
+  /-- Whether a task has finished: 2 if so, else 0. -/
+  | threadState
+  | newCell
+  /-- Resolve a promise with `some` of a value. Later resolutions are ignored, as in Lean. -/
+  | resolveCell
+  /-- Write a message. -/
+  | output
   /-- Report a panic: given the default value and the message, continue with the default. -/
   | panic
-  | strOfList | strAppend | strPush | strLength | strByteSize | strEq | strLt | strHash
-  | strGet | strGet? | strNext | strPrev | strAtEnd | strSet | strExtract | strIsValidPos
-  /-- The variants that Lean calls only with a proof that the position is in range. -/
-  | strGetFast | strNextFast | strExtractFast | strGetByte (ty : Option IntTy)
-  /-- Whether two ranges of bytes are equal. -/
-  | strMemEq
-  | strOfUSize
-  | arrOfList | arrToList | arrEmpty | arrReplicate | arrSize | arrUSize | arrPush | arrPop
-  /-- Read with a default for an index out of range. -/
-  | arrGetD
-  /-- Write and swap, doing nothing if an index is out of range. -/
-  | arrSetD | arrSwapD
-  /-- The variants that Lean calls only with a proof that the index is in range. -/
-  | arrGet (ty : Option IntTy) | arrSet (ty : Option IntTy) | arrSwap
+  | initializing
+  | endInit
   deriving Repr, BEq
 
 inductive Expr where
-  | lit (n : Nat)
-  /-- A fixed-width literal, reduced to its width. -/
-  | uint (ty : IntTy) (n : Nat)
-  | str (s : String)
-  | erased
-  | ctor (tag : Nat) (xs : List Var)
+  /-- A constant that takes no computation. -/
+  | lit (v : Val)
+  | ctor (tag : Nat) (xs : Array Var) (scalars : Nat := 0)
   | proj (i : Nat) (x : Var)
-  /-- A copy of a constructor with field `i` replaced. -/
-  | setField (x : Var) (i : Nat) (y : Var)
-  /-- A copy of a constructor with another tag. -/
-  | setTag (x : Var) (tag : Nat)
-  | prim (p : Prim) (xs : List Var)
+  /-- Read a scalar field: a fixed-width value, `offset` bytes after word `word`. Words
+  are counted from the start of the constructor, so the first follow its ordinary fields. -/
+  | getScalar (ty : IntTy) (word offset : Nat) (x : Var)
+  | getFloat (word offset : Nat) (x : Var)
+  | prim (p : Prim) (xs : Array Var)
+  /-- Read an array element, with a default for an index out of range. -/
+  | arrGetD (d xs i : Var)
   /-- Check that a value has the given fixed-width type. -/
   | unbox (ty : IntTy) (x : Var)
   /-- Full application: the argument count must match. -/
-  | fap (f : FnId) (xs : List Var)
+  | fap (f : FnId) (xs : Array Var)
   /-- Make a closure. -/
-  | pap (f : FnId) (xs : List Var)
+  | pap (f : FnId) (xs : Array Var)
   /-- Apply a closure. -/
-  | ap (x : Var) (ys : List Var)
-  | mkRef (x : Var)
-  | getRef (r : Var)
-  | setRef (r x : Var)
-  /-- Start a task that applies a closure to the unit value. -/
+  | ap (x : Var) (ys : Array Var)
+  /-- The value of a function without parameters, computed once per task. -/
+  | const (f : FnId)
+  /-- Give such a function its value. -/
+  | setConst (f : FnId) (x : Var)
+  | sys (op : Sys) (xs : Array Var)
+  /-- The value of a thunk, computing it if need be. -/
+  | force (x : Var)
+  /-- Wait for a Lean task or promise, letting other threads of this task run. -/
+  | wait (x : Var)
+  /-- Start a machine task that applies a closure to the unit value. -/
   | spawn (x : Var)
   | newPromise
   | resolve (p x : Var)
-  /-- Wait for a task or a promise. -/
+  /-- Wait for a machine task or promise. -/
   | await (x : Var)
   /-- The result of applying a closure to the unit value, computed at most once in
   the whole run. The closure must be plain data: it is the memo key. -/
@@ -197,12 +98,18 @@ inductive Expr where
 inductive Body where
   | ret (x : Var)
   | bind (e : Expr) (b : Body)
+  /-- Forget a value that is not used again. -/
+  | drop (x : Nat) (b : Body)
+  /-- Replace field `i` of the constructor bound to `x`. Only this binding changes. -/
+  | setField (x : Nat) (i : Nat) (y : Var) (b : Body)
+  | setScalar (x : Nat) (word offset : Nat) (y : Var) (b : Body)
+  | setTag (x : Nat) (tag : Nat) (b : Body)
   /-- Declare a join point of `arity` parameters, with body `jp`, for use in `b`. -/
   | join (arity : Nat) (jp b : Body)
   /-- Continue at a join point: `0` is the most recent. -/
-  | jmp (j : Nat) (ys : List Var)
+  | jmp (j : Nat) (ys : Array Var)
   /-- Branch on a constructor tag or fixed-width value: the first alternative with that tag, else the default. -/
-  | case (x : Var) (alts : List (Nat × Body)) (default : Option Body)
+  | case (x : Nat) (alts : List (Nat × Body)) (default : Option Body)
   | unreachable
   /-- Something the machine does not support, by name. -/
   | missing (name : String)
@@ -213,369 +120,486 @@ structure Fn where
   body : Body
   deriving Repr, Inhabited
 
-abbrev Program := List Fn
+abbrev Program := Array Fn
 
-inductive CoreTrap where
-  | unboundVar | unknownFn | arityMismatch
-  | notNat | notCtor | notClosure | notRef | notPromise | notAwaitable | notData
-  | fieldOutOfRange | noAlternative | unreachable
-  /-- A task used a reference created by another task. -/
-  | foreignRef
-  | danglingRef
-  | unknownJoin
-  | notUInt
-  | primArity
-  | notArray
-  | notString
-  /-- A `u32` that is not a Unicode scalar value. -/
-  | notChar
-  /-- An index or position out of range, where Lean relies on a proof that it isn't. -/
-  | outOfRange
-  | missing (name : String)
-  deriving Repr, BEq
-
-/-- A join point in scope: the bindings and join points where it was declared. -/
-inductive JoinPoint where
-  | mk (env : List Val) (arity : Nat) (body : Body) (joins : List JoinPoint)
+/-- A join point in scope: how many bindings there were where it was declared. -/
+structure JoinPoint where
+  depth : Nat
+  arity : Nat
+  body : Body
   deriving Repr, Inhabited
 
 inductive Frame where
   /-- Bind the returned value and continue. -/
-  | bind (env : List Val) (joins : List JoinPoint) (b : Body)
+  | bind (env : Array Val) (joins : List JoinPoint) (b : Body)
   /-- Apply the returned closure to leftover arguments. -/
-  | app (args : List Val)
+  | app (args : Array Val)
+  /-- Apply a closure to the returned value. -/
+  | applyTo (f : Val)
+  /-- Keep the returned value as that of constant `f`. -/
+  | const (f : FnId)
+  /-- Keep the returned value as that of thunk `i`. -/
+  | thunk (i : Nat)
+  /-- Wait for the returned Lean task. -/
+  | wait
+  /-- The end of a thread: the returned value is the result of cell `i`. -/
+  | finish (i : Nat)
   deriving Repr, Inhabited
 
 inductive Control where
-  | run (env : List Val) (joins : List JoinPoint) (b : Body)
+  | run (env : Array Val) (joins : List JoinPoint) (b : Body)
   | ret (v : Val)
-  | apply (f : Val) (args : List Val)
+  | apply (f : Val) (args : Array Val)
   deriving Repr, Inhabited
 
-structure Cfg where
-  control : Control
-  stack : List Frame := []
-  /-- The contents of this task's references. Other tasks may hold a `Val.ref` naming
-  one of them, but have no way to reach its contents. -/
-  refs : List Val := []
+inductive Cell where
+  | done (v : Val)
+  /-- Waiting, with the threads to continue when there is a value, latest first. -/
+  | pending (waiters : List (List Frame))
+  deriving Repr, Inhabited
+
+inductive Thunk where
+  | done (v : Val)
+  | suspended (f : Val)
+  deriving Repr, Inhabited
+
+/-- The state of a machine task. Other tasks may hold values that name a reference,
+thunk or cell, but have no way to reach its contents. -/
+structure Heap where
+  refs : Array Val := #[]
+  thunks : Array Thunk := #[]
+  cells : Array Cell := #[]
+  consts : Array (Option Val) := #[]
+  /-- Threads that can run, as a queue: take from `ready`, then from `later` reversed. -/
+  ready : List (Val × List Frame) := []
+  later : List (Val × List Frame) := []
+  /-- The result of the task itself, kept while its other threads finish. -/
+  result : Option Val := none
+  output : Array String := #[]
+  initialized : Bool := false
   /-- How many children this task has started. -/
   kids : Nat := 0
   /-- How many promises this task has created. -/
   proms : Nat := 0
   deriving Repr, Inhabited
 
+structure Cfg where
+  control : Control
+  stack : List Frame := []
+  /-- The last allocation number used. -/
+  ids : Nat := 0
+  heap : Heap := {}
+  deriving Repr, Inhabited
+
 abbrev Act := Action Cfg Val CoreTrap Data
 
-def lookups (env : List Val) (xs : List Var) : Option (List Val) :=
-  xs.mapM (env[·]?)
+/-! ## Reading variables -/
 
-/-- A fixed-width value, wrapping around. -/
-def Val.ofNat (ty : IntTy) (n : Nat) : Val := .uint ty (n % 2 ^ ty.bits)
+@[inline] def read (env : Array Val) (x : Var) (k : Val → Act) : Act :=
+  if h : x.i < env.size then k env[x.i] else .trap .unboundVar
 
-def Val.char (c : Char) : Val := .uint .u32 c.toNat
+/-- The bindings after a use of `x`. -/
+@[inline] def after (env : Array Val) (x : Var) : Array Val :=
+  if x.move then env.setIfInBounds x.i .erased else env
 
-namespace Val
+def readAll (env : Array Val) (xs : Array Var) : Option (Array Val) :=
+  xs.mapM fun x => env[x.i]?
 
-/-! Each of these reads a value of one kind, and traps on any other. -/
+@[inline] def afterAll (env : Array Val) (xs : Array Var) : Array Val :=
+  xs.foldl after env
 
-def nat? : Val → Except CoreTrap Nat
-  | .nat n => .ok n
-  | _ => .error .notNat
+@[inline] def check (r : Except CoreTrap α) (k : α → Act) : Act :=
+  match r with
+  | .ok a => k a
+  | .error e => .trap e
 
-def uint? (ty : IntTy) : Val → Except CoreTrap Nat
-  | .uint ty' n => if ty' = ty then .ok n else .error .notUInt
-  | _ => .error .notUInt
-
-/-- An index, which is a `Nat` unless a fixed-width type is given. -/
-def index? : Option IntTy → Val → Except CoreTrap Nat
-  | none, v => v.nat?
-  | some ty, v => v.uint? ty
-
-def pos? (v : Val) : Except CoreTrap String.Pos.Raw := return ⟨← v.nat?⟩
-
-def char? (v : Val) : Except CoreTrap Char := do
-  let n ← v.uint? .u32
-  if n.isValidChar then return Char.ofNat n else throw .notChar
-
-def str? : Val → Except CoreTrap String
-  | .str s => .ok s
-  | _ => .error .notString
-
-def array? : Val → Except CoreTrap (Array Val)
-  | .array xs => .ok xs
-  | _ => .error .notArray
-
-def ofList : List Val → Val
-  | [] => .ctor 0 []
-  | v :: vs => .ctor 1 [v, ofList vs]
-
-def list? : Val → Except CoreTrap (List Val)
-  | .ctor 0 [] => .ok []
-  | .ctor 1 [v, vs] => return v :: (← vs.list?)
-  | _ => .error .notCtor
-
-end Val
-
-def BinOp.eval : BinOp → Nat → Nat → Nat
-  | .add => (· + ·) | .sub => (· - ·) | .mul => (· * ·) | .div => (· / ·) | .mod => (· % ·)
-  | .pow => (· ^ ·) | .gcd => Nat.gcd | .land => (· &&& ·) | .lor => (· ||| ·) | .xor => (· ^^^ ·)
-  | .shl => (· <<< ·) | .shr => (· >>> ·)
-
-/-- As on `Nat`, except that subtraction wraps around and shifts are taken modulo the width. -/
-def BinOp.evalUInt (bits : Nat) : BinOp → Nat → Nat → Nat
-  | .sub, a, b => 2 ^ bits - b + a
-  | .shl, a, b => a <<< (b % bits)
-  | .shr, a, b => a >>> (b % bits)
-  | op, a, b => op.eval a b
-
-def Cmp.eval : Cmp → Nat → Nat → Bool
-  | .eq, a, b => a = b
-  | .lt, a, b => a < b
-  | .le, a, b => a ≤ b
-
-def Prim.eval (p : Prim) (args : List Val) : Except CoreTrap Val :=
-  match args with
-  | [x] =>
-    match p with
-    | .natLog2 => return .nat (← x.nat?).log2
-    | .natPred => return .nat (← x.nat?).pred
-    | .uintNot ty => return .ofNat ty (2 ^ ty.bits - 1 - (← x.uint? ty))
-    | .uintNeg ty => return .ofNat ty (2 ^ ty.bits - (← x.uint? ty))
-    | .uintLog2 ty => return .ofNat ty (← x.uint? ty).log2
-    | .uintOfNat ty => return .ofNat ty (← x.nat?)
-    | .uintToNat ty => return .nat (← x.uint? ty)
-    | .uintCast src dst => return .ofNat dst (← x.uint? src)
-    | .platformBits => return .nat IntTy.usize.bits
-    | .last 1 => return x
-    | .strOfList => return .str (.ofList (← (← x.list?).mapM Val.char?))
-    | .strLength => return .nat (← x.str?).length
-    | .strByteSize => return .nat (← x.str?).utf8ByteSize
-    | .strHash => return .uint .u64 (← x.str?).hash.toNat
-    | .strOfUSize => return .str (Nat.repr (← x.uint? .usize))
-    | .arrOfList => return .array (← x.list?).toArray
-    | .arrToList => return .ofList (← x.array?).toList
-    -- The argument is only a hint of how large the array will get.
-    | .arrEmpty => do let _ ← x.nat?; return .array #[]
-    | .arrSize => return .nat (← x.array?).size
-    | .arrUSize => return .ofNat .usize (← x.array?).size
-    | .arrPop => return .array (← x.array?).pop
-    | _ => throw .primArity
-  | [x, y] =>
-    match p with
-    | .natBin op => return .nat (op.eval (← x.nat?) (← y.nat?))
-    | .natCmp op => return .bool (op.eval (← x.nat?) (← y.nat?))
-    | .uintBin ty op => return .ofNat ty (op.evalUInt ty.bits (← x.uint? ty) (← y.uint? ty))
-    | .uintCmp ty op => return .bool (op.eval (← x.uint? ty) (← y.uint? ty))
-    | .boolAnd => return .bool ((← x.uint? .u8) != 0 && (← y.uint? .u8) != 0)
-    | .boolOr => return .bool ((← x.uint? .u8) != 0 || (← y.uint? .u8) != 0)
-    | .last 2 => return y
-    | .panic => do let _ ← y.str?; return x
-    | .strAppend => return .str ((← x.str?) ++ (← y.str?))
-    | .strPush => return .str ((← x.str?).push (← y.char?))
-    | .strEq => return .bool ((← x.str?) == (← y.str?))
-    | .strLt => return .bool (decide ((← x.str?) < (← y.str?)))
-    | .strGet => return .char ((← y.pos?).get (← x.str?))
-    | .strGet? =>
-      return match (← y.pos?).get? (← x.str?) with
-        | none => .ctor 0 []
-        | some c => .ctor 1 [.char c]
-    | .strNext => return .nat ((← y.pos?).next (← x.str?)).byteIdx
-    | .strPrev => return .nat ((← y.pos?).prev (← x.str?)).byteIdx
-    | .strAtEnd => return .bool ((← y.pos?).atEnd (← x.str?))
-    | .strIsValidPos => return .bool ((← y.pos?).isValid (← x.str?))
-    | .strGetFast => do
-      let s ← x.str?; let p ← y.pos?
-      if p.atEnd s then throw .outOfRange else return .char (p.get s)
-    | .strNextFast => do
-      let s ← x.str?; let p ← y.pos?
-      if p.atEnd s then throw .outOfRange else return .nat (p.next s).byteIdx
-    | .strGetByte ty => do
-      match (← x.str?).toUTF8[← y.index? ty]? with
-      | some b => return .uint .u8 b.toNat
-      | none => throw .outOfRange
-    | .arrReplicate => return .array (.replicate (← x.nat?) y)
-    | .arrPush => return .array ((← x.array?).push y)
-    | .arrGet ty => do
-      match (← x.array?)[← y.index? ty]? with
-      | some v => return v
-      | none => throw .outOfRange
-    | _ => throw .primArity
-  | [x, y, z] =>
-    match p with
-    | .strSet => return .str ((← y.pos?).set (← x.str?) (← z.char?))
-    | .strExtract => return .str ((← y.pos?).extract (← x.str?) (← z.pos?))
-    | .strExtractFast => do
-      let s ← x.str?; let b ← y.pos?; let e ← z.pos?
-      if b.isValid s && e.isValid s then return .str (b.extract s e) else throw .outOfRange
-    | .arrGetD => return (← y.array?)[← z.nat?]?.getD x
-    | .arrSetD => return .array ((← x.array?).setIfInBounds (← y.nat?) z)
-    | .arrSwapD => return .array ((← x.array?).swapIfInBounds (← y.nat?) (← z.nat?))
-    | .arrSet ty => do
-      let xs ← x.array?; let i ← y.index? ty
-      if i < xs.size then return .array (xs.setIfInBounds i z) else throw .outOfRange
-    | .arrSwap => do
-      let xs ← x.array?; let i ← y.nat?; let j ← z.nat?
-      if i < xs.size ∧ j < xs.size then return .array (xs.swapIfInBounds i j) else throw .outOfRange
-    | _ => throw .primArity
-  | [x, y, i, j, n] =>
-    match p with
-    | .strMemEq => do
-      let a := (← x.str?).toUTF8; let b := (← y.str?).toUTF8
-      let i ← i.nat?; let j ← j.nat?; let n ← n.nat?
-      if i + n ≤ a.size ∧ j + n ≤ b.size then
-        return .bool ((a.extract i (i + n)).data == (b.extract j (j + n)).data)
-      else throw .outOfRange
-    | _ => throw .primArity
-  | _ => throw .primArity
+/-! ## Calls -/
 
 /-- Enter `f` with exactly the arguments it expects. -/
-def enter (prog : Program) (c : Cfg) (f : FnId) (args : List Val) : Act :=
-  match prog[f]? with
-  | none => .trap .unknownFn
-  | some fn =>
-    if args.length = fn.arity then
-      -- The last argument is the most recent binding.
-      .local { c with control := .run args.reverse [] fn.body }
+@[inline] def enter (prog : Program) (f : FnId) (args : Array Val) (stack : List Frame)
+    (ids : Nat) (heap : Heap) : Act :=
+  if h : f < prog.size then
+    if args.size = prog[f].arity then
+      .local { control := .run args [] prog[f].body, stack, ids, heap }
     else .trap .arityMismatch
+  else .trap .unknownFn
 
 /-- Apply `f` to `args`; calls only once there are enough arguments. -/
-def applyClosure (prog : Program) (c : Cfg) (f : Val) (args : List Val) : Act :=
+def applyClosure (prog : Program) (f : Val) (args : Array Val) (stack : List Frame)
+    (ids : Nat) (heap : Heap) : Act :=
   match f with
   | .clo fn held =>
-    match prog[fn]? with
-    | none => .trap .unknownFn
-    | some d =>
+    if h : fn < prog.size then
+      let arity := prog[fn].arity
       let all := held ++ args
-      if all.length < d.arity then
-        .local { c with control := .ret (.clo fn all) }
+      if all.size < arity then .local { control := .ret (.clo fn all), stack, ids, heap }
+      else if all.size = arity then
+        .local { control := .run all [] prog[fn].body, stack, ids, heap }
       else
-        let rest := all.drop d.arity
-        let stack := if rest.isEmpty then c.stack else .app rest :: c.stack
-        enter prog { c with stack } fn (all.take d.arity)
+        .local { control := .run (all.extract 0 arity) [] prog[fn].body,
+                 stack := .app (all.extract arity all.size) :: stack, ids, heap }
+    else .trap .unknownFn
   | _ => .trap .notClosure
 
+/-- The stack for a call whose result is bound in `b`. A call in tail position adds no frame. -/
+@[inline] def pushBind (env : Array Val) (joins : List JoinPoint) (b : Body)
+    (stack : List Frame) : List Frame :=
+  match b with
+  | .ret x => if x.i = env.size then stack else .bind env joins b :: stack
+  | _ => .bind env joins b :: stack
+
+/-! ## Scalar fields -/
+
+/-- The position of a scalar field among the scalar bytes. -/
+@[inline] def scalarAt (fields word offset : Nat) : Except CoreTrap Nat :=
+  if fields ≤ word then .ok (8 * (word - fields) + offset) else .error .fieldOutOfRange
+
+def readBytes (b : ByteArray) (offset n : Nat) : Except CoreTrap UInt64 :=
+  if offset + n ≤ b.size then
+    .ok (n.fold (fun i _ r => r ||| ((b.get! (offset + i)).toUInt64 <<< (8 * i).toUInt64)) 0)
+  else .error .fieldOutOfRange
+
+/-- Little endian. -/
+def writeBytes (b : ByteArray) (offset n : Nat) (v : UInt64) : Except CoreTrap ByteArray :=
+  if offset + n ≤ b.size then
+    .ok (n.fold (fun i _ b => b.set! (offset + i) (v >>> (8 * i).toUInt64).toUInt8) b)
+  else .error .fieldOutOfRange
+
+def zeros (n : Nat) : ByteArray := n.fold (fun _ _ b => b.push 0) (.emptyWithCapacity n)
+
+def writeScalar (b : ByteArray) (offset : Nat) : Val → Except CoreTrap ByteArray
+  | .uint ty n => writeBytes b offset ty.bytes n
+  | .float n => writeBytes b offset 8 n
+  | .float32 n => writeBytes b offset 4 n.toUInt64
+  | _ => .error .notUInt
+
+/-! ## The task's own state -/
+
+/-- The index of a reference, thunk or cell, if this task owns it. -/
+@[inline] def owned (t : TaskId) (v : Val) : Except CoreTrap Nat :=
+  match v with
+  | .ref o i | .thunk o i | .cell o i => if o = t then .ok i else .error .foreignRef
+  | _ => .error .notRef
+
+namespace Heap
+
+/-- Let a thread continue with `v` once the current one stops. -/
+@[inline] def wake (h : Heap) (v : Val) (k : List Frame) : Heap :=
+  { h with later := (v, k) :: h.later }
+
+/-- Continue thread `k` with the value of cell `i`, now or when there is one. -/
+def onCell (h : Heap) (i : Nat) (k : List Frame) : Except CoreTrap Heap :=
+  match h.cells[i]? with
+  | some (.done v) => .ok (h.wake v k)
+  | some (.pending ws) => .ok { h with cells := h.cells.setIfInBounds i (.pending (k :: ws)) }
+  | none => .error .danglingRef
+
+/-- Give cell `i` its value. -/
+def finish (h : Heap) (i : Nat) (v : Val) : Except CoreTrap Heap :=
+  match h.cells[i]? with
+  | some (.pending ws) =>
+    let h := { h with cells := h.cells.setIfInBounds i (.done v) }
+    .ok (ws.foldr (fun k h => h.wake v k) h)
+  | some (.done _) => .ok h
+  | none => .error .danglingRef
+
+@[inline] def newCell (h : Heap) (c : Cell) : Nat × Heap :=
+  (h.cells.size, { h with cells := h.cells.push c })
+
+end Heap
+
+/-- Run the next thread that can, or end the task. -/
+def dispatch (ids : Nat) (h : Heap) : Act :=
+  match h.ready with
+  | (v, stack) :: ready => .local { control := .ret v, stack, ids, heap := { h with ready } }
+  | [] =>
+    match h.later.reverse with
+    | (v, stack) :: ready =>
+      .local { control := .ret v, stack, ids, heap := { h with ready, later := [] } }
+    | [] =>
+      match h.result with
+      | some v => .finish v
+      | none => .trap .deadlock
+
+/-- An object's address is eight times its allocation number. A value that Lean
+represents as a tagged word gets an odd number. Anything else gets a new number
+each time, so it is never found equal to anything. -/
+def addrOf (v : Val) (ids : Nat) : Val × Nat :=
+  let fresh := (Val.uint .usize (8 * .ofNat (ids + 1)), ids + 1)
+  match v with
+  | .ctor tag fs _ id =>
+    if id ≠ 0 then (.uint .usize (8 * .ofNat id), ids)
+    else if fs.isEmpty then (.uint .usize (2 * .ofNat tag + 1), ids)
+    else fresh
+  | .nat n => if n < 2 ^ 63 then (.uint .usize (2 * .ofNat n + 1), ids) else fresh
+  | .uint _ n => if n < 2 ^ 63 then (.uint .usize (2 * n + 1), ids) else fresh
+  | .erased => (.uint .usize 1, ids)
+  | _ => fresh
+
+def Sys.eval (t : TaskId) (op : Sys) (args : Array Val) (ids : Nat) (h : Heap) :
+    Except CoreTrap (Val × Nat × Heap) :=
+  match op, args with
+  | .mkRef, #[v] => .ok (.ref t h.refs.size, ids, { h with refs := h.refs.push v })
+  | .getRef, #[r] => do
+    let i ← owned t r
+    if hi : i < h.refs.size then return (h.refs[i], ids, h) else throw .danglingRef
+  | .takeRef, #[r] => do
+    let i ← owned t r
+    if hi : i < h.refs.size then
+      return (h.refs[i], ids, { h with refs := h.refs.setIfInBounds i .erased })
+    else throw .danglingRef
+  | .setRef, #[r, v] => do
+    let i ← owned t r
+    if i < h.refs.size then
+      return (.unit, ids, { h with refs := h.refs.setIfInBounds i v })
+    else throw .danglingRef
+  | .swapRef, #[r, v] => do
+    let i ← owned t r
+    if hi : i < h.refs.size then
+      return (h.refs[i], ids, { h with refs := h.refs.setIfInBounds i v })
+    else throw .danglingRef
+  | .mkThunk, #[f] => .ok (.thunk t h.thunks.size, ids, { h with thunks := h.thunks.push (.suspended f) })
+  | .thunkPure, #[v] => .ok (.thunk t h.thunks.size, ids, { h with thunks := h.thunks.push (.done v) })
+  | .addr, #[v] => let (a, ids) := addrOf v ids; .ok (a, ids, h)
+  | .threadPure, #[v] =>
+    let (i, h) := h.newCell (.done v)
+    .ok (.cell t i, ids, h)
+  | .threadSpawn, #[f] =>
+    let (i, h) := h.newCell (.pending [])
+    .ok (.cell t i, ids, h.wake .unit [.applyTo f, .finish i])
+  | .threadMap, #[f, x] => do
+    let j ← owned t x
+    let (i, h) := h.newCell (.pending [])
+    return (.cell t i, ids, ← h.onCell j [.applyTo f, .finish i])
+  | .threadBind, #[f, x] => do
+    let j ← owned t x
+    let (i, h) := h.newCell (.pending [])
+    return (.cell t i, ids, ← h.onCell j [.applyTo f, .wait, .finish i])
+  | .threadMapIO, #[f, x] => do
+    let j ← owned t x
+    let (i, h) := h.newCell (.pending [])
+    return (.cell t i, ids, ← h.onCell j [.applyTo f, .app #[.unit], .finish i])
+  | .threadBindIO, #[f, x] => do
+    let j ← owned t x
+    let (i, h) := h.newCell (.pending [])
+    return (.cell t i, ids, ← h.onCell j [.applyTo f, .app #[.unit], .wait, .finish i])
+  | .threadState, #[x] => do
+    match h.cells[← owned t x]? with
+    | some (.done _) => return (.uint .u8 2, ids, h)
+    | some (.pending _) => return (.uint .u8 0, ids, h)
+    | none => throw .danglingRef
+  | .newCell, #[] =>
+    let (i, h) := h.newCell (.pending [])
+    .ok (.cell t i, ids, h)
+  | .resolveCell, #[v, x] => do
+    return (.unit, ids + 1, ← h.finish (← owned t x) (.ctor 1 #[v] .empty (ids + 1)))
+  | .output, #[s] => do return (.unit, ids, { h with output := h.output.push (← s.str?) })
+  | .panic, #[d, s] => do return (d, ids, { h with output := h.output.push (← s.str?) })
+  | .initializing, #[] => .ok (.bool !h.initialized, ids, h)
+  | .endInit, #[] => .ok (.unit, ids, { h with initialized := true })
+  | _, _ => .error .primArity
+
+/-- Wait for cell `i`, then continue with `stack`. -/
+def waitCell (i : Nat) (stack : List Frame) (ids : Nat) (h : Heap) : Act :=
+  match h.cells[i]? with
+  | some (.done v) => .local { control := .ret v, stack, ids, heap := h }
+  | some (.pending _) => check (h.onCell i stack) (dispatch ids)
+  | none => .trap .danglingRef
+
+/-! ## Steps -/
+
 /-- Evaluate `e` in `env`, binding its result in `b`. -/
-def evalExpr (prog : Program) (t : TaskId) (c : Cfg) (env : List Val)
-    (joins : List JoinPoint) (b : Body) (e : Expr) : Act :=
-  let cont (v : Val) : Cfg := { c with control := .run (v :: env) joins b }
-  let var (x : Var) (k : Val → Act) : Act :=
-    match env[x]? with
-    | some v => k v
-    | none => .trap .unboundVar
-  let vars (xs : List Var) (k : List Val → Act) : Act :=
-    match lookups env xs with
+@[inline] def evalExpr (prog : Program) (t : TaskId) (stack : List Frame) (ids : Nat) (heap : Heap)
+    (env : Array Val) (joins : List JoinPoint) (b : Body) (e : Expr) : Act :=
+  let vars (xs : Array Var) (k : Array Val → Act) : Act :=
+    match readAll env xs with
     | some vs => k vs
     | none => .trap .unboundVar
-  let callee : Cfg := { c with stack := .bind env joins b :: c.stack }
   match e with
-  | .lit n => .local (cont (.nat n))
-  | .uint ty n => .local (cont (.ofNat ty n))
-  | .str s => .local (cont (.str s))
-  | .erased => .local (cont .erased)
-  | .ctor tag xs => vars xs fun vs => .local (cont (.ctor tag vs))
-  | .proj i x => var x fun
-    | .ctor _ fs =>
-      match fs[i]? with
-      | some v => .local (cont v)
-      | none => .trap .fieldOutOfRange
+  | .lit v => .local { control := .run (env.push v) joins b, stack, ids, heap }
+  | .proj i x => read env x fun
+    | .ctor _ fs _ _ =>
+      if h : i < fs.size then
+        let v := fs[i]
+        let env := after env x
+        .local { control := .run (env.push v) joins b, stack, ids, heap }
+      else .trap .fieldOutOfRange
     | _ => .trap .notCtor
-  | .setField x i y => var x fun vx => var y fun v =>
-    match vx with
-    | .ctor tag fs =>
-      if i < fs.length then .local (cont (.ctor tag (fs.set i v))) else .trap .fieldOutOfRange
-    | _ => .trap .notCtor
-  | .setTag x tag => var x fun
-    | .ctor _ fs => .local (cont (.ctor tag fs))
-    | _ => .trap .notCtor
+  | .prim p #[x] => read env x fun vx =>
+    let env := after env x
+    check (p.eval1 vx) fun v => .local { control := .run (env.push v) joins b, stack, ids, heap }
+  | .prim p #[x, y] => read env x fun vx => read env y fun vy =>
+    let env := after (after env x) y
+    check (p.eval2 vx vy) fun v => .local { control := .run (env.push v) joins b, stack, ids, heap }
+  | .prim p #[x, y, z] => read env x fun vx => read env y fun vy => read env z fun vz =>
+    let env := after (after (after env x) y) z
+    check (p.eval3 vx vy vz) fun v =>
+      .local { control := .run (env.push v) joins b, stack, ids, heap }
   | .prim p xs => vars xs fun vs =>
-    match p.eval vs with
-    | .ok v => .local (cont v)
-    | .error e => .trap e
-  | .unbox ty x => var x fun v =>
-    match v with
-    | .uint ty' _ => if ty' = ty then .local (cont v) else .trap .notUInt
-    | _ => .trap .notUInt
-  | .fap f xs => vars xs fun vs => enter prog callee f vs
+    let env := afterAll env xs
+    check (p.eval vs) fun v => .local { control := .run (env.push v) joins b, stack, ids, heap }
+  | .fap f xs => vars xs fun vs =>
+    let env := afterAll env xs
+    enter prog f vs (pushBind env joins b stack) ids heap
+  | .const f =>
+    match heap.consts[f]? with
+    | some (some v) => .local { control := .run (env.push v) joins b, stack, ids, heap }
+    | _ => enter prog f #[] (.const f :: pushBind env joins b stack) ids heap
+  | .ctor tag xs scalars => vars xs fun vs =>
+    let env := afterAll env xs
+    let ids := ids + 1
+    let s := if scalars = 0 then .empty else zeros scalars
+    .local { control := .run (env.push (.ctor tag vs s ids)) joins b, stack, ids, heap }
+  | .getScalar ty word offset x => read env x fun
+    | .ctor _ fs s _ => check (scalarAt fs.size word offset) fun at_ =>
+      check (readBytes s at_ ty.bytes) fun n =>
+      .local { control := .run ((after env x).push (.uint ty n)) joins b, stack, ids, heap }
+    | _ => .trap .notCtor
+  | .getFloat word offset x => read env x fun
+    | .ctor _ fs s _ => check (scalarAt fs.size word offset) fun at_ =>
+      check (readBytes s at_ 8) fun n =>
+      .local { control := .run ((after env x).push (.float n)) joins b, stack, ids, heap }
+    | _ => .trap .notCtor
+  | .arrGetD d xs i => read env d fun vd => read env xs fun vxs => read env i fun vi =>
+    check vxs.array? fun a => check vi.nat? fun n =>
+      let v := a[n]?.getD vd
+      let env := after (after (after env d) xs) i
+      .local { control := .run (env.push v) joins b, stack, ids, heap }
+  | .unbox ty x => read env x fun v => check (v.uint? ty) fun _ =>
+    .local { control := .run (env.push v) joins b, stack, ids, heap }
   | .pap f xs => vars xs fun vs =>
-    match prog[f]? with
-    | none => .trap .unknownFn
-    | some d => if vs.length < d.arity then .local (cont (.clo f vs)) else .trap .arityMismatch
-  | .ap x ys => var x fun f => vars ys fun vs =>
-    .local { callee with control := .apply f vs }
-  | .mkRef x => var x fun v =>
-    .local { cont (.ref t c.refs.length) with refs := c.refs ++ [v] }
-  | .getRef r => var r fun
-    | .ref owner i =>
-      if owner = t then
-        match c.refs[i]? with
-        | some v => .local (cont v)
+    let env := afterAll env xs
+    if h : f < prog.size then
+      if vs.size < prog[f].arity then
+        .local { control := .run (env.push (.clo f vs)) joins b, stack, ids, heap }
+      else .trap .arityMismatch
+    else .trap .unknownFn
+  | .ap x ys => read env x fun f => vars ys fun vs =>
+    let env := afterAll (after env x) ys
+    applyClosure prog f vs (pushBind env joins b stack) ids heap
+  | .setConst f x => read env x fun v =>
+    let env := after env x
+    let consts := if f < heap.consts.size then heap.consts
+      else heap.consts ++ Array.replicate (f + 1 - heap.consts.size) none
+    .local { control := .run (env.push .unit) joins b, stack, ids,
+             heap := { heap with consts := consts.setIfInBounds f (some v) } }
+  | .sys op xs => vars xs fun vs =>
+    let env := afterAll env xs
+    check (op.eval t vs ids heap) fun (v, ids, heap) =>
+      .local { control := .run (env.push v) joins b, stack, ids, heap }
+  | .force x => read env x fun v =>
+    let env := after env x
+    match v with
+    | .thunk o i =>
+      if o = t then
+        match heap.thunks[i]? with
+        | some (.done v) => .local { control := .run (env.push v) joins b, stack, ids, heap }
+        | some (.suspended f) =>
+          .local { control := .apply f #[.unit],
+                   stack := .thunk i :: pushBind env joins b stack, ids, heap }
         | none => .trap .danglingRef
       else .trap .foreignRef
-    | _ => .trap .notRef
-  | .setRef r x => var r fun vr => var x fun v =>
-    match vr with
-    | .ref owner i =>
-      if owner = t then
-        if i < c.refs.length then
-          .local { cont .unit with refs := c.refs.set i v }
-        else .trap .danglingRef
-      else .trap .foreignRef
-    | _ => .trap .notRef
-  | .spawn x => var x fun f =>
-    .spawn c.kids { control := .apply f [.unit] }
-      { cont (.task (t.child c.kids)) with kids := c.kids + 1 }
+    | _ => .trap .notThunk
+  | .wait x => read env x fun v =>
+    let env := after env x
+    check (owned t v) fun i => waitCell i (pushBind env joins b stack) ids heap
+  | .spawn x => read env x fun f =>
+    .spawn heap.kids { control := .apply f #[.unit] }
+      { control := .run (env.push (.task (t.child heap.kids))) joins b, stack, ids,
+        heap := { heap with kids := heap.kids + 1 } }
   | .newPromise =>
-    .newPromise c.proms { cont (.promise (t, c.proms)) with proms := c.proms + 1 }
-  | .resolve p x => var p fun vp => var x fun v =>
+    .newPromise heap.proms
+      { control := .run (env.push (.promise (t, heap.proms))) joins b, stack, ids,
+        heap := { heap with proms := heap.proms + 1 } }
+  | .resolve p x => read env p fun vp => read env x fun v =>
     match vp with
-    | .promise p => .resolve p v (cont .unit)
+    | .promise p => .resolve p v { control := .run (env.push .unit) joins b, stack, ids, heap }
     | _ => .trap .notPromise
-  | .await x => var x fun
-    | .task u => .awaitTask u cont
-    | .promise p => .awaitPromise p cont
+  | .await x => read env x fun
+    | .task u => .awaitTask u fun v => { control := .run (env.push v) joins b, stack, ids, heap }
+    | .promise p => .awaitPromise p fun v => { control := .run (env.push v) joins b, stack, ids, heap }
     | _ => .trap .notAwaitable
-  | .memo x => var x fun f =>
+  | .memo x => read env x fun f =>
     match f.toData? with
-    | some key => .memo key cont
+    | some key => .memo key fun v => { control := .run (env.push v) joins b, stack, ids, heap }
     | none => .trap .notData
+
+def lookupAlt (tag : Nat) : List (Nat × Body) → Option Body → Option Body
+  | [], d => d
+  | (t, b) :: alts, d => if t = tag then some b else lookupAlt tag alts d
+
+/-- Continue with the returned value `v`. -/
+@[inline] def returnTo (prog : Program) (v : Val) (stack : List Frame) (ids : Nat) (heap : Heap) : Act :=
+  match stack with
+  | .bind env joins b :: stack => .local { control := .run (env.push v) joins b, stack, ids, heap }
+  | .app args :: stack => applyClosure prog v args stack ids heap
+  | .applyTo f :: stack => applyClosure prog f #[v] stack ids heap
+  | .const f :: stack =>
+    let consts := if f < heap.consts.size then heap.consts
+      else heap.consts ++ Array.replicate (f + 1 - heap.consts.size) none
+    .local { control := .ret v, stack, ids,
+             heap := { heap with consts := consts.setIfInBounds f (some v) } }
+  | .thunk i :: stack =>
+    .local { control := .ret v, stack, ids,
+             heap := { heap with thunks := heap.thunks.setIfInBounds i (.done v) } }
+  | .wait :: stack =>
+    match v with
+    | .cell _ i => waitCell i stack ids heap
+    | _ => .trap .notCell
+  | .finish i :: _ => check (heap.finish i v) (dispatch ids)
+  | [] => dispatch ids { heap with result := some v }
 
 /-- The next action of task `t` in configuration `c`. -/
 def act (prog : Program) (t : TaskId) (c : Cfg) : Act :=
-  match c.control with
-  | .ret v =>
-    match c.stack with
-    | [] => .finish v
-    | .bind env joins b :: st =>
-      .local { c with control := .run (v :: env) joins b, stack := st }
-    | .app args :: st => .local { c with control := .apply v args, stack := st }
-  | .apply f args => applyClosure prog c f args
-  | .run env joins b =>
-    match b with
-    | .ret x =>
-      match env[x]? with
-      | some v => .local { c with control := .ret v }
-      | none => .trap .unboundVar
-    | .bind e b => evalExpr prog t c env joins b e
-    | .join arity jp b =>
-      .local { c with control := .run env (.mk env arity jp joins :: joins) b }
+  match c with
+  | { control := .ret v, stack, ids, heap } => returnTo prog v stack ids heap
+  | { control := .apply f args, stack, ids, heap } => applyClosure prog f args stack ids heap
+  | { control := .run env joins body, stack, ids, heap } =>
+    match body with
+    | .bind e b => evalExpr prog t stack ids heap env joins b e
+    | .drop x b => .local { control := .run (env.setIfInBounds x .erased) joins b, stack, ids, heap }
+    | .setField x i y b => read env ⟨x, true⟩ fun vx => read env y fun v =>
+      let env := after (env.setIfInBounds x .erased) y
+      match vx with
+      | .ctor tag fs s id =>
+        if i < fs.size then
+          let env := env.setIfInBounds x (.ctor tag (fs.setIfInBounds i v) s id)
+          .local { control := .run env joins b, stack, ids, heap }
+        else .trap .fieldOutOfRange
+      | _ => .trap .notCtor
+    | .setScalar x word offset y b => read env ⟨x, true⟩ fun vx => read env y fun v =>
+      let env := after (env.setIfInBounds x .erased) y
+      match vx with
+      | .ctor tag fs s id => check (scalarAt fs.size word offset) fun at_ =>
+        check (writeScalar s at_ v) fun s =>
+        .local { control := .run (env.setIfInBounds x (.ctor tag fs s id)) joins b, stack, ids, heap }
+      | _ => .trap .notCtor
+    | .setTag x tag b => read env ⟨x, true⟩ fun vx =>
+      match vx with
+      | .ctor _ fs s id =>
+        .local { control := .run (env.setIfInBounds x (.ctor tag fs s id)) joins b, stack, ids, heap }
+      | _ => .trap .notCtor
+    | .ret x => read env x fun v => .local { control := .ret v, stack, ids, heap }
+    | .join arity body b =>
+      .local { control := .run env ({ depth := env.size, arity, body } :: joins) b, stack, ids, heap }
     | .jmp j ys =>
-      match joins[j]?, lookups env ys with
-      | some (.mk env' arity jp joins'), some vs =>
-        if vs.length = arity then
-          .local { c with control := .run (vs.reverse ++ env') joins' jp }
+      match joins.drop j, readAll env ys with
+      | jp :: joins, some vs =>
+        if vs.size = jp.arity then
+          let env := afterAll env ys
+          .local { control := .run (env.shrink jp.depth ++ vs) joins jp.body, stack, ids, heap }
         else .trap .arityMismatch
-      | none, _ => .trap .unknownJoin
+      | [], _ => .trap .unknownJoin
       | _, none => .trap .unboundVar
-    | .case x alts dflt =>
+    | .case x alts dflt => read env ⟨x, false⟩ fun v =>
       let branch (tag : Nat) : Act :=
-        match (alts.lookup tag).or dflt with
-        | some b => .local { c with control := .run env joins b }
+        match lookupAlt tag alts dflt with
+        | some b => .local { control := .run env joins b, stack, ids, heap }
         | none => .trap .noAlternative
-      match env[x]? with
-      | some (.ctor tag _) => branch tag
-      | some (.uint _ n) => branch n
-      | some _ => .trap .notCtor
-      | none => .trap .unboundVar
+      match v with
+      | .ctor tag _ _ _ => branch tag
+      | .uint _ n => branch n.toNat
+      | _ => .trap .notCtor
     | .unreachable => .trap .unreachable
     | .missing name => .trap (.missing name)
 
@@ -585,29 +609,28 @@ def lang (prog : Program) : Lang where
   Err := CoreTrap
   Key := Data
   act := act prog
-  memoCfg key := { control := .apply key.toVal [.unit] }
+  memoCfg key := { control := .apply key.toVal #[.unit] }
 
 /-- Start by calling function `f`. -/
-def initial (prog : Program) (f : FnId) (args : List Val) : State (lang prog) :=
-  .init (L := lang prog) { control := .apply (.clo f []) args }
+def initial (prog : Program) (f : FnId) (args : Array Val) : State (lang prog) :=
+  .init (L := lang prog) { control := .apply (.clo f #[]) args }
 
 /-! ## Reference isolation -/
 
+theorem owned_foreign (t owner : TaskId) (i : Nat) (ho : owner ≠ t) :
+    owned t (.ref owner i) = .error .foreignRef := by
+  simp [owned, ho]
+
 /-- Reading a reference of another task traps, whatever else is going on. -/
-theorem getRef_foreign (prog : Program) (t : TaskId) (c : Cfg) (env : List Val)
-    (joins : List JoinPoint) (b : Body)
-    (r : Var) (owner : TaskId) (i : Nat) (hr : env[r]? = some (.ref owner i)) (h : owner ≠ t)
-    (hc : c.control = .run env joins (.bind (.getRef r) b)) :
-    act prog t c = .trap .foreignRef := by
-  simp [act, hc, evalExpr, hr, h]
+theorem getRef_foreign (t owner : TaskId) (i ids : Nat) (h : Heap) (ho : owner ≠ t) :
+    Sys.getRef.eval t #[.ref owner i] ids h = .error .foreignRef := by
+  show (owned t (.ref owner i) >>= _) = _
+  rw [owned_foreign t owner i ho]; rfl
 
 /-- Writing a reference of another task traps. -/
-theorem setRef_foreign (prog : Program) (t : TaskId) (c : Cfg) (env : List Val)
-    (joins : List JoinPoint) (b : Body)
-    (r x : Var) (owner : TaskId) (i : Nat) (v : Val) (hr : env[r]? = some (.ref owner i))
-    (hx : env[x]? = some v) (h : owner ≠ t)
-    (hc : c.control = .run env joins (.bind (.setRef r x) b)) :
-    act prog t c = .trap .foreignRef := by
-  simp [act, hc, evalExpr, hr, hx, h]
+theorem setRef_foreign (t owner : TaskId) (i ids : Nat) (v : Val) (h : Heap) (ho : owner ≠ t) :
+    Sys.setRef.eval t #[.ref owner i, v] ids h = .error .foreignRef := by
+  show (owned t (.ref owner i) >>= _) = _
+  rw [owned_foreign t owner i ho]; rfl
 
 end LeanMachine.Core

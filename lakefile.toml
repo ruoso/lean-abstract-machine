@@ -4,3 +4,7 @@ defaultTargets = ["LeanMachine"]
 
 [[lean_lib]]
 name = "LeanMachine"
+
+[[lean_exe]]
+name = "leanmachine"
+root = "Main"

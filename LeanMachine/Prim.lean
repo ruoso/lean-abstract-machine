@@ -1,0 +1,289 @@
+import LeanMachine.Value
+
+/-!
+# Operations on plain values (spec section 5)
+
+Each is defined by the Lean function it implements. None touches a task's state.
+-/
+
+namespace LeanMachine.Core
+
+inductive BinOp where
+  | add | sub | mul | div | mod | pow | gcd | land | lor | xor | shl | shr
+  deriving Repr, BEq
+
+inductive Cmp where
+  | eq | lt | le
+  deriving Repr, BEq
+
+/-- Division on `Int`: rounding towards zero, or with a remainder that is never negative. -/
+inductive IntOp where
+  | add | sub | mul | tdiv | tmod | ediv | emod
+  deriving Repr, BEq
+
+inductive FloatOp where
+  | add | sub | mul | div
+  deriving Repr, BEq
+
+inductive Prim where
+  | natBin (op : BinOp) | natCmp (op : Cmp) | natLog2 | natPred | natPowMod
+  | intBin (op : IntOp) | intCmp (op : Cmp) | intOfNat | intNegSucc | intNeg | intNatAbs
+  | uintBin (ty : IntTy) (op : BinOp) | uintCmp (ty : IntTy) (op : Cmp)
+  | uintNot (ty : IntTy) | uintNeg (ty : IntTy) | uintLog2 (ty : IntTy)
+  | uintOfNat (ty : IntTy) | uintToNat (ty : IntTy)
+  /-- Convert between widths, dropping the high bits if need be. -/
+  | uintCast (src dst : IntTy)
+  /-- Where signed integers differ from unsigned ones. `shr` copies the sign bit. -/
+  | sintBin (ty : IntTy) (op : BinOp) | sintCmp (ty : IntTy) (op : Cmp)
+  | sintOfInt (ty : IntTy) | sintToInt (ty : IntTy)
+  | floatBin (op : FloatOp) | floatCmp (op : Cmp) | floatNeg | floatIsNaN | floatIsInf
+  | floatOfBits | floatToBits | floatToString | floatToU64 | floatOfU64 | floatRound
+  | float32Bin (op : FloatOp) | float32Neg | float32OfBits | float32ToBits | float32OfU64
+  | boolAnd | boolOr
+  | mixHash | mixHash32
+  /-- Return the last argument: for operations that only matter to Lean's runtime. -/
+  | last (arity : Nat)
+  /-- The tag of a constructor. -/
+  | tag
+  /-- Equality of hierarchical names, which are lists of strings and numbers. -/
+  | nameEq
+  | strOfList | strAppend | strPush | strLength | strByteSize | strEq | strLt | strCompare | strHash
+  | strGet | strGet? | strNext | strPrev | strAtEnd | strSet | strExtract | strIsValidPos
+  /-- The variants that Lean calls only with a proof that the position is in range. -/
+  | strGetFast | strNextFast | strExtractFast | strGetByte (ty : Option IntTy)
+  /-- Whether two ranges of bytes are equal. -/
+  | strMemEq
+  | strOfUSize | strToBytes
+  /-- Given bytes that Lean has a proof are valid UTF-8. -/
+  | strOfBytes
+  | arrOfList | arrToList | arrEmpty | arrReplicate | arrSize | arrUSize | arrPush | arrPop
+  /-- Write and swap, doing nothing if an index is out of range. -/
+  | arrSetD | arrSwapD
+  /-- The variants that Lean calls only with a proof that the index is in range. -/
+  | arrGet (ty : Option IntTy) | arrSet (ty : Option IntTy) | arrSwap
+  | bytesOfArray | bytesEmpty | bytesSize | bytesPush | bytesGet (ty : Option IntTy) | bytesGetD
+  | bytesSetD | bytesCopySlice | bytesValid
+  deriving Repr, BEq
+
+@[inline] def BinOp.eval (op : BinOp) (a b : Nat) : Nat :=
+  match op with
+  | .add => a + b | .sub => a - b | .mul => a * b | .div => a / b | .mod => a % b
+  | .pow => a ^ b | .gcd => a.gcd b | .land => a &&& b | .lor => a ||| b | .xor => a ^^^ b
+  | .shl => a <<< b | .shr => a >>> b
+
+/-- The low bits are right for every width; the caller drops the others. -/
+@[inline] def BinOp.evalUInt (bits : UInt64) (op : BinOp) (a b : UInt64) : UInt64 :=
+  match op with
+  | .add => a + b | .sub => a - b | .mul => a * b | .div => a / b | .mod => a % b
+  | .land => a &&& b | .lor => a ||| b | .xor => a ^^^ b
+  | .shl => a <<< (b % bits) | .shr => a >>> (b % bits)
+  | .pow | .gcd => .ofNat (op.eval a.toNat b.toNat)
+
+@[inline] def Cmp.eval [LT α] [LE α] [DecidableEq α] [DecidableLT α] [DecidableLE α]
+    (op : Cmp) (a b : α) : Bool :=
+  match op with
+  | .eq => a = b | .lt => a < b | .le => a ≤ b
+
+def IntOp.eval : IntOp → Int → Int → Int
+  | .add => (· + ·) | .sub => (· - ·) | .mul => (· * ·)
+  | .tdiv => Int.tdiv | .tmod => Int.tmod | .ediv => Int.ediv | .emod => Int.emod
+
+def FloatOp.eval : FloatOp → Float → Float → Float
+  | .add => (· + ·) | .sub => (· - ·) | .mul => (· * ·) | .div => (· / ·)
+
+def FloatOp.eval32 : FloatOp → Float32 → Float32 → Float32
+  | .add => (· + ·) | .sub => (· - ·) | .mul => (· * ·) | .div => (· / ·)
+
+/-- A two's complement number. -/
+def signed (ty : IntTy) (n : UInt64) : Int := Int.bmod n.toNat (2 ^ ty.bits)
+
+def ofSigned (ty : IntTy) (n : Int) : Val := .ofNat ty (n.emod (2 ^ ty.bits)).toNat
+
+def sintBinEval (ty : IntTy) (op : BinOp) (a b : UInt64) : Val :=
+  let x := signed ty a; let y := signed ty b
+  match op with
+  | .div => ofSigned ty (x.tdiv y)
+  | .mod => ofSigned ty (x.tmod y)
+  | .shr => ofSigned ty (x >>> (y.emod ty.bits).toNat)
+  | _ => .wrap ty (op.evalUInt (.ofNat ty.bits) a b)
+
+/-- Names are `anonymous`, `str prefix s` or `num prefix n`. The scalar field is a hash. -/
+partial def nameEq (a b : Val) : Except CoreTrap Bool :=
+  match a, b with
+  | .ctor s ps h i, .ctor t qs k j =>
+    if i == j && i != 0 then return true
+    else if s != t || h.data != k.data then return false
+    else match ps, qs with
+      | #[], #[] => return true
+      | #[p, .str x], #[q, .str y] => if x == y then nameEq p q else return false
+      | #[p, .nat x], #[q, .nat y] => if x == y then nameEq p q else return false
+      | _, _ => throw .notCtor
+  | _, _ => throw .notCtor
+
+def ordering (o : Ordering) : Val :=
+  .uint .u8 (match o with | .lt => 0 | .eq => 1 | .gt => 2)
+
+def sliceEq (a b : String) (i j n : Nat) : Bool := Id.run do
+  let a := a.toUTF8; let b := b.toUTF8
+  for k in [0:n] do
+    if a[i + k]? != b[j + k]? then return false
+  return true
+
+namespace Prim
+
+def eval1 (p : Prim) (x : Val) : Except CoreTrap Val :=
+  match p with
+  | .natLog2 => return .nat (← x.nat?).log2
+  | .natPred => return .nat (← x.nat?).pred
+  | .intOfNat => return .int (← x.nat?)
+  | .intNegSucc => return .int (.negSucc (← x.nat?))
+  | .intNeg => return .int (-(← x.int?))
+  | .intNatAbs => return .nat (← x.int?).natAbs
+  | .uintNot ty => return .wrap ty (~~~(← x.uint? ty))
+  | .uintNeg ty => return .wrap ty (0 - (← x.uint? ty))
+  | .uintLog2 ty => return .wrap ty (← x.uint? ty).log2
+  | .uintOfNat ty => return .ofNat ty (← x.nat?)
+  | .uintToNat ty => return .nat (← x.uint? ty).toNat
+  | .uintCast src dst => return .wrap dst (← x.uint? src)
+  | .sintOfInt ty => return ofSigned ty (← x.int?)
+  | .sintToInt ty => return .int (signed ty (← x.uint? ty))
+  | .floatNeg => return .ofFloat (-(← x.float?))
+  | .floatIsNaN => return .bool (← x.float?).isNaN
+  | .floatIsInf => return .bool (← x.float?).isInf
+  | .floatOfBits => return .ofFloat (.ofBits (← x.uint? .u64))
+  | .floatToBits => return .uint .u64 (← x.float?).toBits
+  | .floatToString => return .str (← x.float?).toString
+  | .floatToU64 => return .uint .u64 (← x.float?).toUInt64
+  | .floatOfU64 => return .ofFloat (← x.uint? .u64).toFloat
+  | .floatRound => return .ofFloat (← x.float?).round
+  | .float32Neg => return .ofFloat32 (-(← x.float32?))
+  | .float32OfBits => return .ofFloat32 (.ofBits (← x.uint? .u32).toUInt32)
+  | .float32ToBits => return .uint .u32 (← x.float32?).toBits.toUInt64
+  | .float32OfU64 => return .ofFloat32 (← x.uint? .u64).toFloat32
+  | .last 1 => return x
+  | .tag => do
+    match x with
+    | .ctor t _ _ _ => return .nat t
+    | .uint .u8 n => return .nat n.toNat
+    | _ => throw .notCtor
+  | .strOfList => return .str (.ofList (← (← x.list?).mapM Val.char?))
+  | .strLength => return .nat (← x.str?).length
+  | .strByteSize => return .nat (← x.str?).utf8ByteSize
+  | .strHash => return .uint .u64 (← x.str?).hash
+  | .strOfUSize => return .str (Nat.repr (← x.uint? .usize).toNat)
+  | .strToBytes => return .bytes (← x.str?).toUTF8
+  | .strOfBytes => do
+    match String.fromUTF8? (← x.bytes?) with
+    | some s => return .str s
+    | none => throw .outOfRange
+  | .arrOfList => return .array (← x.list?).toArray
+  | .arrToList => return .ofList (← x.array?).toList
+  -- The argument is only a hint of how large the array will get.
+  | .arrEmpty => do let _ ← x.nat?; return .array #[]
+  | .arrSize => return .nat (← x.array?).size
+  | .arrUSize => return .ofNat .usize (← x.array?).size
+  | .arrPop => return .array (← x.array?).pop
+  | .bytesOfArray => return .bytes ⟨← (← x.array?).mapM fun v => return (← v.uint? .u8).toUInt8⟩
+  | .bytesEmpty => do let _ ← x.nat?; return .bytes .empty
+  | .bytesSize => return .nat (← x.bytes?).size
+  | .bytesValid => return .bool (← x.bytes?).validateUTF8
+  | _ => throw .primArity
+
+def eval2 (p : Prim) (x y : Val) : Except CoreTrap Val :=
+  match p with
+  | .natBin op => return .nat (op.eval (← x.nat?) (← y.nat?))
+  | .natCmp op => return .bool (op.eval (← x.nat?) (← y.nat?))
+  | .uintBin ty op => return .wrap ty (op.evalUInt (.ofNat ty.bits) (← x.uint? ty) (← y.uint? ty))
+  | .uintCmp ty op => return .bool (op.eval (← x.uint? ty) (← y.uint? ty))
+  | .intBin op => return .int (op.eval (← x.int?) (← y.int?))
+  | .intCmp op => return .bool (op.eval (← x.int?) (← y.int?))
+  | .sintBin ty op => return sintBinEval ty op (← x.uint? ty) (← y.uint? ty)
+  | .sintCmp ty op => return .bool (op.eval (signed ty (← x.uint? ty)) (signed ty (← y.uint? ty)))
+  | .floatBin op => return .ofFloat (op.eval (← x.float?) (← y.float?))
+  | .floatCmp op => do
+    let x ← x.float?; let y ← y.float?
+    return .bool (match op with | .eq => x == y | .lt => x < y | .le => x ≤ y)
+  | .float32Bin op => return .ofFloat32 (op.eval32 (← x.float32?) (← y.float32?))
+  | .boolAnd => return .bool ((← x.uint? .u8) != 0 && (← y.uint? .u8) != 0)
+  | .boolOr => return .bool ((← x.uint? .u8) != 0 || (← y.uint? .u8) != 0)
+  | .mixHash => return .uint .u64 (_root_.mixHash (← x.uint? .u64) (← y.uint? .u64))
+  | .mixHash32 =>
+    return .uint .u32 (_root_.mixHash32 (← x.uint? .u32).toUInt32 (← y.uint? .u32).toUInt32).toUInt64
+  | .last 2 => return y
+  | .nameEq => return .bool (← Core.nameEq x y)
+  | .strAppend => return .str ((← x.str?) ++ (← y.str?))
+  | .strPush => return .str ((← x.str?).push (← y.char?))
+  | .strEq => return .bool ((← x.str?) == (← y.str?))
+  | .strLt => return .bool (decide ((← x.str?) < (← y.str?)))
+  | .strCompare => return ordering (compare (← x.str?) (← y.str?))
+  | .strGet => return .char ((← y.pos?).get (← x.str?))
+  | .strGet? =>
+    return match (← y.pos?).get? (← x.str?) with
+      | none => .ctor 0 #[]
+      | some c => .ctor 1 #[.char c]
+  | .strNext => return .nat ((← y.pos?).next (← x.str?)).byteIdx
+  | .strPrev => return .nat ((← y.pos?).prev (← x.str?)).byteIdx
+  | .strAtEnd => return .bool ((← y.pos?).atEnd (← x.str?))
+  | .strIsValidPos => return .bool ((← y.pos?).isValid (← x.str?))
+  | .strGetFast => do
+    let s ← x.str?; let p ← y.pos?
+    if p.atEnd s then throw .outOfRange else return .char (p.get s)
+  | .strNextFast => do
+    let s ← x.str?; let p ← y.pos?
+    if p.atEnd s then throw .outOfRange else return .nat (p.next s).byteIdx
+  | .strGetByte ty => do
+    let s ← x.str?; let i ← y.index? ty
+    if h : (⟨i⟩ : String.Pos.Raw) < s.rawEndPos then
+      return .uint .u8 (s.getUTF8Byte ⟨i⟩ h).toUInt64
+    else throw .outOfRange
+  | .arrReplicate => return .array (.replicate (← x.nat?) y)
+  | .arrPush => return .array ((← x.array?).push y)
+  | .arrGet ty => do
+    let xs ← x.array?; let i ← y.index? ty
+    if h : i < xs.size then return xs[i] else throw .outOfRange
+  | .bytesPush => return .bytes ((← x.bytes?).push (← y.uint? .u8).toUInt8)
+  | .bytesGet ty => do
+    let xs ← x.bytes?; let i ← y.index? ty
+    if h : i < xs.size then return .uint .u8 xs[i].toUInt64 else throw .outOfRange
+  | .bytesGetD => do
+    let xs ← x.bytes?; let i ← y.nat?
+    if h : i < xs.size then return .uint .u8 xs[i].toUInt64 else return .uint .u8 0
+  | _ => throw .primArity
+
+def eval3 (p : Prim) (x y z : Val) : Except CoreTrap Val :=
+  match p with
+  | .natPowMod => return .nat (Nat.powMod (← x.nat?) (← y.nat?) (← z.nat?))
+  | .strSet => return .str ((← y.pos?).set (← x.str?) (← z.char?))
+  | .strExtract => return .str ((← y.pos?).extract (← x.str?) (← z.pos?))
+  | .strExtractFast => do
+    let s ← x.str?; let b ← y.pos?; let e ← z.pos?
+    if b.isValid s && e.isValid s then return .str (b.extract s e) else throw .outOfRange
+  | .arrSetD => return .array ((← x.array?).setIfInBounds (← y.nat?) z)
+  | .arrSwapD => return .array ((← x.array?).swapIfInBounds (← y.nat?) (← z.nat?))
+  | .arrSet ty => do
+    let xs ← x.array?; let i ← y.index? ty
+    if i < xs.size then return .array (xs.setIfInBounds i z) else throw .outOfRange
+  | .arrSwap => do
+    let xs ← x.array?; let i ← y.nat?; let j ← z.nat?
+    if i < xs.size ∧ j < xs.size then return .array (xs.swapIfInBounds i j) else throw .outOfRange
+  | .bytesSetD => return .bytes ((← x.bytes?).set! (← y.nat?) (← z.uint? .u8).toUInt8)
+  | _ => throw .primArity
+
+def eval (p : Prim) (args : Array Val) : Except CoreTrap Val :=
+  match p, args with
+  | p, #[x] => p.eval1 x
+  | p, #[x, y] => p.eval2 x y
+  | p, #[x, y, z] => p.eval3 x y z
+  | .strMemEq, #[x, y, i, j, n] => do
+    let a ← x.str?; let b ← y.str?
+    let i ← i.nat?; let j ← j.nat?; let n ← n.nat?
+    if i + n ≤ a.utf8ByteSize ∧ j + n ≤ b.utf8ByteSize then return .bool (sliceEq a b i j n)
+    else throw .outOfRange
+  | .bytesCopySlice, #[src, i, dst, j, n, exact] =>
+    return .bytes ((← src.bytes?).copySlice (← i.nat?) (← dst.bytes?) (← j.nat?) (← n.nat?)
+      ((← exact.uint? .u8) != 0))
+  | _, _ => throw .primArity
+
+end Prim
+
+end LeanMachine.Core

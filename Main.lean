@@ -1,0 +1,138 @@
+import LeanMachine.Load
+
+/-!
+# The runner
+
+`leanmachine MAIN [FILE]` builds a program from Lean's own code and the module
+`LeanMachine.Compile`, and runs `LeanMachine.Compile.MAIN` on the contents of `FILE`.
+-/
+
+open Lean LeanMachine LeanMachine.Core
+
+instance : Inhabited Act := ⟨.trap .unreachable⟩
+
+/-- Repeats `act`, as `drive` does, and counts. Stops after `limit` steps, or
+when there are more than `shown` messages. -/
+partial def loop (prog : Program) (limit shown : Nat) (n : Nat) (c : Cfg) : Nat × Act :=
+  if n ≥ limit || c.heap.output.size > shown then (n, .local c)
+  else match act prog .main c with
+    | .local c => loop prog limit shown (n + 1) c
+    | a => (n, a)
+
+/-- The functions that contain the given bodies, found by address. -/
+unsafe def findBodies (prog : Program) (names : Array Name) (bs : Array Body) : Array Name := Id.run do
+  let wanted : Std.HashSet USize := bs.foldl (fun s b => s.insert (ptrAddrUnsafe b)) {}
+  let rec visit (n : Name) (b : Body) (found : Std.HashMap USize Name) : Std.HashMap USize Name :=
+    let found := if wanted.contains (ptrAddrUnsafe b) then found.insert (ptrAddrUnsafe b) n else found
+    match b with
+    | .bind _ b | .drop _ b | .setField _ _ _ b | .setScalar _ _ _ _ b | .setTag _ _ b => visit n b found
+    | .join _ jp b => visit n b (visit n jp found)
+    | .case _ alts d =>
+      let found := alts.foldl (fun f (_, b) => visit n b f) found
+      match d with | some b => visit n b found | none => found
+    | _ => found
+  let mut found := {}
+  for f in prog, n in names do found := visit n f.body found
+  return bs.map fun b => found.getD (ptrAddrUnsafe b) `unknown
+
+def clip (s : String) (n : Nat) : String := if s.length > n then (s.take n).toString ++ "…" else s
+
+/-- A value, down to a limited depth. -/
+partial def summary (names : Array Name) (d : Nat) (v : Val) : String :=
+  let all (xs : Array Val) : String :=
+    " ".intercalate ((xs.extract 0 12).toList.map (summary names (d - 1))) ++
+      (if xs.size > 12 then s!" …{xs.size}" else "")
+  match v with
+  | .nat n => s!"{n}"
+  | .int n => s!"{n}i"
+  | .uint _ n => s!"{n}u"
+  | .str s => clip (repr s).pretty 80
+  | .ctor t fs s _ =>
+    if fs.isEmpty then s!"#{t}" else if d = 0 then s!"(#{t} …)"
+    else s!"(#{t} {all fs}{if s.size > 0 then s!" | {s.size}b" else ""})"
+  | .clo f args => if d = 0 then s!"<{names[f]?.getD `unknown}>" else s!"<{names[f]?.getD `unknown} {all args}>"
+  | .array xs => if d = 0 then s!"[…{xs.size}]" else s!"[{all xs}]"
+  | .erased => "_"
+  | .ref _ i => s!"ref{i}"
+  | .cell _ i => s!"cell{i}"
+  | .thunk _ i => s!"thunk{i}"
+  | .bytes b => s!"bytes{b.size}"
+  | .float b => s!"{Float.ofBits b}"
+  | _ => "?"
+
+unsafe def trace (prog : Program) (names : Array Name) (c : Cfg) : IO Unit := do
+  let mut bodies := #[]
+  let mut cur := ""
+  match c.control with
+  | .run env _ b =>
+    bodies := bodies.push b
+    let instr := match b with
+      | .bind e _ => clip (toString (repr e)) 300
+      | .ret x => s!"ret {repr x}"
+      | .case x alts _ => s!"case {x} {alts.map (fun (p : Nat × Body) => p.1)}"
+      | .jmp j ys => s!"jmp {j} {repr ys}"
+      | _ => "…"
+    cur := s!"at {instr}\n"
+    for v in env, i in [0:env.size] do cur := cur ++ s!"  {i}: {summary names 2 v}\n"
+  | .ret v => cur := s!"returning {summary names 2 v}"
+  | .apply f args => cur := s!"applying {summary names 2 f} to {args.map (summary names 2)}"
+  let lines : Array (Option Body × String) := c.stack.toArray.map fun
+    | .bind _ _ b => (some b, "")
+    | .const f => (none, s!"constant {names[f]!}")
+    | .app _ => (none, "more arguments")
+    | .applyTo f => (none, s!"apply {summary names 0 f}")
+    | .thunk i => (none, s!"thunk {i}")
+    | .wait => (none, "wait")
+    | .finish i => (none, s!"end of thread {i}")
+  let found := findBodies prog names (bodies ++ lines.filterMap (·.1))
+  IO.println cur
+  let mut k := bodies.size
+  if k > 0 then IO.println s!"in {found[0]!}"
+  let mut shown := 0
+  for (b, s) in lines do
+    if shown < 45 then
+      IO.println s!"  {if b.isSome then (found[k]!).toString else s}"
+    if b.isSome then k := k + 1
+    shown := shown + 1
+  IO.println s!"  ({lines.size} frames)"
+
+unsafe def main (args : List String) : IO UInt32 := do
+  let (debug, args) := args.partition (· == "--trace")
+  let mainName :: rest := args | throw (.userError "usage: leanmachine MAIN [FILE]")
+  let input ← match rest with
+    | f :: _ => IO.FS.readFile f
+    | [] => pure ""
+  initSearchPath (← findSysroot) [".lake/build/lib/lean"]
+  let t0 ← IO.monoMsNow
+  let env ← importModules (leakEnv := true)
+    #[{ module := `Lean }, { module := `LeanMachine.Compile }] {}
+  let built := Load.build env (`LeanMachine.Compile ++ (if mainName == "missing" then `hello else mainName.toName)) `LeanMachine.Support
+  let prog := built.program
+  IO.eprintln s!"{prog.size} functions, {built.missing.size} untranslated"
+  if mainName == "missing" then
+    for m in built.missing do IO.println m
+    return 0
+  let t1 ← IO.monoMsNow
+  IO.eprintln s!"built in {t1 - t0} ms"
+  let initial : Unit → Cfg := fun _ => { control := .apply (.clo built.start #[]) #[.str input] }
+  let rec go (n report : Nat) (shown : Nat) (c : Cfg) : IO UInt32 := do
+    let (n, a) := loop prog report shown n c
+    match a with
+    | .local c =>
+      for s in c.heap.output.extract shown c.heap.output.size do IO.print s
+      (← IO.getStdout).flush
+      let mut report := report
+      if n ≥ report then
+        IO.eprintln s!"[{n / 1000000}M steps, {(← IO.monoMsNow) - t1} ms, {c.heap.refs.size} refs, {c.heap.cells.size} cells]"
+        report := report + 200000000
+      go n report c.heap.output.size c
+    | .finish v =>
+      IO.eprintln s!"finished after {n} steps, {(← IO.monoMsNow) - t1} ms: {summary built.names 3 v}"
+      return if v matches .ctor 0 .. then 0 else 1
+    | .trap e =>
+      IO.eprintln s!"trap after {n} steps, {(← IO.monoMsNow) - t1} ms: {repr e}"
+      if debug.isEmpty then return 1
+      if let (_, .local c) := loop prog n 1000000000 0 (initial ()) then trace prog built.names c
+      return 1
+    | _ => IO.eprintln "the program started another machine task"; return 1
+  go 0 200000000 0 (initial ())
