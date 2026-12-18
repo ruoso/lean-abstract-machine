@@ -14,7 +14,7 @@ None of them requires trusting the Lean code being run.
 
 ## Status
 
-Early. The [specification](docs/SPEC.md) is a draft, and only a small core is formalized. It cannot run real Lean programs yet.
+Early. The [specification](docs/SPEC.md) is a draft, and only a small core is formalized. It runs the compiler's own output for small functions on numbers and lists, such as `fib`, and gets the same results as Lean. Strings, arrays and most primitives are still missing, so larger programs don't run yet.
 
 | File | Contents |
 |---|---|
@@ -24,6 +24,8 @@ Early. The [specification](docs/SPEC.md) is a draft, and only a small core is fo
 | [`docs/SHARED-STATE.md`](docs/SHARED-STATE.md) | What Lean and Mathlib share between tasks today, and how it fits |
 | [`Core.lean`](LeanMachine/Core.lean) | A small instruction set: closures, constructors, references |
 | [`Run.lean`](LeanMachine/Run.lean) | An executable runner with several schedules |
+| [`FromIR.lean`](LeanMachine/FromIR.lean) | Translation from Lean's compiler IR |
+| [`IRTest.lean`](LeanMachine/IRTest.lean) | Compiled Lean functions, compared with Lean's own results |
 | [`Test.lean`](LeanMachine/Test.lean) | Tests, checked during the build |
 
 The main result so far is `schedule_independence`: if any schedule runs a program to success, or to a deadlock, then every schedule can only end in that same state, after the same number of steps, and none of them can trap.

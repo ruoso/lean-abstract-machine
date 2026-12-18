@@ -25,23 +25,25 @@ Formalized for the values below.
 | Value | |
 |---|---|
 | `nat n` | Unbounded natural number |
+| `uint ty n` | Unsigned integer of 8, 16, 32 or 64 bits, or `usize` (taken as 64) |
 | `ctor tag fields` | Constructor |
 | `clo f args` | Function holding fewer arguments than it takes |
 | `ref owner i` | The `i`-th reference created by task `owner` |
 | `promise p`, `task t` | Names of a promise and a task |
 | `erased` | A removed type or proof |
 
-Values have no address, layout or reference count. Still to add: `Int`, fixed-width integers, floats, strings, arrays, byte arrays, thunks, and scalar constructor fields.
+Values have no address, layout or reference count. `Bool` and other enumerations are `uint` values, as the compiler represents them. Still to add: `Int`, floats, strings, arrays, byte arrays, thunks, and scalar constructor fields.
 
 ## 3. Programs and steps
 
-Formalized, except join points. A program is a list of functions, each with an arity and a body. Variables refer to bindings by position, most recent first.
+Formalized. A program is a list of functions, each with an arity and a body. Variables refer to bindings by position, most recent first.
 
-- A body returns a variable, binds the result of an expression, branches on a constructor tag, or is `unreachable`.
+- A body returns a variable, binds the result of an expression, branches on a constructor tag or `uint` value, declares or jumps to a join point, or is `unreachable`.
+- A join point runs with the bindings from where it was declared, plus its parameters.
 - Too few arguments to a closure give a closure; too many apply the result to the rest. A direct call must match the arity.
 - Reaching `unreachable` traps.
 
-The expressions and the trap for each mismatch are listed in `Core.lean`. Join points (`jdecl`, `jmp`) are still to add. Well-formedness is currently checked as the program runs; checking it once at load time is open.
+The expressions and the trap for each mismatch are listed in `Core.lean`. An operation the machine doesn't support is a trap that names it. Well-formedness is currently checked as the program runs; checking it once at load time is open.
 
 ## 4. Tasks
 
@@ -97,7 +99,7 @@ Runs that trap may report different traps under different schedules. These theor
 
 ## 5. Primitives
 
-Formalized: `add`, `sub`, `mul`, `eq` and `lt` on `nat`. Each primitive will need a signature, a meaning, its trap conditions and an effect class:
+Formalized: basic arithmetic and comparisons on `nat` and `uint`. `FromIR.lean` lists the C functions they stand for. Each primitive will need a signature, a meaning, its trap conditions and an effect class:
 
 | Class | May | Examples |
 |---|---|---|
@@ -125,4 +127,18 @@ Array and string updates must take constant (amortized) time when the old value 
 
 ## 8. From Lean's IR
 
-Open. Reference counting is an implementation matter, so the translation should remove it: `inc`, `dec` and `del` disappear, `reset` and `reuse` become plain construction, and `isShared` must be given an answer that keeps in-place updates (`set`, `uset`, `sset`, `setTag`) unobservable.
+Implemented in `FromIR.lean`, and tested by comparing results with Lean's own in `IRTest.lean`. Nothing is proved about the translation.
+
+| IR | Becomes |
+|---|---|
+| `inc`, `dec`, `del` | Nothing |
+| `isShared` | Always yes, so a program takes the path that copies |
+| `set`, `setTag` | An updated copy, under the same name |
+| `reset`, `reuse` | Plain construction |
+| `box` | A check of the value's type; `f._boxed` is the same function as `f` |
+| `unbox` | A check of the value's type |
+| An `@[extern]` function | The primitive for its C name, or a trap that names it |
+
+Giving a name to an updated copy is right only if nothing else still refers to the old value. The IR guarantees that the object isn't shared, but a join point declared earlier could still use the name. The translation rejects such a function.
+
+Not supported yet: constructors with scalar fields (`uset`, `sset`, `uproj`, `sproj`), floats, strings and arrays. A constant is computed again each time it is used; Lean computes it once.
