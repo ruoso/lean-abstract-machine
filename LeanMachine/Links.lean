@@ -39,7 +39,6 @@ def links : List (String × Lean.Name) :=
    ("lean_io_mono_nanos_now", `LeanMachine.Support.ioZero),
    ("lean_io_get_num_heartbeats", `LeanMachine.Support.ioZero),
    ("lean_io_set_heartbeats", `LeanMachine.Support.ignoreNat),
-   ("lean_io_get_tid", `LeanMachine.Support.threadId),
    ("lean_io_getenv", `LeanMachine.Support.noEnv),
    ("lean_io_realpath", `LeanMachine.Support.samePath),
    ("lean_io_app_path", `LeanMachine.Support.appPath),

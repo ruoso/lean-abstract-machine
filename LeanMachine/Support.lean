@@ -35,7 +35,6 @@ def maxCtorTag (_ : Unit) : Nat := 244
 def concurrency (_ : Unit) : UInt32 := 1
 
 def ioZero : BaseIO Nat := return 0
-def threadId : BaseIO UInt64 := return 1
 def ignoreNat (_ : Nat) : BaseIO Unit := return
 def noEnv (_ : @& String) : BaseIO (Option String) := return none
 def samePath (p : String) : IO String := return p
@@ -62,16 +61,29 @@ def machineStream : IO.FS.Stream where
   putStr s := output s
   isTty := return false
 
-initialize stdinRef : IO.Ref IO.FS.Stream ← IO.mkRef machineStream
-initialize stdoutRef : IO.Ref IO.FS.Stream ← IO.mkRef machineStream
-initialize stderrRef : IO.Ref IO.FS.Stream ← IO.mkRef machineStream
+/-- As in Lean, each thread has its own streams. The maps only have the threads that
+changed theirs. -/
+abbrev Streams := Std.HashMap UInt64 IO.FS.Stream
 
-def getStdin : BaseIO IO.FS.Stream := stdinRef.get
-def getStdout : BaseIO IO.FS.Stream := stdoutRef.get
-def getStderr : BaseIO IO.FS.Stream := stderrRef.get
-def setStdin (s : IO.FS.Stream) : BaseIO IO.FS.Stream := stdinRef.swap s
-def setStdout (s : IO.FS.Stream) : BaseIO IO.FS.Stream := stdoutRef.swap s
-def setStderr (s : IO.FS.Stream) : BaseIO IO.FS.Stream := stderrRef.swap s
+initialize stdinRef : IO.Ref Streams ← IO.mkRef {}
+initialize stdoutRef : IO.Ref Streams ← IO.mkRef {}
+initialize stderrRef : IO.Ref Streams ← IO.mkRef {}
+
+def getStream (r : IO.Ref Streams) : BaseIO IO.FS.Stream := do
+  return (← r.get).getD (← IO.getTID) machineStream
+
+unsafe def setStream (r : IO.Ref Streams) (s : IO.FS.Stream) : BaseIO IO.FS.Stream := do
+  let old ← getStream r
+  let id ← IO.getTID
+  r.modify fun m => if ptrEq s machineStream then m.erase id else m.insert id s
+  return old
+
+def getStdin : BaseIO IO.FS.Stream := getStream stdinRef
+def getStdout : BaseIO IO.FS.Stream := getStream stdoutRef
+def getStderr : BaseIO IO.FS.Stream := getStream stderrRef
+unsafe def setStdin (s : IO.FS.Stream) : BaseIO IO.FS.Stream := setStream stdinRef s
+unsafe def setStdout (s : IO.FS.Stream) : BaseIO IO.FS.Stream := setStream stdoutRef s
+unsafe def setStderr (s : IO.FS.Stream) : BaseIO IO.FS.Stream := setStream stderrRef s
 
 /-! ## Tasks -/
 

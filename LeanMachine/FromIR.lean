@@ -37,7 +37,7 @@ inductive Impl where
   | sys (op : Sys)
   /-- The same, given only some of the arguments, in this order. -/
   | sysWith (op : Sys) (args : List Nat)
-  | arrGetD | force | wait
+  | arrGetD | force | wait | thread
   /-- A Lean function, compiled to run on the machine. -/
   | lean (f : Name)
 
@@ -145,7 +145,7 @@ def operations : List (String × Impl) :=
    ("lean_array_get", .arrGetD), ("lean_array_get_borrowed", .arrGetD),
    ("lean_thunk_get_own", .force), ("lean_thunk_get", .force),
    ("lean_task_get_own", .wait), ("lean_task_get", .wait), ("lean_io_wait", .wait),
-   ("lean_io_promise_result_opt", .prim (.last 1))] ++
+   ("lean_io_promise_result_opt", .prim (.last 1)), ("lean_io_get_tid", .thread)] ++
   links.map (fun (n, f) => (n, .lean f))
 
 def operationTable : Std.HashMap String Impl := .ofList operations
@@ -283,6 +283,7 @@ def operation (i : Impl) (xs : Array Var) : Option Core.Expr :=
   | .arrGetD, #[d, a, i] => some (.arrGetD d a i)
   | .force, #[x] => some (.force x)
   | .wait, #[x] => some (.wait x)
+  | .thread, #[] => some .thread
   | _, _ => none
 
 def exprVars : Expr → Array Arg

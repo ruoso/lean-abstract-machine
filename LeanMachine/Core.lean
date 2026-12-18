@@ -84,6 +84,8 @@ inductive Expr where
   | force (x : Var)
   /-- Wait for a Lean task or promise, letting other threads of this task run. -/
   | wait (x : Var)
+  /-- Which of Lean's threads is running, as a `u64`: 0 for the main one. -/
+  | thread
   /-- Start a machine task that applies a closure to the unit value. -/
   | spawn (x : Var)
   | newPromise
@@ -394,6 +396,12 @@ def Sys.eval (t : TaskId) (op : Sys) (args : Array Val) (ids : Nat) (h : Heap) :
   | .endInit, #[] => .ok (.unit, ids, { h with initialized := true })
   | _, _ => .error .primArity
 
+/-- The thread that a stack belongs to: the cell that will hold its result, plus 1. -/
+def threadOf : List Frame → Nat
+  | [.finish i] => i + 1
+  | _ :: stack => threadOf stack
+  | [] => 0
+
 /-- Wait for cell `i`, then continue with `stack`. -/
 def waitCell (i : Nat) (stack : List Frame) (ids : Nat) (h : Heap) : Act :=
   match h.cells[i]? with
@@ -498,6 +506,7 @@ def waitCell (i : Nat) (stack : List Frame) (ids : Nat) (h : Heap) : Act :=
   | .wait x => read env x fun v =>
     let env := after env x
     check (owned t v) fun i => waitCell i (pushBind env joins b stack) ids heap
+  | .thread => .local { control := .run (env.push (.uint .u64 (threadOf stack).toUInt64)) joins b, stack, ids, heap }
   | .spawn x => read env x fun f =>
     .spawn heap.kids { control := .apply f #[.unit] }
       { control := .run (env.push (.task (t.child heap.kids))) joins b, stack, ids,

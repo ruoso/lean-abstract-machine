@@ -3,8 +3,13 @@ import LeanMachine.Load
 /-!
 # The runner
 
-`leanmachine MAIN [FILE]` builds a program from Lean's own code and the module
-`LeanMachine.Compile`, and runs `LeanMachine.Compile.MAIN` on the contents of `FILE`.
+`leanmachine MAIN [FILE [MODULE]]` builds a program from Lean's own code and the module
+`LeanMachine.Compile`, and runs `LeanMachine.Compile.MAIN` on the contents of `FILE`,
+after a line with the name `MODULE` if there is one.
+
+* `--native` runs the same function with Lean itself, for comparison.
+* `--trace` says where the program was when it trapped.
+* `leanmachine missing` lists the functions that cannot be translated.
 -/
 
 open Lean LeanMachine LeanMachine.Core
@@ -97,15 +102,22 @@ unsafe def trace (prog : Program) (names : Array Name) (c : Cfg) : IO Unit := do
   IO.println s!"  ({lines.size} frames)"
 
 unsafe def main (args : List String) : IO UInt32 := do
-  let (debug, args) := args.partition (· == "--trace")
-  let mainName :: rest := args | throw (.userError "usage: leanmachine MAIN [FILE]")
+  let debug := args.contains "--trace"
+  let native := args.contains "--native"
+  let args := args.filter (!·.startsWith "--")
+  let mainName :: rest := args | throw (.userError "usage: leanmachine MAIN [FILE [MODULE]]")
   let input ← match rest with
-    | f :: _ => IO.FS.readFile f
+    | [f] => IO.FS.readFile f
+    | f :: m :: _ => pure (m ++ "\n" ++ (← IO.FS.readFile f))
     | [] => pure ""
   initSearchPath (← findSysroot) [".lake/build/lib/lean"]
   let t0 ← IO.monoMsNow
   let env ← importModules (leakEnv := true)
     #[{ module := `Lean }, { module := `LeanMachine.Compile }] {}
+  if native then
+    let run ← IO.ofExcept (env.evalConst (String → IO Unit) {} (`LeanMachine.Compile ++ mainName.toName))
+    run input
+    return 0
   let built := Load.build env (`LeanMachine.Compile ++ (if mainName == "missing" then `hello else mainName.toName)) `LeanMachine.Support
   let prog := built.program
   IO.eprintln s!"{prog.size} functions, {built.missing.size} untranslated"
@@ -133,7 +145,7 @@ unsafe def main (args : List String) : IO UInt32 := do
       return if v matches .ctor 0 .. then 0 else 1
     | .trap e =>
       IO.eprintln s!"trap after {n} steps, {(← IO.monoMsNow) - t1} ms: {repr e}"
-      if debug.isEmpty then return 1
+      if !debug then return 1
       if let (_, .local c) := loop prog n 1000000000 0 (initial ()) then trace prog built.names c
       return 1
     | _ => IO.eprintln "the program started another machine task"; return 1

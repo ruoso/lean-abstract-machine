@@ -8,3 +8,4 @@ name = "LeanMachine"
 [[lean_exe]]
 name = "leanmachine"
 root = "Main"
+supportInterpreter = true
