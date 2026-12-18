@@ -11,7 +11,7 @@ what their initializers do.
 namespace LeanMachine.Load
 
 open Lean
-open LeanMachine.Core (Program Fn Body Var FnId)
+open LeanMachine.Core (Program Fn Body Var FnId Val)
 
 /-- All code in the given environment, which must have been imported with its IR. -/
 def sourceOf (env : Environment) : FromIR.Source := Id.run do
@@ -48,6 +48,18 @@ def initializers (env : Environment) (first : Name) : Array Init := Id.run do
 
 structure Built extends FromIR.Result where
   start : FnId
+  /-- The functions asked for, with their number of parameters. One without parameters is
+  given as a function of the unit value. -/
+  table : Array (Name × Nat × FnId)
+
+/-- The names of all code in the given modules. -/
+def codeOf (env : Environment) (modules : Array Name) : Array Name := Id.run do
+  let mut out := #[]
+  for m in modules do
+    if let some i := env.getModuleIdx? m then
+      for d in (IR.declMapExt.getModuleEntries env i : Array IR.Decl) do out := out.push d.name
+      for d in (IR.declMapExt.getModuleIREntries env i : Array IR.Decl) do out := out.push d.name
+  return out
 
 /-- Run an `IO` action and continue with its result, or trap if it fails. The result is the
 binding at `depth + 1` or `depth + 2`, depending on how the action was compiled. -/
@@ -59,14 +71,21 @@ def runIO (program : Program) (id : FnId) (depth : Nat) (what : String) (k : Nat
       .bind (.const id) <| .bind (.ap ⟨depth + 1, true⟩ #[⟨depth, false⟩]) (finish (depth + 2))
     else .bind (.fap id #[⟨depth, false⟩]) (finish (depth + 1))
 
-/-- A program that runs all initializers and then `main`, an `IO` action on one argument. -/
-def build (env : Environment) (main : Name) (first : Name := .anonymous) : Built := Id.run do
+/-- A program that runs all initializers and then `main`, an `IO` action on `args` arguments.
+It also has the functions in `table`. -/
+def build (env : Environment) (main : Name) (first : Name := .anonymous) (args : Nat := 1)
+    (table : Array Name := #[]) : Built := Id.run do
   let src := sourceOf env
   let inits := initializers env first
   let mut roots := #[main]
   for i in inits do
     roots := roots.push i.action
     if let some r := i.result? then roots := roots.push r
+  let isBoxed : Name → Bool
+    | .str _ "_boxed" => true
+    | _ => false
+  let table := table.filter (!isBoxed ·)
+  roots := roots ++ table
   let r := FromIR.translateAll src roots
   let mut ids : Std.HashMap Name FnId := {}
   for n in r.names, i in [0:r.names.size] do ids := ids.insert n i
@@ -83,10 +102,51 @@ def build (env : Environment) (main : Name) (first : Name := .anonymous) : Built
     program := program.push ⟨0, body⟩
     names := names.push (`init ++ i.action)
   let mut body : Body := .bind (.sys .endInit #[]) <|
-    .bind (.lit .unit) <| .bind (.fap ids[main]! #[⟨0, true⟩, ⟨steps.size + 2, false⟩]) <|
-      .ret ⟨steps.size + 3, true⟩
+    .bind (.lit .unit) <|
+      .bind (.fap ids[main]! ((Array.range args).map (⟨·, true⟩) |>.push ⟨args + steps.size + 1, false⟩)) <|
+      .ret ⟨args + steps.size + 2, true⟩
   for s in steps.reverse do body := .bind (.fap s #[]) body
   let start := program.size
-  return { program := program.push ⟨1, body⟩, names := names.push `start, missing := r.missing, start }
+  program := program.push ⟨args, body⟩
+  names := names.push `start
+  let mut entries := #[]
+  let mut seen : NameSet := {}
+  for n in table do
+    if seen.contains n then continue
+    seen := seen.insert n
+    let id := ids[n]!
+    let arity := (program[id]?.map (·.arity)).getD 0
+    if arity = 0 then
+      entries := entries.push (n, 0, program.size)
+      program := program.push ⟨1, .bind (.const id) (.ret ⟨1, true⟩)⟩
+      names := names.push (n ++ `value)
+    else entries := entries.push (n, arity, id)
+  return { program, names, missing := r.missing, start, table := entries }
+
+/-- A name as a value. Names share their prefixes, and get allocation numbers after `ids`. -/
+partial def nameVal (n : Name) : StateM (Std.HashMap Name Val × Nat) Val := do
+  if let some v := (← get).1[n]? then return v
+  let make (tag : Nat) (p : Name) (x : Val) : StateM (Std.HashMap Name Val × Nat) Val := do
+    let p ← nameVal p
+    let hash := n.hash
+    let bytes := (Array.range 8).map fun i => (hash >>> (8 * i).toUInt64).toUInt8
+    modifyGet fun (m, ids) =>
+      let v := .ctor tag #[p, x] ⟨bytes⟩ (ids + 1)
+      (v, m.insert n v, ids + 1)
+  match n with
+  | .anonymous => return .ctor 0 #[]
+  | .str p s => make 1 p (.str s)
+  | .num p i => make 2 p (.nat i)
+
+/-- The table that `Eval.builtinsRef` holds. -/
+def tableVal (table : Array (Name × Nat × FnId)) (ids : Nat) : Val × Nat := Id.run do
+  let size := table.size + 1
+  let mut buckets : Array (Array Val) := .replicate size #[]
+  let mut state := ({}, ids)
+  for (n, arity, id) in table do
+    let (v, state') := (nameVal n).run state
+    state := state'
+    buckets := buckets.modify (n.hash.toNat % size) (·.push (.ctor 0 #[v, .nat arity, .clo id #[]]))
+  return (.array (buckets.map .array), state.2)
 
 end LeanMachine.Load

@@ -1,5 +1,6 @@
 import LeanMachine.Load
 import LeanMachine.Check
+import LeanMachine.Olean
 
 /-!
 # The runner
@@ -10,7 +11,9 @@ after a line with the name `MODULE` if there is one.
 
 * `--native` runs the same function with Lean itself, for comparison.
 * `--trace` says where the program was when it trapped.
-* `leanmachine check FILE` has Lean's kernel check what `compile` wrote.
+* `--at=N` says where it is after `N` steps, for any number of such options.
+* `leanmachine check FILE [MODULE...]` has Lean's kernel check what `compile` wrote for a
+  file that imports these modules.
 * `leanmachine missing` lists the functions that cannot be translated.
 -/
 
@@ -32,7 +35,7 @@ unsafe def findBodies (prog : Program) (names : Array Name) (bs : Array Body) : 
   let rec visit (n : Name) (b : Body) (found : Std.HashMap USize Name) : Std.HashMap USize Name :=
     let found := if wanted.contains (ptrAddrUnsafe b) then found.insert (ptrAddrUnsafe b) n else found
     match b with
-    | .bind _ b | .drop _ b | .setField _ _ _ b | .setScalar _ _ _ _ b | .setTag _ _ b => visit n b found
+    | .bind _ b | .drop _ b | .setField _ _ _ b | .setScalar _ _ _ _ _ b | .setTag _ _ b => visit n b found
     | .join _ jp b => visit n b (visit n jp found)
     | .case _ alts d =>
       let found := alts.foldl (fun f (_, b) => visit n b f) found
@@ -106,14 +109,16 @@ unsafe def trace (prog : Program) (names : Array Name) (c : Cfg) : IO Unit := do
 unsafe def main (args : List String) : IO UInt32 := do
   let debug := args.contains "--trace"
   let native := args.contains "--native"
+  let stops := args.filterMap fun a => (a.dropPrefix? "--at=").bind (·.toNat?)
   let args := args.filter (!·.startsWith "--")
   let mainName :: rest := args | throw (.userError "usage: leanmachine MAIN [FILE [MODULE]]")
   let input ← match rest with
     | [f] => IO.FS.readFile f
-    | f :: m :: _ => pure (m ++ "\n" ++ (← IO.FS.readFile f))
+    | f :: m :: _ => if mainName == "check" then IO.FS.readFile f else pure (m ++ "\n" ++ (← IO.FS.readFile f))
     | [] => pure ""
   if mainName == "check" then
-    let s ← Check.check input
+    initSearchPath (← findSysroot)
+    let s ← Check.check input (rest.drop 1 |>.map (·.toName)).toArray
     IO.println s!"{s.checked} declarations checked, {s.skipped} unsafe or partial ones skipped, axioms: {s.axioms}"
     return 0
   initSearchPath (← findSysroot) [".lake/build/lib/lean"]
@@ -124,7 +129,17 @@ unsafe def main (args : List String) : IO UInt32 := do
     let run ← IO.ofExcept (env.evalConst (String → IO Unit) {} (`LeanMachine.Compile ++ mainName.toName))
     run input
     return 0
-  let built := Load.build env (`LeanMachine.Compile ++ (if mainName == "missing" then `hello else mainName.toName)) `LeanMachine.Support
+  let compiling := mainName == "compile"
+  let modules ← if !compiling then pure #[] else
+    let header ← parseImports' (input.dropWhile (· != '\n')).toString (rest.headD "")
+    Olean.closure (header.imports.map (·.module))
+  let main := match mainName with
+    | "missing" => `hello
+    | "compile" => `compileWith
+    | s => s.toName
+  let inProgram := modules.filter fun m => [`Init, `Std, `Lean].contains m.getRoot
+  let built := Load.build env (`LeanMachine.Compile ++ main) `LeanMachine.Support
+    (args := if compiling then 3 else 1) (table := Load.codeOf env inProgram)
   let prog := built.program
   IO.eprintln s!"{prog.size} functions, {built.missing.size} untranslated"
   if mainName == "missing" then
@@ -134,7 +149,14 @@ unsafe def main (args : List String) : IO UInt32 := do
     return 0
   let t1 ← IO.monoMsNow
   IO.eprintln s!"built in {t1 - t0} ms"
-  let initial : Unit → Cfg := fun _ => { control := .apply (.clo built.start #[]) #[.str input] }
+  let (files, ids) ← Olean.files modules 0
+  let (table, ids) := Load.tableVal built.table ids
+  let t2 ← IO.monoMsNow
+  if modules.size > 0 then
+    IO.eprintln s!"loaded {modules.size} modules, {ids} objects, {built.table.size} functions to call in {t2 - t1} ms"
+  let args := if compiling then #[.str input, .array files, table] else #[.str input]
+  let t1 := t2
+  let initial : Unit → Cfg := fun _ => { control := .apply (.clo built.start #[]) args, ids, heap := { inputIds := ids } }
   let rec go (n report : Nat) (shown : Nat) (c : Cfg) : IO UInt32 := do
     let (n, a) := loop prog report shown n c
     match a with
@@ -152,7 +174,22 @@ unsafe def main (args : List String) : IO UInt32 := do
     | .trap e =>
       IO.eprintln s!"trap after {n} steps, {(← IO.monoMsNow) - t1} ms: {repr e}"
       if !debug then return 1
-      if let (_, .local c) := loop prog n 1000000000 0 (initial ()) then trace prog built.names c
+      if let (_, .local c) := loop prog n 1000000000 0 (initial ()) then
+        trace prog built.names c
+        -- In a deadlock, the question is what the other threads wait for.
+        if e == .deadlock then
+          for cell in c.heap.cells, i in [0:c.heap.cells.size] do
+            if let .pending ws := cell then
+              for stack in ws do
+                IO.println s!"--- waiting for cell {i}:"
+                trace prog built.names { c with stack, control := .ret .unit }
       return 1
     | _ => IO.eprintln "the program started another machine task"; return 1
+  let mut at_ := (0, initial ())
+  for n in stops.mergeSort do
+    if let (_, .local c) := loop prog n 1000000000 at_.1 at_.2 then
+      IO.println s!"--- after {n} steps"
+      trace prog built.names c
+      at_ := (n, c)
+  if !stops.isEmpty then return 0
   go 0 200000000 0 (initial ())

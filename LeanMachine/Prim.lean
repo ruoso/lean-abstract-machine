@@ -45,6 +45,11 @@ inductive Prim where
   | last (arity : Nat)
   /-- The tag of a constructor. -/
   | tag
+  /-- Read and replace parts of a constructor at positions that are only known at run time.
+  Scalars are given by kind (`scalarKind?`), word and offset, as in `Expr.getScalar`. -/
+  | objField | objSetField | objSetTag | objScalar | objSetScalar
+  /-- The task that has the result of a promise. -/
+  | promiseResult
   /-- The first scalar field of a constructor, when it is 64 bits wide. -/
   | firstScalar
   /-- Equality of hierarchical names, which are lists of strings and numbers. -/
@@ -112,6 +117,8 @@ def sintBinEval (ty : IntTy) (op : BinOp) (a b : UInt64) : Val :=
 /-- Names are `anonymous`, `str prefix s` or `num prefix n`. The scalar field is a hash. -/
 partial def nameEq (a b : Val) : Except CoreTrap Bool :=
   match a, b with
+  | .nat 0, .nat 0 => return true
+  | .nat 0, .ctor t _ _ _ | .ctor t _ _ _, .nat 0 => return t == 0
   | .ctor s ps h i, .ctor t qs k j =>
     if i == j && i != 0 then return true
     else if s != t || h.data != k.data then return false
@@ -124,6 +131,17 @@ partial def nameEq (a b : Val) : Except CoreTrap Bool :=
 
 def ordering (o : Ordering) : Val :=
   .uint .u8 (match o with | .lt => 0 | .eq => 1 | .gt => 2)
+
+/-- The kinds of scalar fields, by number: a width, or what else it is. -/
+def scalarKind? (v : Val) : Except CoreTrap (IntTy ⊕ Bool) := do
+  match ← v.nat? with
+  | 0 => return .inl .u8 | 1 => return .inl .u16 | 2 => return .inl .u32
+  | 3 => return .inl .u64 | 4 => return .inl .usize
+  | 5 => return .inr true | 6 => return .inr false
+  | _ => throw .outOfRange
+
+def scalarWidth : IntTy ⊕ Bool → Nat
+  | .inl ty => ty.bytes | .inr true => 8 | .inr false => 4
 
 def sliceEq (a b : String) (i j n : Nat) : Bool := Id.run do
   let a := a.toUTF8; let b := b.toUTF8
@@ -166,8 +184,10 @@ def eval1 (p : Prim) (x : Val) : Except CoreTrap Val :=
   | .tag => do
     match x with
     | .ctor t _ _ _ => return .nat t
-    | .uint .u8 n => return .nat n.toNat
+    | .uint _ n => return .nat n.toNat
+    | .nat n => return .nat n
     | _ => throw .notCtor
+  | .promiseResult => Core.promiseResult x
   | .firstScalar => do
     let .ctor _ _ s _ := x | throw .notCtor
     return .uint .u64 (← readBytes s 0 8)
@@ -219,6 +239,13 @@ def eval2 (p : Prim) (x y : Val) : Except CoreTrap Val :=
   | .strAppend => return .str ((← x.str?) ++ (← y.str?))
   | .strPush => return .str ((← x.str?).push (← y.char?))
   | .strEq => return .bool ((← x.str?) == (← y.str?))
+  | .objField => do
+    let .ctor _ fs _ _ := x | throw .notCtor
+    let i ← y.nat?
+    if h : i < fs.size then return fs[i] else throw .fieldOutOfRange
+  | .objSetTag => do
+    let .ctor _ fs s id := x | throw .notCtor
+    return .ctor (← y.nat?) fs s id
   | .strLt => return .bool (decide ((← x.str?) < (← y.str?)))
   | .strCompare => return ordering (compare (← x.str?) (← y.str?))
   | .strGet => return .char ((← y.pos?).get (← x.str?))
@@ -257,6 +284,10 @@ def eval2 (p : Prim) (x y : Val) : Except CoreTrap Val :=
 
 def eval3 (p : Prim) (x y z : Val) : Except CoreTrap Val :=
   match p with
+  | .objSetField => do
+    let .ctor t fs s id := x | throw .notCtor
+    let i ← y.nat?
+    if i < fs.size then return .ctor t (fs.setIfInBounds i z) s id else throw .fieldOutOfRange
   | .natPowMod => return .nat (Nat.powMod (← x.nat?) (← y.nat?) (← z.nat?))
   | .strSet => return .str ((← y.pos?).set (← x.str?) (← z.char?))
   | .strExtract => return .str ((← y.pos?).extract (← x.str?) (← z.pos?))
@@ -279,6 +310,16 @@ def eval (p : Prim) (args : Array Val) : Except CoreTrap Val :=
   | p, #[x] => p.eval1 x
   | p, #[x, y] => p.eval2 x y
   | p, #[x, y, z] => p.eval3 x y z
+  | .objScalar, #[x, kind, word, offset] => do
+    let .ctor _ fs s _ := x | throw .notCtor
+    let kind ← scalarKind? kind
+    let n ← readBytes s (← scalarAt fs.size (← word.nat?) (← offset.nat?)) (scalarWidth kind)
+    return match kind with
+      | .inl ty => .uint ty n | .inr true => .float n | .inr false => .float32 n.toUInt32
+  | .objSetScalar, #[x, kind, word, offset, v] => do
+    let .ctor t fs s id := x | throw .notCtor
+    let at_ ← scalarAt fs.size (← word.nat?) (← offset.nat?)
+    return .ctor t fs (← writeScalar s at_ (scalarWidth (← scalarKind? kind)) v) id
   | .strMemEq, #[x, y, i, j, n] => do
     let a ← x.str?; let b ← y.str?
     let i ← i.nat?; let j ← j.nat?; let n ← n.nat?

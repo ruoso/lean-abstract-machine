@@ -22,6 +22,8 @@ structure State where
 
 structure Ctx where
   constants : NameMap ConstantInfo
+  /-- Whether a constant comes from another module, and is left out. -/
+  imported : Name → Bool
   /-- The recursors of each inductive type's declaration, by the type's name. -/
   recursors : NameMap (List RecursorVal)
 
@@ -147,7 +149,7 @@ def hints : ReducibilityHints → String
 
 partial def constant (n : Name) : M Unit := do
   if (← get).done.contains n then return
-  let some c := (← read).constants.find? n | throw (.userError s!"unknown constant {n}")
+  let some c := (← read).constants.find? n | if (← read).imported n then return else throw (.userError s!"unknown constant {n}")
   modify fun s => { s with done := s.done.insert n }
   for d in c.type.getUsedConstants do constant d
   if let some v := c.value? (allowOpaque := true) then
@@ -199,8 +201,8 @@ partial def constant (n : Name) : M Unit := do
     let all (xs : List String) : String := "[" ++ ",".intercalate xs ++ "]"
     put "inductive" (object [("ctors", all ctors), ("recs", all recs), ("types", all types)])
 
-/-- Write these constants, which must include all that they use. -/
-def export_ (constants : List ConstantInfo) : IO Unit := do
+/-- Write these constants. They must include all that they use, except what is imported. -/
+def export_ (constants : List ConstantInfo) (imported : Name → Bool := fun _ => false) : IO Unit := do
   let table : NameMap ConstantInfo := constants.foldl (fun m c => m.insert c.name c) {}
   let mut recursors : NameMap (List RecursorVal) := {}
   for (_, c) in table do
@@ -215,6 +217,6 @@ def export_ (constants : List ConstantInfo) : IO Unit := do
     for (n, c) in table do
       unless c.isUnsafe || c.isPartial do constant n
     for (n, _) in table do constant n
-  (go.run { constants := table, recursors }).run' {}
+  (go.run { constants := table, recursors, imported }).run' {}
 
 end LeanMachine.Export

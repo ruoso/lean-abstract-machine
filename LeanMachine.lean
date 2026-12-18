@@ -9,3 +9,4 @@ import LeanMachine.IRTest
 import LeanMachine.KernelTest
 import LeanMachine.MVarTest
 import LeanMachine.Compile
+import LeanMachine.LinkTest

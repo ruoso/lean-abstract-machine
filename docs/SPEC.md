@@ -34,6 +34,10 @@ Formalized for the values below.
 | `erased` | A removed type or proof |
 | `str s`, `array xs`, `bytes b` | String of Unicode characters, array of values, byte array |
 
+A Lean promise is a `ctor` with a tag that Lean does not use, whose field is its `cell`. The cell alone is the promise's result.
+
+**Loaded data.** Compiled Lean files don't say whether a small number is a `nat`, a small `uint`, an `int` or a constructor without fields, because Lean represents them all as the same tagged word. Such a word is loaded as a `nat`, and wherever the machine expects one of the others, it reads the number as that. A 64-bit `uint` or float that Lean has put in an object of its own is read in that form too. So a program that confuses these kinds gets an answer instead of a trap.
+
 Values have no layout or reference count. `Bool` and other enumerations are `uint` values, as the compiler represents them. A `Char` is a `u32`, and a string position is a `nat` counting bytes of UTF-8.
 
 **Addresses.** Lean's elaborator uses pointer equality to save work, so constructors have an allocation number, which stands in for the address. It counts the constructors made so far by the same task, so it is the same in every run. Other values get a new number each time they are asked for one.
@@ -77,7 +81,9 @@ Tasks and promises are named by their creator and a counter, or by a memo key, s
 
 Lean's `Task` and `IO.Promise` share references freely, so making each a machine task would trap. Instead, all of them run as **cooperative threads inside one machine task**. A thread runs until it waits for something unfinished; then the next one that is ready continues, in the order in which they became ready. There is one fixed schedule, so shared references are harmless. The cost is that nothing runs in parallel.
 
-Within these threads Lean's rules hold where they are deterministic: a second resolution of a promise is ignored, and `IO.getTaskState` answers for the fixed schedule. `waitAny` takes the first finished task in the list, or waits for the first. Each thread has its own standard streams. If all threads are waiting, the task traps with `deadlock`.
+Within these threads Lean's rules hold where they are deterministic: a second resolution of a promise is ignored, and `IO.getTaskState` answers for the fixed schedule. `waitAny` takes the first finished task in the list, or waits for the first. Each thread has its own standard streams. 
+
+**Dropped promises.** In Lean, a promise that is no longer referenced can't be resolved, so its result becomes `none`. `realizeConst` relies on this: when there is no error to report, it just drops the promise of an error. Here, that happens when no thread can run. Each waiting thread whose promise can't be reached from any waiting thread or constant then gets `none`. The result of a promise doesn't count as a reference to it. If there is no such promise, the task traps with `deadlock`.
 
 Machine tasks, promises and the memo table remain, for work that is known not to share references. Lean's code does not use them yet.
 
@@ -107,7 +113,7 @@ Runs that trap may report different traps under different schedules. These theor
 ### Open
 
 - **Parallelism.** Which of Lean's tasks could safely become machine tasks, and references created by `initialize` then have to be frozen after import.
-- **Dropped promises.** Lean's `Promise.result?` gives `none` if a promise is dropped unresolved, which exposes object lifetime. The machine needs a rule that doesn't, such as giving `none` when the responsible task ends.
+- **Dropped machine promises.** Awaiting one that nobody can resolve is a deadlock. The rule above covers only Lean's own promises.
 - **Compatibility.** Machine tasks trap on references that belong to others. [SHARED-STATE.md](SHARED-STATE.md) records what a search of the source found. How often it happens has to be measured, by running the elaborator and Mathlib's tactics with cross-task access logged.
 
 ## 5. Primitives
@@ -140,7 +146,13 @@ Specified. This is the complete list:
 - write the export;
 - write a message.
 
-Time, randomness, heartbeats and platform queries return fixed values. Files, processes, environment variables, networking and native libraries don't exist. At present a program gets one input, as a string, and has one output, where messages and the export both go. `Support.lean` contains the fixed answers.
+Time, randomness, heartbeats and platform queries return fixed values. Files, processes, environment variables, networking and native libraries don't exist. At present the compiler has one output, where messages and the export both go. Its inputs are values:
+
+- the source, as a string;
+- the compiled files of all imported modules, already decoded (`Olean.lean`). Lean's functions for files look in this list (`Files.lean`). A compiled file can only contain plain data; one with a function or reference in it is refused;
+- a table from names to functions: the code of the imported modules that are part of the program.
+
+`Support.lean` contains the fixed answers. Nothing checks that an imported file was compiled from its source. The external checker has to check the imports as well.
 
 ## 7. Resources
 
@@ -160,8 +172,8 @@ Implemented in `FromIR.lean`, and tested by comparing results with Lean's own in
 | `isShared` | Always yes, so a program takes the path that copies |
 | `set`, `setTag`, `uset`, `sset` | An updated copy, under the same name |
 | `reset`, `reuse` | Plain construction |
-| `box` | A check of the value's type; `f._boxed` is the same function as `f` |
-| `unbox` | A check of the value's type |
+| `box` | The same; `f._boxed` is the same function as `f` |
+| `unbox` | The value, read as the type that is expected |
 | An `@[extern]` function | The primitive for its C name, or a trap that names it |
 
 Giving a name to an updated copy is right only if nothing else still refers to the old value, which the IR guarantees.
@@ -170,9 +182,15 @@ C functions that Lean exports itself are linked by name. Anything else is a trap
 
 Not supported yet:
 
-- `lean_eval_const`, which runs code that was compiled during the same run. User-defined syntax and tactics need it.
-- Reading `.olean` files, which imports need.
+- Writing compiled files, so the machine can't produce what another file needs for importing this one.
+- `Kernel.isDefEq`, and arrays of floating-point numbers in compiled files.
 - Processes, networking and the SAT solver, which are left out on purpose.
+
+### Code compiled during the run
+
+Lean runs a file's own macros, notation and tactics while it compiles the rest of the file. `Eval.lean` interprets that code from its IR. The interpreter is a Lean program that runs on the machine, so the code it runs has no more power than any other. It calls functions of the program directly, through the table. It interprets everything else, including imported modules that aren't part of the program, whose `initialize` blocks it also runs. The machine has a few operations for it that make, read and update constructors at positions given as numbers.
+
+Values are never updated in place in interpreted code, so a loop over a large array takes quadratic time there.
 
 ## 9. How far the compiler runs
 

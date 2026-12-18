@@ -1,3 +1,4 @@
+import Std.Data.HashSet
 import LeanMachine.Prim
 
 /-!
@@ -44,6 +45,8 @@ inductive Sys where
   | threadMapIO | threadBindIO
   /-- Whether a task has finished: 2 if so, else 0. -/
   | threadState
+  /-- Make a promise: an object that refers to a cell. Its result is the cell itself, so
+  that holding the result is not the same as being able to resolve the promise. -/
   | newCell
   /-- Resolve a promise with `some` of a value. Later resolutions are ignored, as in Lean. -/
   | resolveCell
@@ -53,6 +56,8 @@ inductive Sys where
   | panic
   | initializing
   | endInit
+  /-- Make a constructor, given its tag, an array of fields and the number of scalar bytes. -/
+  | mkCtor
   deriving Repr, BEq
 
 inductive Expr where
@@ -67,7 +72,7 @@ inductive Expr where
   | prim (p : Prim) (xs : Array Var)
   /-- Read an array element, with a default for an index out of range. -/
   | arrGetD (d xs i : Var)
-  /-- Check that a value has the given fixed-width type. -/
+  /-- Read a value of the given fixed-width type, in whatever form it has. -/
   | unbox (ty : IntTy) (x : Var)
   /-- Full application: the argument count must match. -/
   | fap (f : FnId) (xs : Array Var)
@@ -104,7 +109,7 @@ inductive Body where
   | drop (x : Nat) (b : Body)
   /-- Replace field `i` of the constructor bound to `x`. Only this binding changes. -/
   | setField (x : Nat) (i : Nat) (y : Var) (b : Body)
-  | setScalar (x : Nat) (word offset : Nat) (y : Var) (b : Body)
+  | setScalar (x : Nat) (word offset width : Nat) (y : Var) (b : Body)
   | setTag (x : Nat) (tag : Nat) (b : Body)
   /-- Declare a join point of `arity` parameters, with body `jp`, for use in `b`. -/
   | join (arity : Nat) (jp b : Body)
@@ -179,6 +184,8 @@ structure Heap where
   result : Option Val := none
   output : Array String := #[]
   initialized : Bool := false
+  /-- The last allocation number in the input, which is plain data. -/
+  inputIds : Nat := 0
   /-- How many children this task has started. -/
   kids : Nat := 0
   /-- How many promises this task has created. -/
@@ -250,26 +257,6 @@ def applyClosure (prog : Program) (f : Val) (args : Array Val) (stack : List Fra
   | .ret x => if x.i = env.size then stack else .bind env joins b :: stack
   | _ => .bind env joins b :: stack
 
-/-! ## Scalar fields -/
-
-/-- The position of a scalar field among the scalar bytes. -/
-@[inline] def scalarAt (fields word offset : Nat) : Except CoreTrap Nat :=
-  if fields ≤ word then .ok (8 * (word - fields) + offset) else .error .fieldOutOfRange
-
-/-- Little endian. -/
-def writeBytes (b : ByteArray) (offset n : Nat) (v : UInt64) : Except CoreTrap ByteArray :=
-  if offset + n ≤ b.size then
-    .ok (n.fold (fun i _ b => b.set! (offset + i) (v >>> (8 * i).toUInt64).toUInt8) b)
-  else .error .fieldOutOfRange
-
-def zeros (n : Nat) : ByteArray := n.fold (fun _ _ b => b.push 0) (.emptyWithCapacity n)
-
-def writeScalar (b : ByteArray) (offset : Nat) : Val → Except CoreTrap ByteArray
-  | .uint ty n => writeBytes b offset ty.bytes n
-  | .float n => writeBytes b offset 8 n
-  | .float32 n => writeBytes b offset 4 n.toUInt64
-  | _ => .error .notUInt
-
 /-! ## The task's own state -/
 
 /-- The index of a reference, thunk or cell, if this task owns it. -/
@@ -305,6 +292,86 @@ def finish (h : Heap) (i : Nat) (v : Val) : Except CoreTrap Heap :=
 
 end Heap
 
+/-- A distinct number for each address, with well-mixed low bits: addresses are multiples of
+a power of two, which a hash table handles badly. -/
+@[inline] unsafe def addressKey (v : Val) : UInt64 :=
+  let k := (ptrAddrUnsafe v).toUInt64 * 0x9E3779B97F4A7C15
+  k ^^^ (k >>> 32)
+
+/-- Follow the values in `todo`. Each object is visited once. The state is passed as
+separate arguments so that it is updated in place. -/
+unsafe def Heap.reach (h : Heap) (found refs thunks cells : Std.HashSet Nat)
+    (seen : Std.HashSet UInt64) (todo : Array Val) : Std.HashSet Nat :=
+  if hn : todo.size = 0 then found
+  else
+    let v := todo[todo.size - 1]
+    let todo := todo.pop
+    match v with
+    | .ctor tag fs _ id =>
+      if fs.isEmpty || (id != 0 && id ≤ h.inputIds) then reach h found refs thunks cells seen todo
+      else
+        let (old, seen) := seen.containsThenInsert (addressKey v)
+        if old then reach h found refs thunks cells seen todo
+        else if tag == promiseTag then
+          match fs with
+          | #[.cell _ i] => reach h (found.insert i) refs thunks cells seen todo
+          | _ => reach h found refs thunks cells seen todo
+        else reach h found refs thunks cells seen (todo ++ fs)
+    | .clo _ xs | .array xs =>
+      if xs.isEmpty then reach h found refs thunks cells seen todo
+      else
+        let (old, seen) := seen.containsThenInsert (addressKey v)
+        if old then reach h found refs thunks cells seen todo
+        else reach h found refs thunks cells seen (todo ++ xs)
+    | .ref _ i =>
+      let (old, refs) := refs.containsThenInsert i
+      if old then reach h found refs thunks cells seen todo
+      else reach h found refs thunks cells seen (todo.push (h.refs[i]?.getD .erased))
+    | .thunk _ i =>
+      let (old, thunks) := thunks.containsThenInsert i
+      if old then reach h found refs thunks cells seen todo
+      else match h.thunks[i]? with
+        | some (.done v) | some (.suspended v) =>
+          reach h found refs thunks cells seen (todo.push v)
+        | none => reach h found refs thunks cells seen todo
+    | .cell _ i =>
+      let (old, cells) := cells.containsThenInsert i
+      if old then reach h found refs thunks cells seen todo
+      else match h.cells[i]? with
+        | some (.done v) => reach h found refs thunks cells seen (todo.push v)
+        | _ => reach h found refs thunks cells seen todo
+    | _ => reach h found refs thunks cells seen todo
+
+/-- What can be reached from the waiting threads and the constants: the cells of promises
+that could still be resolved, and the cells that threads will fill in. This looks at
+addresses to visit nothing twice; the answer does not depend on them. -/
+unsafe def Heap.awaitedUnsafe (h : Heap) : Std.HashSet Nat :=
+  let (found, todo) := h.cells.foldl (init := (({} : Std.HashSet Nat), h.consts.filterMap id)) fun s c =>
+    match c with
+    | .pending ws => ws.foldl (init := s) fun s stack => stack.foldl (init := s) fun (found, todo) frame =>
+      match frame with
+      | .bind env _ _ => (found, todo ++ env)
+      | .app args => (found, todo ++ args)
+      | .applyTo f => (found, todo.push f)
+      | .finish i => (found.insert i, todo)
+      | .const _ | .thunk _ | .wait => (found, todo)
+    | .done _ => s
+  h.reach found {} {} {} {} todo
+
+@[implemented_by Heap.awaitedUnsafe]
+opaque Heap.awaited (h : Heap) : Std.HashSet Nat
+
+/-- Nothing can run. As in Lean, a promise that can no longer be resolved, because nothing
+refers to it, has the result `none`. Gives that to all threads waiting for such a promise. -/
+def Heap.dropPromises (h : Heap) : Heap := Id.run do
+  let awaited := h.awaited
+  let mut out := h
+  for c in h.cells, i in [0:h.cells.size] do
+    if let .pending (_ :: _) := c then
+      unless awaited.contains i do
+        if let .ok h := out.finish i (.ctor 0 #[]) then out := h
+  return out
+
 /-- Run the next thread that can, or end the task. -/
 def dispatch (ids : Nat) (h : Heap) : Act :=
   match h.ready with
@@ -316,7 +383,12 @@ def dispatch (ids : Nat) (h : Heap) : Act :=
     | [] =>
       match h.result with
       | some v => .finish v
-      | none => .trap .deadlock
+      | none =>
+        let h := h.dropPromises
+        match h.later.reverse with
+        | (v, stack) :: ready =>
+          .local { control := .ret v, stack, ids, heap := { h with ready, later := [] } }
+        | [] => .trap .deadlock
 
 /-- An object's address is eight times its allocation number. A value that Lean
 represents as a tagged word gets an odd number. Anything else gets a new number
@@ -387,12 +459,16 @@ def Sys.eval (t : TaskId) (op : Sys) (args : Array Val) (ids : Nat) (h : Heap) :
     | none => throw .danglingRef
   | .newCell, #[] =>
     let (i, h) := h.newCell (.pending [])
-    .ok (.cell t i, ids, h)
+    .ok (.ctor promiseTag #[.cell t i] .empty (ids + 1), ids + 1, h)
   | .resolveCell, #[v, x] => do
+    let x ← promiseResult x
     return (.unit, ids + 1, ← h.finish (← owned t x) (.ctor 1 #[v] .empty (ids + 1)))
   | .output, #[s] => do return (.unit, ids, { h with output := h.output.push (← s.str?) })
   | .panic, #[d, s] => do return (d, ids, { h with output := h.output.push (← s.str?) })
   | .initializing, #[] => .ok (.bool !h.initialized, ids, h)
+  | .mkCtor, #[tag, fs, n] => do
+    let fs ← fs.array?; let n ← n.nat?
+    return (.ctor (← tag.nat?) fs (if n = 0 then .empty else zeros n) (ids + 1), ids + 1, h)
   | .endInit, #[] => .ok (.unit, ids, { h with initialized := true })
   | _, _ => .error .primArity
 
@@ -468,8 +544,8 @@ def waitCell (i : Nat) (stack : List Frame) (ids : Nat) (h : Heap) : Act :=
       let v := a[n]?.getD vd
       let env := after (after (after env d) xs) i
       .local { control := .run (env.push v) joins b, stack, ids, heap }
-  | .unbox ty x => read env x fun v => check (v.uint? ty) fun _ =>
-    .local { control := .run (env.push v) joins b, stack, ids, heap }
+  | .unbox ty x => read env x fun v => check (v.uint? ty) fun n =>
+    .local { control := .run (env.push (.uint ty n)) joins b, stack, ids, heap }
   | .pap f xs => vars xs fun vs =>
     let env := afterAll env xs
     if h : f < prog.size then
@@ -571,11 +647,11 @@ def act (prog : Program) (t : TaskId) (c : Cfg) : Act :=
           .local { control := .run env joins b, stack, ids, heap }
         else .trap .fieldOutOfRange
       | _ => .trap .notCtor
-    | .setScalar x word offset y b => read env ⟨x, true⟩ fun vx => read env y fun v =>
+    | .setScalar x word offset width y b => read env ⟨x, true⟩ fun vx => read env y fun v =>
       let env := after (env.setIfInBounds x .erased) y
       match vx with
       | .ctor tag fs s id => check (scalarAt fs.size word offset) fun at_ =>
-        check (writeScalar s at_ v) fun s =>
+        check (writeScalar s at_ width v) fun s =>
         .local { control := .run (env.setIfInBounds x (.ctor tag fs s id)) joins b, stack, ids, heap }
       | _ => .trap .notCtor
     | .setTag x tag b => read env ⟨x, true⟩ fun vx =>
@@ -603,6 +679,7 @@ def act (prog : Program) (t : TaskId) (c : Cfg) : Act :=
       match v with
       | .ctor tag _ _ _ => branch tag
       | .uint _ n => branch n.toNat
+      | .nat n => branch n
       | _ => .trap .notCtor
     | .unreachable => .trap .unreachable
     | .missing name => .trap (.missing name)

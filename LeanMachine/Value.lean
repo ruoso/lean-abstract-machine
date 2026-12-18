@@ -181,6 +181,11 @@ inductive CoreTrap where
   | missing (name : String)
   deriving Repr, BEq
 
+def readBytes (b : ByteArray) (offset n : Nat) : Except CoreTrap UInt64 :=
+  if offset + n ≤ b.size then
+    .ok (n.fold (fun i _ r => r ||| ((b.get! (offset + i)).toUInt64 <<< (8 * i).toUInt64)) 0)
+  else .error .fieldOutOfRange
+
 namespace Val
 
 /-- The low bits of `n`, as a value of the given type. -/
@@ -200,7 +205,11 @@ def char (c : Char) : Val := .uint .u32 c.toNat.toUInt64
 /-- A comparison result: Lean represents `Bool` as a byte. -/
 @[inline] def bool (b : Bool) : Val := .uint .u8 (if b then 1 else 0)
 
-/-! Each of these reads a value of one kind, and traps on any other. -/
+/-! Each of these reads a value of one kind, and traps on any other.
+
+A file of compiled Lean data does not say what a tagged word is: a small number, a small
+fixed-width value or a constructor without fields. It is loaded as a number, so the
+readers of the other kinds accept numbers too. -/
 
 @[inline] def nat? : Val → Except CoreTrap Nat
   | .nat n => .ok n
@@ -212,15 +221,26 @@ def char (c : Char) : Val := .uint .u32 c.toNat.toUInt64
 
 @[inline] def int? : Val → Except CoreTrap Int
   | .int n => .ok n
+  -- Lean keeps a small integer in the low 32 bits of a tagged word, and a large natural
+  -- number is the same object as the integer.
+  | .nat n => .ok (if n < 2 ^ 63 then Int.bmod n (2 ^ 32) else n)
   | _ => .error .notInt
+
+/-- A fixed-width value in the form of an ordinary object: a small one is a tagged word,
+a 64-bit one is a constructor that has only those bytes. -/
+def boxed? (ty : IntTy) : Val → Except CoreTrap UInt64
+  | .nat n => if n < 2 ^ ty.bits then .ok (.ofNat n) else .error .notUInt
+  | .ctor 0 fs s _ =>
+    if fs.isEmpty ∧ s.size = 8 ∧ ty.bytes = 8 then readBytes s 0 8 else .error .notUInt
+  | _ => .error .notUInt
 
 @[inline] def uint? (ty : IntTy) : Val → Except CoreTrap UInt64
   | .uint ty' n => if ty' = ty then .ok n else .error .notUInt
-  | _ => .error .notUInt
+  | v => boxed? ty v
 
 @[inline] def float? : Val → Except CoreTrap Float
   | .float b => .ok (.ofBits b)
-  | _ => .error .notFloat
+  | v => return .ofBits (← v.boxed? .u64)
 
 @[inline] def float32? : Val → Except CoreTrap Float32
   | .float32 b => .ok (.ofBits b)
@@ -259,15 +279,42 @@ partial def list? (v : Val) : Except CoreTrap (List Val) :=
   go #[] v
 where
   go (acc : Array Val) : Val → Except CoreTrap (List Val)
-    | .ctor 0 #[] _ _ => .ok acc.toList
+    | .ctor 0 #[] _ _ | .nat 0 => .ok acc.toList
     | .ctor 1 #[v, vs] _ _ => go (acc.push v) vs
     | _ => .error .notCtor
 
 end Val
 
-def readBytes (b : ByteArray) (offset n : Nat) : Except CoreTrap UInt64 :=
+/-- The tag of the object that stands for a Lean promise. Lean's constructors have smaller ones. -/
+def promiseTag : Nat := 1000
+
+/-- The cell that a promise refers to. -/
+def promiseResult : Val → Except CoreTrap Val
+  | .ctor tag #[c] _ _ => if tag = promiseTag then .ok c else .error .notPromise
+  | _ => .error .notPromise
+
+/-! ## Scalar fields -/
+
+/-- The position of a scalar field among the scalar bytes. -/
+@[inline] def scalarAt (fields word offset : Nat) : Except CoreTrap Nat :=
+  if fields ≤ word then .ok (8 * (word - fields) + offset) else .error .fieldOutOfRange
+
+/-- Little endian. -/
+def writeBytes (b : ByteArray) (offset n : Nat) (v : UInt64) : Except CoreTrap ByteArray :=
   if offset + n ≤ b.size then
-    .ok (n.fold (fun i _ r => r ||| ((b.get! (offset + i)).toUInt64 <<< (8 * i).toUInt64)) 0)
+    .ok (n.fold (fun i _ b => b.set! (offset + i) (v >>> (8 * i).toUInt64).toUInt8) b)
   else .error .fieldOutOfRange
+
+def zeros (n : Nat) : ByteArray := n.fold (fun _ _ b => b.push 0) (.emptyWithCapacity n)
+
+/-- Write a scalar field that is `width` bytes wide. -/
+def writeScalar (b : ByteArray) (offset width : Nat) : Val → Except CoreTrap ByteArray
+  | .uint ty n => if ty.bytes = width then writeBytes b offset width n else .error .notUInt
+  | .float n => if width = 8 then writeBytes b offset 8 n else .error .notFloat
+  | .float32 n => if width = 4 then writeBytes b offset 4 n.toUInt64 else .error .notFloat
+  | .nat n => if n < 2 ^ (8 * width) then writeBytes b offset width (.ofNat n) else .error .notUInt
+  | .ctor 0 ⟨[]⟩ s _ => do
+    if s.size = 8 ∧ width = 8 then writeBytes b offset 8 (← readBytes s 0 8) else throw .notUInt
+  | _ => .error .notUInt
 
 end LeanMachine.Core

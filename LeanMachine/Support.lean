@@ -112,8 +112,7 @@ def trace {α : Type} (_ : String) (f : Unit → α) : α := f ()
 def sleep {α : Type} (_ : UInt32) (f : Unit → α) : α := f ()
 def profile {α : Type} (_ : @& String) (_ : @& Options) (f : Unit → α) (_ : Name) : α := f ()
 def forget {α : Type} (_ : α) : BaseIO Unit := return
-def deepCopy {α : Type} (a : @& α) : BaseIO α := return a
-def noModInit (_ : @& String) : IO Bool := return false
+def deepCopy {α : Type} (a : @& α) : IO α := return a
 def noModule (_ : @& Name) : BaseIO Unit := return
 
 unsafe def shareCommon {σ : Type} {α : Type} (_ : @& Unit) (s : σ) (a : α) : α × σ := (a, s)

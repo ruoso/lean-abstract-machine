@@ -1,0 +1,146 @@
+import Lean
+import LeanMachine.Value
+
+/-!
+# Loading compiled Lean data
+
+Reads `.olean` and `.ir` files into values of the machine. This runs outside the machine,
+which gets the values as input. Such files hold plain data only: a file with a function,
+reference, thunk or task in it is refused.
+-/
+
+namespace LeanMachine.Olean
+
+open Lean
+open LeanMachine.Core (Val)
+
+/-- The objects of one file, by position. -/
+structure Region where
+  base : Nat
+  size : Nat
+  /-- The value of the object at each multiple of eight bytes, if one starts there. -/
+  objects : Array Val
+  root : Val
+  deriving Inhabited
+
+/-- The bytes before the first object: the header, the size of the data and the root. -/
+def dataStart : Nat := 104
+
+@[inline] def word (b : ByteArray) (i : Nat) : UInt64 :=
+  let at_ (k : Nat) : UInt64 := (b.get! (i + k)).toUInt64 <<< (8 * k).toUInt64
+  at_ 0 ||| at_ 1 ||| at_ 2 ||| at_ 3 ||| at_ 4 ||| at_ 5 ||| at_ 6 ||| at_ 7
+
+/-- The value that a word of the file refers to: a number, or an object of this file or
+of one that it builds on. -/
+def resolve (deps : Array Region) (base : Nat) (objects : Array Val) (w : UInt64) :
+    Except String Val := do
+  if w &&& 1 = 1 then return .nat (w >>> 1).toNat
+  let a := w.toNat
+  if base ≤ a then
+    if let some v := objects[(a - base) / 8]? then return v
+  for d in deps do
+    if d.base ≤ a && a < d.base + d.size then
+      if let some v := d.objects[(a - d.base) / 8]? then return v
+  throw s!"reference to an unknown address {a}"
+
+/-- Read a file that builds on `deps`. `ids` is the last allocation number in use. -/
+def load (b : ByteArray) (deps : Array Region) (ids : Nat) : Except String (Region × Nat) := do
+  if b.size < dataStart || b.extract 0 5 != "olean".toUTF8 then throw "not a compiled Lean file"
+  if b.get! 5 != 4 then throw s!"unsupported file version {b.get! 5}"
+  let base := (word b 80).toNat
+  let stop := 96 + (word b 88).toNat
+  if stop > b.size then throw "the file is too short"
+  let mut objects : Array Val := .emptyWithCapacity (stop / 8)
+  let mut ids := ids
+  let mut p := dataStart
+  while p < stop do
+    -- The space of the previous object, and the header, hold no values.
+    while objects.size < p / 8 do objects := objects.push .erased
+    let header := word b p
+    let size := ((header >>> 32) &&& 0xffff).toNat
+    let other := ((header >>> 48) &&& 0xff).toNat
+    let tag := (header >>> 56).toNat
+    let (v, length) ← if tag ≤ 243 then
+        if size < 8 + 8 * other || p + size > stop then throw s!"bad constructor at {p}"
+        let mut fields := .emptyWithCapacity other
+        for i in [0:other] do
+          fields := fields.push (← resolve deps base objects (word b (p + 8 + 8 * i)))
+        let scalars := if size = 8 + 8 * other then .empty else b.extract (p + 8 + 8 * other) (p + size)
+        ids := ids + 1
+        pure (Val.ctor tag fields scalars ids, size)
+      else
+        let n := (word b (p + 8)).toNat
+        match tag with
+        | 246 =>
+          if p + 24 + 8 * n > stop then throw s!"bad array at {p}"
+          let mut xs := .emptyWithCapacity n
+          for i in [0:n] do xs := xs.push (← resolve deps base objects (word b (p + 24 + 8 * i)))
+          pure (.array xs, 24 + 8 * n)
+        | 248 =>
+          if other != 1 then throw "arrays of floating-point numbers are not supported"
+          if p + 24 + n > stop then throw s!"bad byte array at {p}"
+          pure (.bytes (b.extract (p + 24) (p + 24 + n)), 24 + n)
+        | 249 =>
+          if n = 0 || p + 32 + n > stop then throw s!"bad string at {p}"
+          let some s := String.fromUTF8? (b.extract (p + 32) (p + 31 + n)) | throw s!"bad string at {p}"
+          pure (.str s, 32 + n)
+        | 250 =>
+          if b.get! 6 &&& 1 = 0 then throw "unsupported format of large numbers"
+          -- The sign is that of the number of 64-bit digits.
+          let digits := Int.bmod ((word b (p + 8)) >>> 32).toNat (2 ^ 32)
+          let count := digits.natAbs
+          if p + 24 + 8 * count > stop then throw s!"bad number at {p}"
+          let mut m := 0
+          for i in [0:count] do m := m ||| ((word b (p + 24 + 8 * i)).toNat <<< (64 * i))
+          -- A small natural number is never stored like this, but an integer may be.
+          let v : Val := if digits < 0 then .int (-m) else if m < 2 ^ 63 then .int m else .nat m
+          pure (v, 24 + 8 * count)
+        | _ => throw s!"an object of kind {tag}, which is not plain data"
+    objects := objects.push v
+    p := p + (length + 7) / 8 * 8
+  let root ← resolve deps base objects (word b 96)
+  return ({ base, size := b.size, objects, root }, ids)
+
+/-- What compiled files a module has, besides the first. A file builds on those before it. -/
+def groups : List (List String) := [["olean", "olean.server", "olean.private"], ["ir.sig", "ir"]]
+
+/-- All modules that the given ones need, themselves included. -/
+partial def closure (imports : Array Name) : IO (Array Name) := do
+  let mut seen : NameSet := {}
+  let mut out := #[]
+  let mut todo := imports
+  while h : todo.size > 0 do
+    let m := todo[todo.size - 1]
+    todo := todo.pop
+    if seen.contains m then continue
+    seen := seen.insert m
+    out := out.push m
+    let (data, _) ← readModuleData (← findOLean m)
+    for i in data.imports do todo := todo.push i.module
+    -- Imports that only the module itself sees.
+    let priv := (← findOLean m).addExtension "private"
+    if ← priv.pathExists then
+      let parts ← readModuleDataParts #[← findOLean m, (← findOLean m).addExtension "server", priv]
+      for (d, _) in parts do for i in d.imports do todo := todo.push i.module
+  return out
+
+/-- The files of these modules, as the array that `Files.install` expects. -/
+def files (modules : Array Name) (ids : Nat) : IO (Array Val × Nat) := do
+  let mut out := #[]
+  let mut ids := ids
+  for m in modules do
+    let path ← findOLean m
+    for group in groups do
+      let mut deps := #[]
+      for ext in group do
+        let f := path.withExtension ext
+        if !(← f.pathExists) then continue
+        match load (← IO.FS.readBinFile f) deps ids with
+        | .error e => throw (.userError s!"{f}: {e}")
+        | .ok (r, ids') =>
+          ids := ids'
+          deps := deps.push r
+          out := out.push (.ctor 0 #[.str (modToFilePath "lib" m ext).toString, .nat r.size, r.root])
+  return (out, ids)
+
+end LeanMachine.Olean

@@ -3,7 +3,7 @@ import Lean.Data.Name
 /-!
 # Which Lean function replaces each C function
 
-The names refer to `Support.lean`, which is not imported here: its code runs on the
+The names refer to `Support.lean`, `Files.lean` and `Eval.lean`, which are not imported here: their code runs on the
 machine, and is not part of the runner.
 -/
 
@@ -43,7 +43,7 @@ def links : List (String × Lean.Name) :=
    ("lean_io_realpath", `LeanMachine.Support.samePath),
    ("lean_io_app_path", `LeanMachine.Support.appPath),
    ("lean_get_current_time", `LeanMachine.Support.now),
-   ("lean_io_metadata", `LeanMachine.Support.noFile),
+   ("lean_io_metadata", `LeanMachine.Files.metadata),
    ("lean_io_prim_handle_mk", `LeanMachine.Support.noOpen),
    ("lean_io_remove_file", `LeanMachine.Support.noRemove),
    ("lean_io_create_tempfile", `LeanMachine.Support.noTemp),
@@ -63,7 +63,10 @@ def links : List (String × Lean.Name) :=
    ("lean_profileit", `LeanMachine.Support.profile),
    ("lean_runtime_forget", `LeanMachine.Support.forget),
    ("lean_runtime_deep_copy", `LeanMachine.Support.deepCopy),
-   ("lean_run_mod_init_core", `LeanMachine.Support.noModInit),
+   ("lean_run_mod_init_core", `LeanMachine.Eval.modInit),
+   ("lean_run_init", `LeanMachine.Eval.runInit),
+   ("lean_eval_const", `LeanMachine.Eval.evalConst),
+   ("lean_compacted_region_read", `LeanMachine.Files.readRegion),
    ("lean_mark_non_native_module", `LeanMachine.Support.noModule),
    ("lean_state_sharecommon", `LeanMachine.Support.shareCommon),
    ("lean_sharecommon_eq", `LeanMachine.Support.shareEq),

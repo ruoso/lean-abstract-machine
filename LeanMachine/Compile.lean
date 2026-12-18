@@ -1,6 +1,7 @@
 import Lean
 import LeanMachine.Support
 import LeanMachine.Export
+import LeanMachine.Eval
 
 /-! # Programs that run on the machine: the Lean compiler itself -/
 
@@ -29,7 +30,24 @@ def streams (_ : String) : IO Unit := do
   let (a, _) ← IO.ofExcept (← IO.wait a)
   IO.println s!"{a}; {b}"
 
-/-- Compile a Lean file that imports nothing, and write what it declares in the format
+/-- A promise that is dropped without being resolved has the result `none`. One that is only
+resolved by a thread that waits for such a promise still gets its value. -/
+def promises (_ : String) : IO Unit := do
+  let late ← IO.Promise.new (α := Nat)
+  let dropped ← do
+    let p ← IO.Promise.new (α := Nat)
+    pure p.result?
+  let _ ← IO.mapTask (t := dropped) fun r => late.resolve (if r.isNone then 7 else 8)
+  IO.println s!"{late.result?.get} {dropped.get}"
+
+/-- A thread that waits for a promise that only it can resolve. -/
+def deadlock (_ : String) : IO Unit := do
+  let p ← IO.Promise.new (α := Nat)
+  let r := p.result?.get
+  p.resolve (r.getD 0)
+  IO.println "unreachable"
+
+/-- Compile a Lean file, and write what it declares in the format
 of proof checkers. The first line of the input is the name of the module. -/
 unsafe def compile (input : String) : IO Unit := do
   let module := (input.takeWhile (· != '\n')).toString
@@ -37,6 +55,15 @@ unsafe def compile (input : String) : IO Unit := do
   Lean.enableInitializersExecution
   let some env ← Lean.Elab.runFrontend source {} (module ++ ".lean") module.toName
     | throw (.userError "the file has errors")
-  Export.export_ (env.constants.map₂.toList.map (·.2))
+  Export.export_ (env.constants.map₂.toList.map (·.2)) fun n => (env.getModuleIdxFor? n).isSome
+
+/-- The same on the machine, which also gets the files to import and the functions that
+they can call. -/
+unsafe def compileWith (input : String) (files : Array Files.File)
+    (builtins : Array (Array Eval.Builtin)) : IO Unit := do
+  Files.install files
+  Eval.builtinsRef.set builtins
+  Lean.searchPathRef.set ["lib"]
+  compile input
 
 end LeanMachine.Compile

@@ -127,7 +127,11 @@ def operations : List (String × Impl) :=
      ("lean_byte_array_copy_slice", .bytesCopySlice),
      -- These only advise Lean's runtime.
      ("lean_runtime_mark_persistent", .last 1), ("lean_sharecommon_quick", .last 1), ("lean_void_mk", .last 1),
-     ("lean_expr_data", .firstScalar)]
+     ("lean_expr_data", .firstScalar),
+     -- For the interpreter in `Eval.lean`.
+     ("lean_machine_tag", .tag), ("lean_machine_field", .objField),
+     ("lean_machine_set_field", .objSetField), ("lean_machine_set_tag", .objSetTag),
+     ("lean_machine_scalar", .objScalar), ("lean_machine_set_scalar", .objSetScalar)]
   let sys : List (String × Sys) :=
     [("lean_st_mk_ref", .mkRef), ("lean_st_ref_get", .getRef), ("lean_st_ref_put", .setRef),
      ("lean_st_ref_set", .setRef), ("lean_st_ref_take", .takeRef), ("lean_st_ref_swap", .swapRef),
@@ -135,7 +139,7 @@ def operations : List (String × Impl) :=
      ("lean_task_pure", .threadPure), ("lean_io_promise_new", .newCell),
      ("lean_io_promise_resolve", .resolveCell), ("lean_io_get_task_state", .threadState),
      ("lean_panic_fn_borrowed", .panic), ("lean_panic_fn", .panic),
-     ("lean_machine_output", .output), ("lean_io_initializing", .initializing)]
+     ("lean_machine_output", .output), ("lean_machine_ctor", .mkCtor), ("lean_io_initializing", .initializing)]
   prims.map (fun (n, p) => (n, .prim p)) ++ sys.map (fun (n, op) => (n, .sys op)) ++
   -- Priorities and the other hints to Lean's scheduler are ignored.
   [("lean_task_spawn", .sysWith .threadSpawn [0]), ("lean_task_map", .sysWith .threadMap [0, 1]),
@@ -145,7 +149,7 @@ def operations : List (String × Impl) :=
    ("lean_array_get", .arrGetD), ("lean_array_get_borrowed", .arrGetD),
    ("lean_thunk_get_own", .force), ("lean_thunk_get", .force),
    ("lean_task_get_own", .wait), ("lean_task_get", .wait), ("lean_io_wait", .wait),
-   ("lean_io_promise_result_opt", .prim (.last 1)), ("lean_io_get_tid", .thread)] ++
+   ("lean_io_promise_result_opt", .prim .promiseResult), ("lean_io_get_tid", .thread)] ++
   links.map (fun (n, f) => (n, .lean f))
 
 def operationTable : Std.HashMap String Impl := .ofList operations
@@ -372,8 +376,14 @@ partial def body (s : Scope) : FnBody → Except Reason Code
     let used := addArgs 0 #[y]
     return { body := .setField (← s.lvl x) i (← s.arg live y) c.body, live := live ||| used,
              dead := (c.dead ^^^ (c.dead &&& used)).remove x }
-  | .uset x n y b => scalar s x n 0 y b
-  | .sset x n o y _ b => scalar s x n o y b
+  | .uset x n y b => scalar s x n 0 8 y b
+  | .sset x n o y ty b => do
+    let width ← match ty, intTy? ty with
+      | _, some ty => pure ty.bytes
+      | .float, _ => pure 8
+      | .float32, _ => pure 4
+      | _, _ => throw "scalar field of an unsupported type"
+    scalar s x n o width y b
   | .setTag x tag b => do
     let c ← body s b
     return { body := .setTag (← s.lvl x) tag c.body, live := c.live.add x, dead := c.dead.remove x }
@@ -402,10 +412,10 @@ partial def body (s : Scope) : FnBody → Except Reason Code
     return { body := .jmp k (← s.args live ys), live := addArgs live ys }
   | .unreachable => return { body := .unreachable, live := 0 }
 where
-  scalar (s : Scope) (x : VarId) (n o : Nat) (y : VarId) (b : FnBody) : Except Reason Code := do
+  scalar (s : Scope) (x : VarId) (n o width : Nat) (y : VarId) (b : FnBody) : Except Reason Code := do
     let c ← body s b
     let live := c.live.add x
-    return { body := .setScalar (← s.lvl x) n o (← s.var live y) c.body, live := live.add y,
+    return { body := .setScalar (← s.lvl x) n o width (← s.var live y) c.body, live := live.add y,
              dead := (c.dead.remove x).remove y }
 
 /-- Translate one declaration, with the reason if it is not supported. -/

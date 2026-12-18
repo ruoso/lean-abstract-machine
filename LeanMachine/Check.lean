@@ -199,9 +199,11 @@ def line (s : String) : M Unit := do
         modify fun s => { s with exprs := s.exprs.push e }
       else declaration kind body
 
-/-- Check a whole file. Answers how many declarations were checked and skipped, and the axioms. -/
-def check (input : String) : IO State := do
-  let mut s : State := { env := (← mkEmptyEnvironment).toKernelEnv }
+/-- Check a whole file, which may use what `imports` declare. Answers how many declarations were checked and skipped, and the axioms. -/
+def check (input : String) (imports : Array Name := #[]) : IO State := do
+  let env ← if imports.isEmpty then mkEmptyEnvironment
+    else importModules (leakEnv := true) (imports.map ({ module := · })) {}
+  let mut s : State := { env := env.toKernelEnv }
   let mut i := 0
   for l in input.splitOn "\n" do
     i := i + 1
