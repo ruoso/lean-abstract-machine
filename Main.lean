@@ -1,4 +1,5 @@
 import LeanMachine.Load
+import LeanMachine.Check
 
 /-!
 # The runner
@@ -9,6 +10,7 @@ after a line with the name `MODULE` if there is one.
 
 * `--native` runs the same function with Lean itself, for comparison.
 * `--trace` says where the program was when it trapped.
+* `leanmachine check FILE` has Lean's kernel check what `compile` wrote.
 * `leanmachine missing` lists the functions that cannot be translated.
 -/
 
@@ -110,6 +112,10 @@ unsafe def main (args : List String) : IO UInt32 := do
     | [f] => IO.FS.readFile f
     | f :: m :: _ => pure (m ++ "\n" ++ (← IO.FS.readFile f))
     | [] => pure ""
+  if mainName == "check" then
+    let s ← Check.check input
+    IO.println s!"{s.checked} declarations checked, {s.skipped} unsafe or partial ones skipped, axioms: {s.axioms}"
+    return 0
   initSearchPath (← findSysroot) [".lake/build/lib/lean"]
   let t0 ← IO.monoMsNow
   let env ← importModules (leakEnv := true)

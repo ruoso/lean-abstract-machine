@@ -162,11 +162,15 @@ partial def constant (n : Name) : M Unit := do
   | .opaqueInfo v =>
     put "opaque" (← record v.toConstantVal [("all", ← names v.all), ("isUnsafe", toString v.isUnsafe),
       ("value", toString (← expr v.value))])
-  | .quotInfo v =>
-    -- All of them are added together.
-    for q in [``Quot, ``Quot.mk, ``Quot.lift, ``Quot.ind] do constant q
-    let kind := match v.kind with | .type => "type" | .ctor => "ctor" | .lift => "lift" | .ind => "ind"
-    put "quot" (← record v.toConstantVal [("kind", quoted kind)])
+  | .quotInfo _ =>
+    -- A checker adds all of them at once, and needs `Eq` for that.
+    let all := [``Quot, ``Quot.mk, ``Quot.lift, ``Quot.ind]
+    modify fun s => { s with done := all.foldl (·.insert ·) s.done }
+    constant ``Eq
+    for q in all do
+      let some (.quotInfo v) := (← read).constants.find? q | throw (.userError s!"unknown constant {q}")
+      let kind := match v.kind with | .type => "type" | .ctor => "ctor" | .lift => "lift" | .ind => "ind"
+      put "quot" (← record v.toConstantVal [("kind", quoted kind)])
   | .ctorInfo v => constant v.induct
   | .recInfo v => constant v.all.head!
   | .inductInfo v =>
