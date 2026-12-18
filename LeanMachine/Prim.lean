@@ -45,6 +45,8 @@ inductive Prim where
   | last (arity : Nat)
   /-- The tag of a constructor. -/
   | tag
+  /-- The first scalar field of a constructor, when it is 64 bits wide. -/
+  | firstScalar
   /-- Equality of hierarchical names, which are lists of strings and numbers. -/
   | nameEq
   | strOfList | strAppend | strPush | strLength | strByteSize | strEq | strLt | strCompare | strHash
@@ -166,6 +168,9 @@ def eval1 (p : Prim) (x : Val) : Except CoreTrap Val :=
     | .ctor t _ _ _ => return .nat t
     | .uint .u8 n => return .nat n.toNat
     | _ => throw .notCtor
+  | .firstScalar => do
+    let .ctor _ _ s _ := x | throw .notCtor
+    return .uint .u64 (← readBytes s 0 8)
   | .strOfList => return .str (.ofList (← (← x.list?).mapM Val.char?))
   | .strLength => return .nat (← x.str?).length
   | .strByteSize => return .nat (← x.str?).utf8ByteSize

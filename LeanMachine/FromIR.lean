@@ -126,7 +126,8 @@ def operations : List (String × Impl) :=
      ("lean_byte_array_get", .bytesGetD), ("lean_byte_array_set", .bytesSetD),
      ("lean_byte_array_copy_slice", .bytesCopySlice),
      -- These only advise Lean's runtime.
-     ("lean_runtime_mark_persistent", .last 1), ("lean_sharecommon_quick", .last 1)]
+     ("lean_runtime_mark_persistent", .last 1), ("lean_sharecommon_quick", .last 1), ("lean_void_mk", .last 1),
+     ("lean_expr_data", .firstScalar)]
   let sys : List (String × Sys) :=
     [("lean_st_mk_ref", .mkRef), ("lean_st_ref_get", .getRef), ("lean_st_ref_put", .setRef),
      ("lean_st_ref_set", .setRef), ("lean_st_ref_take", .takeRef), ("lean_st_ref_swap", .swapRef),

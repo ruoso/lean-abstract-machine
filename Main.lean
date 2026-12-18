@@ -110,7 +110,9 @@ unsafe def main (args : List String) : IO UInt32 := do
   let prog := built.program
   IO.eprintln s!"{prog.size} functions, {built.missing.size} untranslated"
   if mainName == "missing" then
-    for m in built.missing do IO.println m
+    -- The constants that initializers define have no code either.
+    for m in built.missing do
+      if !m.endsWith "no compiled body" then IO.println m
     return 0
   let t1 ← IO.monoMsNow
   IO.eprintln s!"built in {t1 - t0} ms"

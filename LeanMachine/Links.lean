@@ -99,6 +99,15 @@ def links : List (String × Lean.Name) :=
    ("lean_find_expr", `LeanMachine.Support.findExpr),
    ("lean_find_ext_expr", `LeanMachine.Support.findExtExpr),
    ("lean_expr_dbg_to_string", `LeanMachine.Support.exprToString),
-   ("lean_byteslice_beq", `LeanMachine.Support.byteSliceBeq)]
+   ("lean_byteslice_beq", `LeanMachine.Support.byteSliceBeq),
+   ("lean_add_decl", `LeanMachine.Support.kernelAddDecl),
+   ("lean_add_decl_without_checking", `LeanMachine.Support.kernelAddUnchecked),
+   ("lean_elab_add_decl", `LeanMachine.Support.elabAddDecl),
+   ("lean_elab_add_decl_without_checking", `LeanMachine.Support.elabAddUnchecked),
+   ("lean_mk_cases_on", `LeanMachine.Support.casesOn),
+   ("lean_kernel_check", `LeanMachine.Support.kernelCheck),
+   ("lean_kernel_whnf", `LeanMachine.Support.kernelWhnf),
+   ("lean_instantiate_level_mvars", `LeanMachine.InstantiateMVars.instantiateLevel),
+   ("lean_instantiate_expr_mvars", `LeanMachine.InstantiateMVars.instantiateExpr)]
 
 end LeanMachine

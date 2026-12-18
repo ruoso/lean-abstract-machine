@@ -265,4 +265,9 @@ where
 
 end Val
 
+def readBytes (b : ByteArray) (offset n : Nat) : Except CoreTrap UInt64 :=
+  if offset + n ≤ b.size then
+    .ok (n.fold (fun i _ r => r ||| ((b.get! (offset + i)).toUInt64 <<< (8 * i).toUInt64)) 0)
+  else .error .fieldOutOfRange
+
 end LeanMachine.Core

@@ -1,4 +1,5 @@
-import Lean
+import LeanMachine.Kernel
+import LeanMachine.InstantiateMVars
 
 /-!
 # Lean replacements for C functions
@@ -421,5 +422,45 @@ def byteSliceBeq (a b : @& ByteSlice) : Bool := Id.run do
   for i in [0:a.size] do
     if a[i]? != b[i]? then return false
   return true
+
+/-! ## The kernel
+
+The environment gets what a declaration adds to it, but nobody checks the declaration. -/
+
+@[extern "lean_environment_add"]
+opaque envAdd (env : Kernel.Environment) (c : ConstantInfo) : Kernel.Environment
+@[extern "lean_environment_mark_quot_init"]
+opaque markQuotInit (env : Kernel.Environment) : Kernel.Environment
+@[extern "lean_environment_quot_init"]
+opaque isQuotInit (env : Kernel.Environment) : Bool
+@[extern "lean_elab_environment_update_base_after_kernel_add"]
+opaque updateBase (env : Environment) (kenv : Kernel.Environment) : Environment
+
+def addDeclCore (env : Kernel.Environment) (d : Declaration) :
+    Except Kernel.Exception Kernel.Environment := do
+  if d matches .quotDecl && isQuotInit env then return env
+  let env := (← Kernel.declareIn env d).foldl envAdd env
+  return if d matches .quotDecl then markQuotInit env else env
+
+def kernelAddDecl (env : Kernel.Environment) (_ _ : USize) (d : @& Declaration)
+    (_ : @& Option IO.CancelToken) : Except Kernel.Exception Kernel.Environment :=
+  addDeclCore env d
+def kernelAddUnchecked (env : Kernel.Environment) (d : @& Declaration) :
+    Except Kernel.Exception Kernel.Environment :=
+  addDeclCore env d
+def elabAddDecl (env : Environment) (_ _ : USize) (d : @& Declaration)
+    (_ : @& Option IO.CancelToken) : Except Kernel.Exception Environment :=
+  updateBase env <$> addDeclCore env.toKernelEnv d
+def elabAddUnchecked (env : Environment) (d : @& Declaration) : Except Kernel.Exception Environment :=
+  updateBase env <$> addDeclCore env.toKernelEnv d
+
+def casesOn (env : Kernel.Environment) (n : @& Name) : Except Kernel.Exception Declaration :=
+  Kernel.mkCasesOn env.find? n
+
+/-- The type that a term has if it has one. -/
+def kernelCheck (env : Environment) (lctx : LocalContext) (e : Expr) : Except Kernel.Exception Expr :=
+  Kernel.runIn env.toKernelEnv.find? lctx (Kernel.infer · ) e
+def kernelWhnf (env : Environment) (lctx : LocalContext) (e : Expr) : Except Kernel.Exception Expr :=
+  Kernel.runIn env.toKernelEnv.find? lctx (Kernel.whnf ·) e
 
 end LeanMachine.Support

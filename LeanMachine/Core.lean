@@ -254,11 +254,6 @@ def applyClosure (prog : Program) (f : Val) (args : Array Val) (stack : List Fra
 @[inline] def scalarAt (fields word offset : Nat) : Except CoreTrap Nat :=
   if fields ≤ word then .ok (8 * (word - fields) + offset) else .error .fieldOutOfRange
 
-def readBytes (b : ByteArray) (offset n : Nat) : Except CoreTrap UInt64 :=
-  if offset + n ≤ b.size then
-    .ok (n.fold (fun i _ r => r ||| ((b.get! (offset + i)).toUInt64 <<< (8 * i).toUInt64)) 0)
-  else .error .fieldOutOfRange
-
 /-- Little endian. -/
 def writeBytes (b : ByteArray) (offset n : Nat) (v : UInt64) : Except CoreTrap ByteArray :=
   if offset + n ≤ b.size then
