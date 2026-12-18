@@ -14,7 +14,14 @@ None of them requires trusting the Lean code being run.
 
 ## Status
 
-Early. The [specification](docs/SPEC.md) is a draft, and only a small core is formalized. It runs the compiler's own output for small functions on numbers, lists, arrays and strings, and gets the same results as Lean. Constructors with scalar fields, floats, `Int` and all `IO` are still missing, so larger programs don't run yet.
+Lean's own compiler runs on the machine, with limits. It compiles `Init/Prelude.lean`, the first file of Lean's library, and the result is **byte for byte what Lean itself produces**: 2351 constants. Lean's kernel then checks that output. It takes 1.9 billion machine steps, which is about three minutes, against four seconds for Lean.
+
+What does not work yet:
+
+- **Imports.** Only files that start with `prelude` and import nothing can be compiled.
+- **Running code from the file being compiled.** A file that declares its own `syntax`, macro or tactic and uses it stops with a trap. Even `exact` and `rw` are declared that way, in `Init/Tactics.lean`, so tactic proofs are mostly out of reach until this works.
+
+The [specification](docs/SPEC.md) is a draft. The translation from Lean's compiler IR is tested but not proved correct.
 
 | File | Contents |
 |---|---|
@@ -22,18 +29,30 @@ Early. The [specification](docs/SPEC.md) is a draft, and only a small core is fo
 | [`Concurrent.lean`](LeanMachine/Concurrent.lean) | Tasks, promises, a shared memo table and scheduling, for any task language |
 | [`Determinism.lean`](LeanMachine/Determinism.lean) | Proofs about the concurrent layer |
 | [`docs/SHARED-STATE.md`](docs/SHARED-STATE.md) | What Lean and Mathlib share between tasks today, and how it fits |
-| [`Core.lean`](LeanMachine/Core.lean) | A small instruction set: closures, constructors, references |
-| [`Run.lean`](LeanMachine/Run.lean) | An executable runner with several schedules |
-| [`FromIR.lean`](LeanMachine/FromIR.lean) | Translation from Lean's compiler IR |
-| [`IRTest.lean`](LeanMachine/IRTest.lean) | Compiled Lean functions, compared with Lean's own results |
+| [`Core.lean`](LeanMachine/Core.lean), [`Value.lean`](LeanMachine/Value.lean), [`Prim.lean`](LeanMachine/Prim.lean) | The instruction set, its values and its primitive operations |
+| [`Run.lean`](LeanMachine/Run.lean) | Runners: several schedules, and a fast one proved to be a run of the machine |
+| [`FromIR.lean`](LeanMachine/FromIR.lean), [`Load.lean`](LeanMachine/Load.lean) | Translation from Lean's compiler IR, and building one program from all of Lean |
+| [`Support.lean`](LeanMachine/Support.lean), [`Links.lean`](LeanMachine/Links.lean) | Lean's C++ functions rewritten in Lean, so that they run on the machine too |
+| [`InstantiateMVars.lean`](LeanMachine/InstantiateMVars.lean), [`Kernel.lean`](LeanMachine/Kernel.lean) | The same for metavariables, and for what a declaration adds to the environment |
+| [`Compile.lean`](LeanMachine/Compile.lean), [`Export.lean`](LeanMachine/Export.lean) | The programs that run on the machine: the compiler, and the export |
+| [`Check.lean`](LeanMachine/Check.lean) | Has Lean's kernel check an export, outside the machine |
+| [`IRTest.lean`](LeanMachine/IRTest.lean), [`KernelTest.lean`](LeanMachine/KernelTest.lean), [`MVarTest.lean`](LeanMachine/MVarTest.lean) | Comparisons with Lean: compiled functions, all its inductive types, metavariables |
 | [`Test.lean`](LeanMachine/Test.lean) | Tests, checked during the build |
 
-The main result so far is `schedule_independence`: if any schedule runs a program to success, or to a deadlock, then every schedule can only end in that same state, after the same number of steps, and none of them can trap.
+The main proved result is `schedule_independence`: if any schedule runs a program to success, or to a deadlock, then every schedule can only end in that same state, after the same number of steps, and none of them can trap.
 
 ## Building
 
 ```
-lake build
+lake build       # also checks the proofs and runs the quick tests
+tests/run.sh     # compiles the Prelude on the machine and compares; about 3 minutes
 ```
 
-This also checks the proofs and runs the tests. There are no dependencies beyond the Lean version in `lean-toolchain`.
+There are no dependencies beyond the Lean version in `lean-toolchain`. To compile a file and check the result:
+
+```
+ulimit -s unlimited
+leanmachine=.lake/build/bin/leanmachine
+$leanmachine compile FILE MODULE > out.ndjson   # on the machine; add --native to use Lean
+$leanmachine check out.ndjson                   # with Lean's kernel
+```

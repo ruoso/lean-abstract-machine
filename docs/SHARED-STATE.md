@@ -2,6 +2,8 @@
 
 What Lean's elaborator, Mathlib and Mathlib's dependencies share between tasks, and how each kind fits the rules in [section 4 of the specification](SPEC.md#4-tasks).
 
+For now none of this matters in practice: Lean's tasks run as threads of one machine task, which may share references. It will when some of them run in parallel.
+
 This comes from a text search, followed by reading the code around the matches. It shows where sharing is possible, not how often it happens, and may miss references hidden behind other abstractions. Versions: Lean v4.37.0-rc1, without the language server; Mathlib `31ce06ea` (19 November 2026) with its dependencies.
 
 ## Mathlib and its dependencies
