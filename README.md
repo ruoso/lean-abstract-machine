@@ -14,7 +14,7 @@ None of them requires trusting the Lean code being run.
 
 ## Status
 
-Early. The [specification](docs/SPEC.md) is a draft, and only a small core is formalized. It runs the compiler's own output for small functions on numbers and lists, such as `fib`, and gets the same results as Lean. Strings, arrays and most primitives are still missing, so larger programs don't run yet.
+Early. The [specification](docs/SPEC.md) is a draft, and only a small core is formalized. It runs the compiler's own output for small functions on numbers, lists, arrays and strings, and gets the same results as Lean. Constructors with scalar fields, floats, `Int` and all `IO` are still missing, so larger programs don't run yet.
 
 | File | Contents |
 |---|---|

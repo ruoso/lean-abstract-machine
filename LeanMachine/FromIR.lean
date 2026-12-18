@@ -33,15 +33,53 @@ def intTy? : IRType → Option IntTy
 
 /-- The primitives, by the name of the C function that implements each in Lean. -/
 def prims : List (String × Prim) :=
-  [("lean_nat_add", .natAdd), ("lean_nat_sub", .natSub), ("lean_nat_mul", .natMul),
-   ("lean_nat_div", .natDiv), ("lean_nat_mod", .natMod), ("lean_nat_dec_eq", .natDecEq),
-   ("lean_nat_dec_lt", .natDecLt), ("lean_nat_dec_le", .natDecLe)] ++
-  [("uint8", IntTy.u8), ("uint16", .u16), ("uint32", .u32), ("uint64", .u64),
-    ("usize", .usize)].flatMap fun (s, ty) =>
-    [(s!"lean_{s}_add", .uintAdd ty), (s!"lean_{s}_sub", .uintSub ty),
-     (s!"lean_{s}_mul", .uintMul ty), (s!"lean_{s}_dec_eq", .uintDecEq ty),
-     (s!"lean_{s}_dec_lt", .uintDecLt ty), (s!"lean_{s}_dec_le", .uintDecLe ty),
-     (s!"lean_{s}_of_nat", .uintOfNat ty), (s!"lean_{s}_to_nat", .uintToNat ty)]
+  let tys := [("uint8", IntTy.u8), ("uint16", .u16), ("uint32", .u32), ("uint64", .u64),
+    ("usize", .usize)]
+  let bin : List (String × Core.BinOp) := [("add", .add), ("sub", .sub), ("mul", .mul),
+    ("div", .div), ("mod", .mod), ("land", .land), ("lor", .lor)]
+  let cmp : List (String × Core.Cmp) := [("dec_eq", .eq), ("dec_lt", .lt), ("dec_le", .le)]
+  let natBin : List (String × Core.BinOp) := bin ++ [("pow", .pow), ("gcd", .gcd),
+    ("lxor", .xor), ("shiftl", .shl), ("shiftr", .shr), ("div_exact", .div)]
+  let uintBin : List (String × Core.BinOp) := bin ++ [("xor", .xor), ("shift_left", .shl),
+    ("shift_right", .shr)]
+  natBin.map (fun (n, op) => (s!"lean_nat_{n}", .natBin op)) ++
+  cmp.map (fun (n, op) => (s!"lean_nat_{n}", .natCmp op)) ++
+  [("lean_nat_log2", .natLog2), ("lean_nat_pred", .natPred)] ++
+  tys.flatMap (fun (s, ty) =>
+    uintBin.map (fun (n, op) => (s!"lean_{s}_{n}", .uintBin ty op)) ++
+    cmp.map (fun (n, op) => (s!"lean_{s}_{n}", .uintCmp ty op)) ++
+    tys.map (fun (s', ty') => (s!"lean_{s}_to_{s'}", .uintCast ty ty')) ++
+    [(s!"lean_{s}_complement", .uintNot ty), (s!"lean_{s}_neg", .uintNeg ty),
+     (s!"lean_{s}_log2", .uintLog2 ty), (s!"lean_{s}_of_nat", .uintOfNat ty),
+     (s!"lean_{s}_of_nat_mk", .uintOfNat ty), (s!"lean_{s}_to_nat", .uintToNat ty),
+     (s!"lean_bool_to_{s}", .uintCast .u8 ty)]) ++
+  [("lean_strict_and", .boolAnd), ("lean_strict_or", .boolOr),
+   ("lean_system_platform_nbits", .platformBits), ("lean_panic_fn_borrowed", .panic),
+   ("lean_string_mk", .strOfList), ("lean_string_append", .strAppend),
+   ("lean_string_push", .strPush), ("lean_string_length", .strLength),
+   ("lean_string_utf8_byte_size", .strByteSize), ("lean_string_dec_eq", .strEq),
+   ("lean_string_dec_lt", .strLt), ("lean_string_hash", .strHash),
+   ("lean_string_utf8_get", .strGet), ("lean_string_utf8_get_bang", .strGet),
+   ("lean_string_utf8_get_opt", .strGet?), ("lean_string_utf8_get_fast", .strGetFast),
+   ("lean_string_utf8_next", .strNext), ("lean_string_utf8_next_fast", .strNextFast),
+   ("lean_string_utf8_prev", .strPrev), ("lean_string_utf8_at_end", .strAtEnd),
+   ("lean_string_utf8_set", .strSet), ("lean_string_utf8_extract", .strExtract),
+   ("lean_string_utf8_extract_fast", .strExtractFast),
+   ("lean_string_is_valid_pos", .strIsValidPos), ("lean_string_get_byte_fast", .strGetByte none),
+   ("lean_string_uget_byte_fast", .strGetByte (some .usize)), ("lean_string_memcmp", .strMemEq),
+   ("lean_string_of_usize", .strOfUSize), ("lean_string_mark_linear", .last 1),
+   ("lean_string_propagate_mark", .last 2),
+   ("lean_array_mk", .arrOfList), ("lean_array_to_list", .arrToList),
+   ("lean_mk_empty_array_with_capacity", .arrEmpty), ("lean_mk_array", .arrReplicate),
+   ("lean_array_get_size", .arrSize), ("lean_array_size", .arrUSize),
+   ("lean_array_push", .arrPush), ("lean_array_pop", .arrPop),
+   ("lean_array_get", .arrGetD), ("lean_array_get_borrowed", .arrGetD),
+   ("lean_array_set", .arrSetD), ("lean_array_swap", .arrSwapD),
+   ("lean_array_fget", .arrGet none), ("lean_array_fget_borrowed", .arrGet none),
+   ("lean_array_uget", .arrGet (some .usize)), ("lean_array_uget_borrowed", .arrGet (some .usize)),
+   ("lean_array_fset", .arrSet none), ("lean_array_uset", .arrSet (some .usize)),
+   ("lean_array_fswap", .arrSwap), ("lean_array_mark_linear", .last 1),
+   ("lean_array_propagate_mark", .last 2)]
 
 /-- The function a name refers to, ignoring the boxed version. -/
 def target : Name → Name
@@ -137,7 +175,7 @@ def expr (s : Scope) (ty : IRType) : Expr → Except Reason Core.Expr
     | _, some ty => return .uint ty n
     | .float, _ | .float32, _ => throw "float literal"
     | _, none => return .lit n
-  | .lit (.str _) => throw "string literal"
+  | .lit (.str s) => return .str s
   | .isShared _ => return .uint .u8 1
 
 /-- An update in place is translated by giving the name `x` to an updated copy. A
@@ -183,15 +221,17 @@ def decl (ids : Name → Option FnId) (d : Decl) : Fn × Option Reason :=
     let name := s!"{d.name}: {why}"
     (⟨arity, .missing name⟩, some name)
   match d with
-  | .extern (ext := ext) .. =>
+  | .extern (xs := xs) (ext := ext) .. =>
     match Lean.getExternEntryFor ext `c with
     | some (.standard _ f) =>
       match prims.lookup f with
       | some p =>
-        if p.arity = arity then
-          -- The last argument is variable `0`.
-          (⟨arity, .bind (.prim p (List.range arity).reverse) (.ret 0)⟩, none)
-        else missing s!"{f} with {arity} arguments"
+        -- The C function is not given the erased arguments. The last argument is variable `0`.
+        let used := (List.range arity).filter fun i =>
+          match xs[i]?.map (·.ty) with
+          | some .erased | some .void => false
+          | _ => true
+        (⟨arity, .bind (.prim p (used.map (arity - 1 - ·))) (.ret 0)⟩, none)
       | none => missing f
     | _ => missing "extern without a C function"
   -- Lean uses this body for declarations implemented some other way.

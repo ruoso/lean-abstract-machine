@@ -31,8 +31,10 @@ Formalized for the values below.
 | `ref owner i` | The `i`-th reference created by task `owner` |
 | `promise p`, `task t` | Names of a promise and a task |
 | `erased` | A removed type or proof |
+| `str s` | String of Unicode characters |
+| `array xs` | Array of values |
 
-Values have no address, layout or reference count. `Bool` and other enumerations are `uint` values, as the compiler represents them. Still to add: `Int`, floats, strings, arrays, byte arrays, thunks, and scalar constructor fields.
+Values have no address, layout or reference count. `Bool` and other enumerations are `uint` values, as the compiler represents them. A `Char` is a `u32`, and a string position is a `nat` counting bytes of UTF-8. Still to add: `Int`, floats, byte arrays, thunks, and scalar constructor fields.
 
 ## 3. Programs and steps
 
@@ -99,7 +101,13 @@ Runs that trap may report different traps under different schedules. These theor
 
 ## 5. Primitives
 
-Formalized: basic arithmetic and comparisons on `nat` and `uint`. `FromIR.lean` lists the C functions they stand for. Each primitive will need a signature, a meaning, its trap conditions and an effect class:
+Formalized: arithmetic, comparison and bitwise operations on `nat` and `uint`, and the main operations on strings and arrays. `Prim.eval` in `Core.lean` gives the meanings, and `FromIR.lean` lists the C functions they stand for.
+
+- **The meaning is Lean's own definition** of the function that each C function replaces. This settles the edge cases, such as reading at a position inside a character. The exception is the string hash, which Lean leaves unspecified: here it is whatever the pinned version computes.
+- **Where Lean relies on a proof, the machine checks.** Lean reads an array or string without a bounds check when it has a proof that the index is in range. Proofs are erased, so the machine checks, and traps if the index is out of range.
+- **A panic continues with the default value**, as in Lean. The message is lost for now.
+
+ Each primitive will need a signature, a meaning, its trap conditions and an effect class:
 
 | Class | May | Examples |
 |---|---|---|
@@ -141,4 +149,4 @@ Implemented in `FromIR.lean`, and tested by comparing results with Lean's own in
 
 Giving a name to an updated copy is right only if nothing else still refers to the old value. The IR guarantees that the object isn't shared, but a join point declared earlier could still use the name. The translation rejects such a function.
 
-Not supported yet: constructors with scalar fields (`uset`, `sset`, `uproj`, `sproj`), floats, strings and arrays. A constant is computed again each time it is used; Lean computes it once.
+Not supported yet: constructors with scalar fields (`uset`, `sset`, `uproj`, `sproj`), `Int` and floats. A constant is computed again each time it is used; Lean computes it once.
