@@ -1,0 +1,6 @@
+name = "lean-abstract-machine"
+version = "0.1.0"
+defaultTargets = ["LeanMachine"]
+
+[[lean_lib]]
+name = "LeanMachine"
