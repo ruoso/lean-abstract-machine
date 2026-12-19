@@ -192,6 +192,10 @@ pub enum Val {
     Int(i64),
     Float(u64),
     Float32(u64),
+    /// What a closure of a compiled program returns instead of an object that is only needed to say
+    /// what its fields are. They are in `Rt::held`, and this is the allocation number.
+    #[cfg(feature = "threads")]
+    Held(u64),
     Ref(kinds::Ref),
     Cell(kinds::Cell),
     Thunk(kinds::Thunk),
@@ -264,6 +268,8 @@ impl Val {
             Val::Int(x) => Val::Int(*x),
             Val::Float(x) => Val::Float(*x),
             Val::Float32(x) => Val::Float32(*x),
+            #[cfg(feature = "threads")]
+            Val::Held(x) => Val::Held(*x),
             Val::Ref(x) => Val::Ref(x.clone()),
             Val::Cell(x) => Val::Cell(x.clone()),
             Val::Thunk(x) => Val::Thunk(x.clone()),
@@ -307,6 +313,10 @@ impl Val {
     #[inline(always)]
     pub fn is_flat(&self) -> bool {
         use Val::*;
+        #[cfg(feature = "threads")]
+        if matches!(self, Held(_)) {
+            return true;
+        }
         matches!(
             self,
             Erased(_) | Nat(_) | Enum(_) | U8(_) | U16(_) | U32(_) | U64(_) | Usize(_) | Int(_) | Float(_) | Float32(_)

@@ -173,7 +173,8 @@ unsafe def main (args : List String) : IO UInt32 := do
   let built ← if bench?.isSome then
       let (built, src) := Load.buildPure env (`LeanMachine.Bench ++ mainName.toName)
       if let some path := rust? then
-        IO.FS.writeFile path (ToRust.program built.program built.names src.decl? built.start)
+        let small ← Types.smallResults env ToRust.maxOut
+        IO.FS.writeFile path (ToRust.program built.program built.names src.decl? (small[·]?) built.start)
       for m in built.missing do IO.eprintln s!"not translated: {m}"
       pure built
     else
@@ -185,10 +186,11 @@ unsafe def main (args : List String) : IO UInt32 := do
     let plan := ToRust.plan built.program (fun f => (built.names[f]?.bind (modules[·]?)).getD env.header.moduleNames.size) size
     let total := plan.sizes.foldl (· + ·) 0
     IO.eprintln s!"{plan.crates.size} crates, {total} instructions, largest group {plan.largest}, largest crate {plan.sizes.foldl max 0}, {plan.level.foldl max 0 + 1} levels, longest path {plan.path}"
+    let small ← Types.smallResults env ToRust.maxOut
     let t1 ← IO.monoMsNow
     IO.eprintln s!"planned in {t1 - t0} ms"
     ToRust.writeCrates path ((← IO.FS.realPath "rust").toString) built.program built.names
-      (Load.sourceOf env).decl? built.start (built.table.map (·.2.2)) plan
+      (Load.sourceOf env).decl? (small[·]?) built.start (built.table.map (·.2.2)) plan
     IO.eprintln s!"written in {(← IO.monoMsNow) - t1} ms"
   if let some path := args? then
     -- Only what the file imports: it can declare the names of other modules itself.

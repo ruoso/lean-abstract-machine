@@ -203,6 +203,9 @@ It differs from the machine in these ways:
 
 Much of the time of a compiled program can go to counting references, and to jumps that the processor guesses wrong. So the translation avoids both:
 
+- Lean's types say which results are small: those of an inductive type that is not recursive, with at most three fields in each constructor and none of them unboxed. Such a result is a Rust struct with the tag, the fields and the allocation number, and takes no memory. Every step of `IO` and `MetaM` has one, `EST.Out`. Where it has to be an object after all, one is made with that number, so a program can't tell. For types whose values are often kept, this is only done for functions that always make a new constructor.
+- A constructor in a variable is held in the same way if the code only takes it apart.
+- Parameters without content (types, proofs, the state of the world) are not passed.
 - A field is a Rust reference to the place in its constructor, if nothing uses it after the constructor is moved, changed or dropped. Otherwise it is a copy, which has to be counted.
 - If a constructor is dropped after its fields are read, they are moved out of it when nothing else refers to it.
 - Each thread keeps up to 1024 empty objects of each size, and makes new ones from them. Lean's code says where an object can be used again (`reset`, `reuse`), but that only covers places near each other. An object gets a new allocation number, so a program can't tell.

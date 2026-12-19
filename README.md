@@ -79,7 +79,7 @@ The [specification](docs/SPEC.md) is a draft. The translation from Lean's compil
 | [`Compile.lean`](LeanMachine/Compile.lean), [`Export.lean`](LeanMachine/Export.lean) | The programs that run on the machine: the compiler, and the export |
 | [`Check.lean`](LeanMachine/Check.lean) | Has Lean's kernel check an export, outside the machine |
 | [`IRTest.lean`](LeanMachine/IRTest.lean), [`KernelTest.lean`](LeanMachine/KernelTest.lean), [`MVarTest.lean`](LeanMachine/MVarTest.lean), [`LinkTest.lean`](LeanMachine/LinkTest.lean) | Comparisons with Lean: compiled functions, all its inductive types, metavariables, types of replaced functions |
-| [`ToRust.lean`](LeanMachine/ToRust.lean), [`Bench.lean`](LeanMachine/Bench.lean) | Translation to Rust, and programs to try it with. The translated code uses [`rt.rs`](rust/src/rt.rs) and [`threads.rs`](rust/src/threads.rs) |
+| [`ToRust.lean`](LeanMachine/ToRust.lean), [`Types.lean`](LeanMachine/Types.lean), [`Bench.lean`](LeanMachine/Bench.lean) | Translation to Rust, what Lean's types say for it, and programs to try it with. The translated code uses [`rt.rs`](rust/src/rt.rs) and [`threads.rs`](rust/src/threads.rs) |
 | [`Test.lean`](LeanMachine/Test.lean) | Tests, checked during the build |
 | [`rust/`](rust/src/main.rs), [`Image.lean`](LeanMachine/Image.lean) | A faster implementation of the machine, and how it gets its programs |
 

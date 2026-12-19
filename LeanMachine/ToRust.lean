@@ -1,4 +1,5 @@
 import LeanMachine.FromIR
+import LeanMachine.Types
 
 /-!
 # Translation to Rust
@@ -10,6 +11,10 @@ compiler makes machine code of it, so nothing interprets it any more.
   those of the interpreter in Rust, with the same checks.
 * The types in Lean's IR say which values are fixed-width numbers. Those are Rust numbers here,
   and only become values of the machine where they have to.
+* A function whose result has a type in Lean with few fields returns them as a Rust struct, which
+  needs no memory. Where it has to be an object after all, one is made, with the allocation number
+  that it would have had. The same goes for a constructor in a variable that is only taken apart.
+* Parameters without content, such as types, proofs and the state of the world, are left out.
 * A parameter that the IR marks as borrowed is a reference, so that passing it costs nothing.
 * A join point is the code after a labelled block, and a jump leaves that block.
 * A function that ends by calling itself is a loop. Other calls at the end of a function forget
@@ -24,22 +29,38 @@ namespace LeanMachine.ToRust
 open Lean (Name)
 open LeanMachine.Core
 
-/-- How Rust holds a value: as a number of this type, or if there is none, as a `Val`. -/
-abbrev Rep := Option IntTy
+/-- How Rust holds a value. -/
+inductive Rep where
+  /-- As a `Val`. -/
+  | val
+  /-- As a number of this type. -/
+  | num (t : IntTy)
+  /-- Not at all: it is erased. -/
+  | unit
+  /-- As an `Out<n>`: a constructor without scalars, of which at most `n` fields are needed. -/
+  | out (n : Nat)
+  deriving BEq, Inhabited
+
+def Rep.ofInt : Option IntTy → Rep
+  | some t => .num t
+  | none => .val
 
 structure Sig where
   /-- The parameters, and whether each is borrowed. -/
   params : Array (Rep × Bool)
-  ret : Rep := none
+  ret : Rep := .val
   deriving Inhabited
 
 def Sig.ofDecl (d : Lean.IR.Decl) : Sig where
   params := d.params.map fun p =>
-    let rep := FromIR.intTy? p.ty
-    (rep, p.borrow && rep.isNone)
-  ret := if d.params.isEmpty then none else FromIR.intTy? d.resultType
+    if FromIR.isPassed p then
+      let rep := .ofInt (FromIR.intTy? p.ty)
+      (rep, p.borrow && rep == .val)
+    else (.unit, false)
+  ret := if d.params.isEmpty then .val else .ofInt (FromIR.intTy? d.resultType)
 
-def Rep.rust (r : Rep) : String := if r.isSome then "u64" else "Val"
+def Rep.rust : Rep → String
+  | .val => "Val" | .num _ => "u64" | .unit => "()" | .out n => s!"Out<{n}>"
 
 def tyName : IntTy → String
   | .u8 => "Ty::U8" | .u16 => "Ty::U16" | .u32 => "Ty::U32" | .u64 => "Ty::U64" | .usize => "Ty::Usize"
@@ -90,7 +111,7 @@ def consumes : Prim → Bool
   | _ => false
 
 /-- The type of the result, if it always is a fixed-width number. -/
-def primRep : Prim → Rep
+def primRep : Prim → Option IntTy
   | .uintBin t _ | .uintNot t | .uintNeg t | .uintLog2 t | .uintOfNat t | .uintCast _ t
   | .sintBin t _ | .sintOfInt t => some t
   | .natCmp _ | .intCmp _ | .uintCmp .. | .sintCmp .. | .floatCmp _ | .floatIsNaN | .floatIsInf
@@ -102,7 +123,7 @@ def primRep : Prim → Rep
   | _ => none
 
 /-- The operands that have to be fixed-width numbers. The others are values of any kind. -/
-def primParams (p : Prim) (n : Nat) : Array Rep :=
+def primParams (p : Prim) (n : Nat) : Array (Option IntTy) :=
   match p with
   | .uintBin t _ | .uintCmp t _ | .sintBin t _ | .sintCmp t _ => #[some t, some t]
   | .uintNot t | .uintNeg t | .uintLog2 t | .uintToNat t | .uintCast t _ | .sintToInt t => #[some t]
@@ -120,7 +141,7 @@ code than that operation needs. -/
 def primFn (id : Nat) (p : Prim) (n : Nat) : String :=
   let own := consumes p
   let reps := (primParams p n).extract 0 n
-  let params := reps.mapIdx fun i r => s!"x{i}: {if own || r.isSome then r.rust else "&Val"}"
+  let params := reps.mapIdx fun i r => s!"x{i}: {if r.isSome then "u64" else if own then "Val" else "&Val"}"
   let args := reps.mapIdx fun i r =>
     match r with
     | some t => if own then s!"Val::num({tyName t}, x{i})" else s!"&num({tyName t}, x{i})"
@@ -135,7 +156,7 @@ def primFn (id : Nat) (p : Prim) (n : Nat) : String :=
     | none => ("Val", call)
   s!"#[inline]\nfn p{id}({", ".intercalate params.toList}) -> Res<{ret}> \{\n{call}\n}\n"
 
-def sysRep : Sys → Rep
+def sysRep : Sys → Option IntTy
   | .addr => some .usize
   | .initializing | .threadState => some .u8
   | _ => none
@@ -205,7 +226,9 @@ partial def usedBy (depth : Nat) (joins : List Vars) (b : Body) (acc : Vars := 0
 
 /-- What is known of a binding. -/
 structure Local where
-  rep : Rep := none
+  rep : Rep := .val
+  /-- The tag, if it is a constructor without fields or scalars. -/
+  enum : Option Nat := none
   /-- It is a reference to a value that something else holds: the caller, or `root`. -/
   borrowed : Bool := false
   /-- The binding that has to stay for as long as this reference is used. -/
@@ -216,7 +239,8 @@ structure Local where
   opened : Bool := false
   deriving Inhabited
 
-def Local.owned (l : Local) : Bool := l.live && l.rep.isNone && !l.borrowed
+def Local.owned (l : Local) : Bool :=
+  l.live && !l.borrowed && match l.rep with | .val | .out _ => true | _ => false
 
 /-- Whether binding `y` can be a reference into what `x` holds, in the code that follows: nothing
 uses `y` after `x` is moved, dropped or changed, and nothing changes `y` itself. If `x` is `none`,
@@ -263,6 +287,52 @@ partial def opens (x : Nat) (b : Body) (depth : Nat) (acc : Array (Nat × Nat ×
   | .join _ _ b => opens x b depth acc
   | _ => none
 
+/-- How code uses a value that it only takes apart. -/
+structure Use where
+  /-- The number of fields it needs. -/
+  fields : Nat := 0
+  /-- Whether it returns the value, or jumps to code that does. -/
+  kept : Bool := false
+
+def Use.or (a b : Use) : Use := { fields := max a.fields b.fields, kept := a.kept || b.kept }
+
+/-- The uses of a join point's parameters, each computed only if something asks for it: join points
+can be nested deeply. -/
+abbrev Uses := Array (Thunk (Option Use))
+
+/-- How the code uses binding `y`, or `none` if it needs an object: it can be held as an `Out` if
+the function returns one, and has the given uses of the parameters of its join points. -/
+partial def takesApart (ret : Rep) (y : Nat) (b : Body) (depth : Nat) (joins : List Uses)
+    (use : Use := {}) : Option Use :=
+  let has (xs : Array Var) : Bool := xs.any (·.i == y)
+  match b with
+  | .ret v =>
+    if v.i != y then some use
+    else match ret with | .out n => some (use.or { fields := n, kept := true }) | _ => none
+  | .bind e b =>
+    match e with
+    | .proj i v => takesApart ret y b (depth + 1) joins (if v.i == y then use.or { fields := i + 1 } else use)
+    | _ => if has (exprUses e) then none else takesApart ret y b (depth + 1) joins use
+  | .drop _ b => takesApart ret y b depth joins use
+  | .setField z _ v b | .setScalar z _ _ _ v b => if z == y || v.i == y then none else takesApart ret y b depth joins use
+  | .setTag z _ b => if z == y then none else takesApart ret y b depth joins use
+  | .join n j b => do
+    let uses := (Array.range n).map fun i => .mk fun _ => takesApart ret (depth + i) j (depth + n) joins
+    takesApart ret y b depth (uses :: joins) (← takesApart ret y j (depth + n) joins use)
+  | .jmp j ys => (ys.zipIdx).foldlM (init := use) fun use (v, k) =>
+    if v.i == y then return use.or (← (joins[j]?.bind (·[k]?)).bind (·.get)) else return use
+  | .case _ alts d => do
+    let use ← alts.foldlM (fun use a => takesApart ret y a.2 depth joins use) use
+    match d with | some b => takesApart ret y b depth joins use | none => return use
+  | .unreachable | .missing _ => some use
+
+/-- The uses of a join point's parameters. -/
+def joinUses (ret : Rep) (n : Nat) (jp : Body) (depth : Nat) (joins : List Uses) : Uses :=
+  (Array.range n).map fun i => .mk fun _ => takesApart ret (depth + i) jp (depth + n) joins
+
+/-- The largest `Out` that the runtime has. -/
+def maxOut : Nat := 3
+
 /-- Leaves out branches that are never taken, because the number to branch on is a literal. The
 code from Lean has many, as `isShared` always says yes. `lits` has the bindings that are known to
 be a number, and the state what the jumps to each join point give. -/
@@ -301,6 +371,7 @@ structure Join where
   reps : Array Rep
   /-- What the code there uses. -/
   used : Vars
+  uses : Uses
   label : Nat
 
 structure Ctx where
@@ -341,17 +412,39 @@ abbrev Env := Array Local
 
 /-- How an operand is needed: as a reference, as a value, or as a number. -/
 inductive Mode where
-  | ref | own | uint (t : IntTy)
+  | ref | own | uint (t : IntTy) | unit | out (n : Nat)
   deriving BEq
 
 def Mode.ofParam : Rep × Bool → Mode
-  | (some t, _) => .uint t
-  | (none, true) => .ref
-  | (none, false) => .own
+  | (.num t, _) => .uint t
+  | (.unit, _) => .unit
+  | (.out n, _) => .out n
+  | (.val, true) => .ref
+  | (.val, false) => .own
+
+/-- How to give a value to something that holds it like this. -/
+def Rep.mode : Rep → Mode := fun r => .ofParam (r, false)
 
 def boxed (x : Nat) : Rep → String
-  | some t => s!"Val::num({tyName t}, v{x})"
-  | none => s!"v{x}"
+  | .num t => s!"Val::num({tyName t}, v{x})"
+  | .unit => "Val::ERASED"
+  | .val | .out _ => s!"v{x}"
+
+def list (xs : Array String) : String := ", ".intercalate xs.toList
+def tuple (xs : Array String) : String := "(" ++ String.join (xs.toList.map (· ++ ", ")) ++ ")"
+
+/-- The name of field `i` of binding `x`, if that is held as an `Out`. -/
+def part_ (x i : Nat) : String := s!"v{x}_{i}"
+
+/-- What a binding looks like where it gets its value. -/
+def pattern (x : Nat) : Rep → String
+  | .out n => s!"Out \{ kind: mut k{x}, len: mut l{x}, id: mut i{x}, f: [{list ((Array.range n).map (s!"mut {part_ x ·}"))}] }"
+  | _ => s!"mut v{x}"
+
+def dropAll (env : Env) (xs : Array Nat) : Gen Unit := xs.forM fun x =>
+  match (env[x]?.map (·.rep)).getD .val with
+  | .out n => (List.range n).forM fun i => line s!"m.done({part_ x i});"
+  | _ => line s!"m.done(v{x});"
 
 /-- The operands of one expression, and the bindings after it. Those that are to be forgotten,
 but can only be after the expression, are returned too. -/
@@ -364,14 +457,29 @@ def operands (env : Env) (xs : Array (Var × Mode)) : Gen (Array String × Env �
     let last := xs.any fun (y, _) => y.i == x.i && y.move
     let later := (xs.extract (k + 1) xs.size).any (·.1.i == x.i)
     let shown := if l.live then boxed x.i l.rep else "Val::ERASED"
-    let simple := l.live && l.rep.isNone
+    let simple := l.live && l.rep == .val
+    if l.live && l.rep matches .out _ && !(mode matches .out _) then throw "this constructor is not an object"
     let s ← match mode with
       | .uint t =>
-        if l.live && l.rep == some t then pure s!"v{x.i}"
+        if l.live && l.rep == .num t then pure s!"v{x.i}"
         else do
           let t' ← fresh
           line s!"let t{t'} = m.ok(({shown}).uint({tyName t}));"
           pure s!"t{t'}"
+      | .unit => pure ""
+      | .out n =>
+        match l.enum, l.rep with
+        | some t, _ => pure s!"Out \{ kind: {t}, len: 0, id: 0, f: [const \{ Val::ERASED }; {n}] }"
+        | none, .out k =>
+          let moved := last && !later
+          let fs := (Array.range n).map fun i =>
+            if i ≥ k then "Val::ERASED" else if moved then part_ x.i i else s!"{part_ x.i i}.clone()"
+          if moved then (List.range (k - n)).forM fun i => line s!"m.done({part_ x.i (n + i)});"
+          pure s!"Out \{ kind: k{x.i}, len: l{x.i}, id: i{x.i}, f: [{list fs}] }"
+        | none, _ => do
+          let t ← fresh
+          line s!"let t{t}: Out<{n}> = m.out({if l.owned && last && !later then shown else s!"{shown}.clone()"});"
+          pure s!"t{t}"
       | .ref => pure (if simple && l.borrowed then shown else s!"&{shown}")
       | .own =>
         if !simple then pure shown
@@ -381,29 +489,34 @@ def operands (env : Env) (xs : Array (Var × Mode)) : Gen (Array String × Env �
         else pure s!"{shown}.clone()"
     out := out.push s
     if last && !later then
-      if l.owned && s != s!"v{x.i}" then drops := drops.push x.i
+      let given := s == s!"v{x.i}" || (mode matches .out _)
+      if l.owned && !given then drops := drops.push x.i
       env' := env'.set! x.i { l with live := false }
   return (out, env', drops)
-
-def dropAll (xs : Array Nat) : Gen Unit := xs.forM fun x => line s!"m.done(v{x});"
 
 def ownedIn (env : Env) (keep : Vars := 0) : Array Nat :=
   (Array.range env.size).filter fun i => env[i]!.owned && !keep.has i
 
 /-- From one representation to another. -/
 def convert (e : String) (src dst : Rep) : Gen String := do
+  if src == dst then return e
+  let k ← fresh
+  line s!"let t{k} = {e};"
+  let boxed := match src with
+    | .num s => s!"Val::num({tyName s}, t{k})"
+    | .unit => "Val::ERASED"
+    | .out _ => s!"m.close(t{k})"
+    | .val => s!"t{k}"
   match src, dst with
-  | none, none => return e
-  | some s, some t =>
-    if s == t then return e
-    let k ← fresh
-    line s!"let t{k} = {e};"
-    return s!"m.ok(Val::num({tyName s}, t{k}).uint({tyName t}))"
-  | some s, none => return s!"Val::num({tyName s}, {e})"
-  | none, some t =>
-    let k ← fresh
-    line s!"let t{k} = {e};"
-    return s!"m.ok(t{k}.uint({tyName t}))"
+  | _, .val => return boxed
+  | .out n, .out k' => return s!"m.fit::<{n}, {k'}>(t{k})"
+  | _, _ =>
+    let j ← fresh
+    line s!"let t{j} = {boxed};"
+    match dst with
+    | .num t => return s!"m.ok(t{j}.uint({tyName t}))"
+    | .out n => return s!"m.out::<{n}>(t{j})"
+    | _ => return "()"
 
 /-- The result of a call at the end of the function. -/
 def giveBack (call : String) (rep : Rep) : Gen Unit := do
@@ -422,28 +535,60 @@ def tailCall (env : Env) (xs : Array (Var × Mode)) (rep : Rep) (call : Array St
       let k ← fresh
       line s!"let t{k} = {a};"
       names := names.push s!"t{k}"
-    else names := names.push a
+    else if mode != .unit then names := names.push a
   let gone (i : Nat) : Bool := args.any (· == s!"v{i}") && env[i]!.owned
-  dropAll ((ownedIn env refs).filter (!gone ·))
+  dropAll env ((ownedIn env refs).filter (!gone ·))
   let _ := env'
   giveBack (call names) rep
 
+def call (ctx : Ctx) (f : FnId) (args : Array String) : String :=
+  s!"{ctx.path f}({list (#["m"] ++ args.filter (· ≠ ""))})"
+
+/-- Apply the last argument to the others. -/
+def apply (rep : Rep) (args : Array String) : String :=
+  let f := match rep with | .out n => s!"m.apply_out::<{n}>" | _ => "m.apply"
+  s!"{f}({args.back!}, &mut *ManuallyDrop::new([{list args.pop}]))"
+
 def bindTo (k : Nat) (e : String) : Gen Unit := line s!"let mut v{k} = {e};"
 
-def list (xs : Array String) : String := ", ".intercalate xs.toList
-def tuple (xs : Array String) : String := "(" ++ String.join (xs.toList.map (· ++ ", ")) ++ ")"
+/-- How to hold what `e` gives, in `depth + 1` bindings of which it is the last. `b` is the code after
+it. A constructor is an object only if that needs one. -/
+def bindRep (sigs : Array Sig) (ret : Rep) (joins : List Uses) (e : Core.Expr) (b : Body) (depth : Nat) : Rep :=
+  let use := fun (_ : Unit) => takesApart ret depth b (depth + 1) joins
+  match e with
+  | .lit (.uint t _) | .getScalar t .. | .unbox t _ => .num t
+  | .lit .erased => .unit
+  | .prim p _ => .ofInt (primRep p)
+  | .sys op _ => .ofInt (sysRep op)
+  | .thread => .num .u64
+  | .ctor tag xs scalars =>
+    -- The fields that the code after it needs are all that there are.
+    match use () with
+    | some u => if scalars = 0 && 0 < xs.size && xs.size ≤ maxOut && u.fields ≤ maxOut && tag < 2 ^ 16 then .out (max xs.size u.fields) else .val
+    | none => .val
+  | .fap f _ =>
+    match (sigs[f]?.map (·.ret)).getD .val with
+    | .out n => if (use ()).any (fun u => u.fields ≤ n) then .out n else .val
+    | r => r
+  | .ap .. =>
+    match use () with
+    | some u => if u.fields ≤ maxOut then .out (max 1 u.fields) else .val
+    | none => .val
+  | _ => .val
 
-/-- An expression other than a call at the end of the function. It becomes the next binding. -/
-def expr (env : Env) (e : Core.Expr) : Gen Env := do
+/-- An expression other than a call at the end of the function. It becomes the next binding, which is
+held as `rep`. -/
+def expr (env : Env) (e : Core.Expr) (rep : Rep) : Gen Env := do
   let ctx ← read
   let k := env.size
   let simple (xs : Array Var) (mode : Mode) (rep : Rep) (f : Array String → String) : Gen Env := do
     let (args, env, drops) ← operands env (xs.map (·, mode))
     bindTo k (f args)
-    dropAll drops
+    dropAll env drops
     return env.push { rep }
   match e with
-  | .lit (.uint t n) => bindTo k s!"{n}u64"; return env.push { rep := some t }
+  | .lit (.uint t n) => bindTo k s!"{n}u64"; return env.push { rep := .num t }
+  | .lit .erased => return env.push { rep := .unit }
   | .lit v =>
     match literal v with
     | .ok (.inl s) => bindTo k s
@@ -452,14 +597,21 @@ def expr (env : Env) (e : Core.Expr) : Gen Env := do
       modify fun st => { st with lits := st.lits.push s }
       bindTo k s!"m.lits[{i}].clone()"
     | .error e => throw e
-    return env.push {}
-  | .ctor tag xs scalars => simple xs .own none fun a =>
+    return env.push { enum := if let .ctor t #[] ⟨#[]⟩ 0 := v then some t else none }
+  | .ctor tag xs scalars =>
+    if let .out n := rep then
+      let (args, env, drops) ← operands env (xs.map (·, .own))
+      line s!"let mut k{k} = {tag}u32; let mut l{k} = {xs.size}u32; let mut i{k} = m.id();"
+      for i in [0:n] do line s!"let mut {part_ k i} = {args[i]?.getD "Val::ERASED"};"
+      dropAll env drops
+      return env.push { rep }
+    simple xs .own .val fun a =>
     if a.size ≤ 8 then s!"m.ctor{a.size}({tag}, {scalars}, [{list a}])" else s!"m.ctor_many({tag}, {scalars}, vec![{list a}])"
-  | .proj i x => simple #[x] .ref none fun a => s!"m.ok(Val::field({a[0]!}, {i}))"
+  | .proj i x => simple #[x] .ref .val fun a => s!"m.ok(Val::field({a[0]!}, {i}))"
   | .getScalar t w o x =>
-    simple #[x] .ref (some t) fun a => s!"m.ok(Val::scalar({a[0]!}, {w}, {o}, {t.bytes}))"
+    simple #[x] .ref (.num t) fun a => s!"m.ok(Val::scalar({a[0]!}, {w}, {o}, {t.bytes}))"
   | .getFloat w o x =>
-    simple #[x] .ref none fun a => s!"Val::Float(m.ok(Val::scalar({a[0]!}, {w}, {o}, 8)))"
+    simple #[x] .ref .val fun a => s!"Val::Float(m.ok(Val::scalar({a[0]!}, {w}, {o}, 8)))"
   | .prim p xs =>
     let i ← match (← get).prims.findIdx? (· == (p, xs.size)) with
       | some i => pure i
@@ -471,86 +623,85 @@ def expr (env : Env) (e : Core.Expr) : Gen Env := do
       | none => if consumes p then .own else .ref
     let (args, env, drops) ← operands env (xs.zip modes)
     bindTo k s!"m.ok(p{i}({list args}))"
-    dropAll drops
-    return env.push { rep := primRep p }
+    dropAll env drops
+    return env.push { rep := .ofInt (primRep p) }
   | .arrGetD d xs i =>
-    simple #[xs, i, d] .ref none fun a => s!"m.ok(Val::get_or({list a}))"
-  | .unbox t x => simple #[x] (.uint t) (some t) (·[0]!)
+    simple #[xs, i, d] .ref .val fun a => s!"m.ok(Val::get_or({list a}))"
+  | .unbox t x => simple #[x] (.uint t) (.num t) (·[0]!)
   | .fap f xs =>
     let some sig := ctx.sigs[f]? | throw "unknown function"
     unless sig.params.size = xs.size do throw "wrong number of arguments"
     let (args, env, drops) ← operands env (xs.zip (sig.params.map .ofParam))
-    bindTo k s!"{ctx.path f}({list (#["m"] ++ args)})"
-    dropAll drops
-    return env.push { rep := sig.ret }
+    result env drops (call ctx f args) sig.ret
   | .pap f xs =>
-    simple xs .own none fun a => s!"Val::Clo(Rc::new(Clo \{ f: {f}, args: vec![{list a}] }))"
+    simple xs .own .val fun a => s!"Val::Clo(Rc::new(Clo \{ f: {f}, args: vec![{list a}] }))"
   | .ap x ys =>
     let (args, env, drops) ← operands env ((ys.push x).map (·, .own))
-    bindTo k s!"m.apply({args.back!}, &mut *ManuallyDrop::new([{list args.pop}]))"
-    dropAll drops
-    return env.push {}
+    result env drops (apply rep args) rep
   | .const f => bindTo k s!"m.constant({f}, {ctx.path f})"; return env.push {}
-  | .setConst f x => simple #[x] .own none fun a => s!"m.set_constant({f}, {a[0]!})"
+  | .setConst f x => simple #[x] .own .val fun a => s!"m.set_constant({f}, {a[0]!})"
   | .sys op xs =>
     if let some f := sysFn op then
       let (args, env, drops) ← operands env (xs.mapIdx fun i x => (x, if i = 0 then .ref else .own))
       bindTo k s!"m.{f}({list args})"
-      dropAll drops
-      return env.push { rep := sysRep op }
-    simple xs .own none (fun a => s!"m.sys({constant op}, [{list a}])") >>= fun env => do
+      dropAll env drops
+      return env.push { rep := .ofInt (sysRep op) }
+    simple xs .own .val (fun a => s!"m.sys({constant op}, [{list a}])") >>= fun env => do
       let some t := sysRep op | return env
       line s!"let mut v{k} = m.ok(v{k}.uint({tyName t}));"
-      return env.set! k { rep := some t }
-  | .force x => simple #[x] .own none fun a => s!"m.force({a[0]!})"
-  | .thread => bindTo k "m.thread()"; return env.push { rep := some .u64 }
-  | .wait x => simple #[x] .own none fun a => s!"m.wait({a[0]!})"
+      return env.set! k { rep := .num t }
+  | .force x => simple #[x] .own .val fun a => s!"m.force({a[0]!})"
+  | .thread => bindTo k "m.thread()"; return env.push { rep := .num .u64 }
+  | .wait x => simple #[x] .own .val fun a => s!"m.wait({a[0]!})"
   | .spawn _ | .newPromise | .resolve .. | .await _ | .memo _ => throw "machine tasks in compiled code"
+where
+  /-- Bind what a call gives. -/
+  result (env : Env) (drops : Array Nat) (call : String) (src : Rep) : Gen Env := do
+    line s!"let {pattern env.size rep} = {← convert call src rep};"
+    dropAll env drops
+    return env.push { rep }
 
-/-- How the result of an expression is held. -/
-def exprRep (sigs : Array Sig) : Core.Expr → Rep
-  | .lit (.uint t _) | .getScalar t .. | .unbox t _ => some t
-  | .prim p _ => primRep p
-  | .fap f _ => (sigs[f]?.map (·.ret)).getD none
-  | .sys op _ => sysRep op
-  | .thread => some .u64
-  | _ => none
-
-/-- How to hold the parameters of all join points, in the order in which `body` gets to them: as
-numbers, if all jumps there give numbers of one type. `env` and `joins` are for the bindings and
-join points in scope, the latter by position in the result. -/
-partial def joinReps (sigs : Array Sig) (env : Array Rep) (joins : List Nat) (b : Body) :
-    StateM (Array (Array (Option Rep))) Unit := do
+/-- How to hold the parameters of all join points, in the order in which `body` gets to them: the
+same way as what all jumps there give, and if one of those is an `Out`, as that. `env` and `joins`
+are for the bindings and join points in scope, the latter by position in the result. -/
+partial def joinReps (sigs : Array Sig) (ret : Rep) (env : Array Rep) (joins : List Nat)
+    (uses : List Uses) (b : Body) : StateM (Array (Array (Option Rep))) Unit := do
   match b with
-  | .bind e b => joinReps sigs (env.push (exprRep sigs e)) joins b
-  | .drop _ b | .setField _ _ _ b | .setScalar _ _ _ _ _ b | .setTag _ _ b => joinReps sigs env joins b
+  | .bind e b => joinReps sigs ret (env.push (bindRep sigs ret uses e b env.size)) joins uses b
+  | .drop _ b | .setField _ _ _ b | .setScalar _ _ _ _ _ b | .setTag _ _ b => joinReps sigs ret env joins uses b
   | .join n jp b =>
+    let us := joinUses ret n jp env.size uses
     let i ← modifyGet fun s => (s.size, s.push (.replicate n none))
-    joinReps sigs env (i :: joins) b
-    joinReps sigs (env ++ (← get)[i]!.map (·.getD none)) joins jp
+    joinReps sigs ret env (i :: joins) (us :: uses) b
+    modify fun s => s.modify i fun reps => reps.mapIdx fun k r =>
+      match r with
+      | some (.out _) => some (.out (max 1 (((us[k]?.bind (·.get)).map (·.fields)).getD 0)))
+      | r => r
+    joinReps sigs ret (env ++ (← get)[i]!.map (·.getD .val)) joins uses jp
   | .jmp j ys =>
     let some i := joins[j]? | return
     modify fun s => s.modify i fun reps => reps.mapIdx fun k r =>
-      let new := (ys[k]?.bind (env[·.i]?)).getD none
-      match r with
-      | none => some new
-      | some old => some (if old == new then old else none)
+      let new := (ys[k]?.bind (env[·.i]?)).getD .val
+      match r, new with
+      | none, _ => some new
+      | some (.out n), _ | _, .out n => some (.out n)
+      | some old, _ => some (if old == new then old else .val)
   | .case _ alts d => do
     let mut seen : List Nat := []
     for (tag, b) in alts do
-      unless seen.contains tag do joinReps sigs env joins b
+      unless seen.contains tag do joinReps sigs ret env joins uses b
       seen := tag :: seen
-    if let some b := d then joinReps sigs env joins b
+    if let some b := d then joinReps sigs ret env joins uses b
   | .ret _ | .unreachable | .missing _ => return
 
 partial def body (env : Env) (joins : List Join) : Body → Gen Unit
   | .ret x => do
     let ctx ← read
-    let mode := match ctx.sigs[ctx.self]!.ret with | some t => .uint t | none => .own
+    let mode := ctx.sigs[ctx.self]!.ret.mode
     let (a, env', _) ← operands env #[({ x with move := true }, mode)]
     let t ← fresh
     line s!"let t{t} = {a[0]!};"
-    dropAll (ownedIn env')
+    dropAll env' (ownedIn env')
     line s!"return t{t};"
   | .bind e b => do
     let ctx ← read
@@ -564,14 +715,19 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
       if f = ctx.self && modes.all fun (x, m) =>
           m != .ref || (env[x.i]?.map fun l => l.borrowed && l.root.isNone).getD false then
         let (args, _, _) ← operands env modes
-        let ts ← args.mapM fun a => do let t ← fresh; line s!"let t{t} = {a};"; pure t
-        for t in ts, i in [0:ts.size] do line s!"v{i} = t{t};"
+        let ts ← args.mapM fun a => do
+          let t ← fresh
+          unless a = "" do line s!"let t{t} = {a};"
+          pure t
+        for t in ts, (rep, _) in sig.params, i in [0:ts.size] do
+          if rep != .unit then line s!"v{i} = t{t};"
         modify fun st => { st with loops := true }
         line "continue 'top;"
-      else tailCall env modes sig.ret fun a => s!"{ctx.path f}({list (#["m"] ++ a)})"
+      else tailCall env modes sig.ret fun a => call ctx f a
     | true, .ap x ys =>
-      tailCall env ((ys.push x).map (·, .own)) none fun a => s!"m.apply({a.back!}, &mut *ManuallyDrop::new([{list a.pop}]))"
-    | true, .force x => tailCall env #[(x, .own)] none fun a => s!"m.force({a[0]!})"
+      let rep := match ctx.sigs[ctx.self]!.ret with | .out n => .out n | _ => .val
+      tailCall env ((ys.push x).map (·, .own)) rep fun a => apply rep a
+    | true, .force x => tailCall env #[(x, .own)] .val fun a => s!"m.force({a[0]!})"
     | _, .proj i x => do
       let some l := env[x.i]? | throw "unbound variable"
       let root := if l.borrowed then l.root else some x.i
@@ -584,22 +740,34 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
       let fields := parts.map (·.2.1)
       if !parts.isEmpty && (List.range fields.size).all (fun i => !(fields.extract 0 i).contains fields[i]!) then
         let outs := list (parts.map (s!"mut o{·.1}"))
-        if fields.size ≤ 8 then line s!"let [{outs}] = m.open{fields.size}(v{x.i}, [{list (fields.map toString)}]);"
+        if let .out n := l.rep then
+          for (d, f, _) in parts do line s!"let mut o{d} = {part_ x.i f};"
+          for f in [0:n] do unless fields.contains f do line s!"m.done({part_ x.i f});"
+        else if fields.size ≤ 8 then line s!"let [{outs}] = m.open{fields.size}(v{x.i}, [{list (fields.map toString)}]);"
         else
           line s!"let mut o = [const \{ Val::ERASED }; {fields.size}];"
           line s!"m.open_some(v{x.i}, &[{list (fields.map toString)}], &mut o);"
           line s!"let [{outs}] = o;"
         line s!"let mut v{k} = o{k};"
         return ← body ((env.set! x.i { l with live := false, opened := true }).push {}) joins b
-      if l.live && l.rep.isNone && (l.borrowed || !x.move) && borrows root k b (k + 1) then
+      if l.live && !x.move && l.rep matches .out _ && borrows root k b (k + 1) then
+        line s!"let mut v{k} = &{part_ x.i i};"
+        body (env.push { borrowed := true, root }) joins b
+      else if let (true, .out _) := (l.live, l.rep) then
+        line s!"let mut v{k} = {part_ x.i i}.clone();"
+        if x.move then dropAll env #[x.i]
+        body ((if x.move then env.set! x.i { l with live := false } else env).push {}) joins b
+      else if l.live && l.rep == .val && (l.borrowed || !x.move) && borrows root k b (k + 1) then
         line s!"let mut v{k} = m.ok(Val::field_ref({if l.borrowed then "" else "&"}v{x.i}, {i}));"
         let env := if x.move then env.set! x.i { l with live := false } else env
         body (env.push { borrowed := true, root }) joins b
-      else body (← expr env e) joins b
-    | _, _ => do body (← expr env e) joins b
+      else body (← expr env e .val) joins b
+    | _, _ => do
+      let rep := bindRep ctx.sigs ctx.sigs[ctx.self]!.ret (joins.map (·.uses)) e b env.size
+      body (← expr env e rep) joins b
   | .drop x b => do
     let some l := env[x]? | throw "unbound variable"
-    if l.owned then line s!"m.done(v{x});"
+    if l.owned then dropAll env #[x]
     body (env.set! x { l with live := false }) joins b
   | .setField x i y b => do
     let ((y, env), x) := (← value env x y, x)
@@ -617,11 +785,12 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
     let label ← fresh
     let depth := env.size
     let used := (usedBy (depth + n) (joins.map (·.used)) jp).below depth
-    let names := (Array.range n).map fun i => s!"mut v{depth + i}"
+    let uses := joinUses (← read).sigs[(← read).self]!.ret n jp depth (joins.map (·.uses))
     let reps ← modifyGet fun st => (st.joins.headD #[], { st with joins := st.joins.tail })
     unless reps.size = n do throw "a join point without types"
+    let names := reps.mapIdx fun i r => pattern (depth + i) r
     line s!"let {tuple names}: {tuple (reps.map Rep.rust)} = 'j{label}: \{"
-    body env ({ depth, reps, used, label } :: joins) b
+    body env ({ depth, reps, used, uses, label } :: joins) b
     line "};"
     -- The jumps forget what is not used here.
     let env := env.mapIdx fun i l => if used.has i then l else { l with live := false }
@@ -629,16 +798,19 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
   | .jmp j ys => do
     let some j := joins[j]? | throw "unknown join point"
     unless ys.size = j.reps.size do throw "wrong number of arguments"
-    let (args, env, drops) ← operands env (ys.zip (j.reps.map fun | some t => .uint t | none => .own))
+    let (args, env, drops) ← operands env (ys.zip (j.reps.map Rep.mode))
     let t ← fresh
-    line s!"let t{t} = {tuple args};"
-    dropAll drops
-    dropAll ((ownedIn env j.used).filter (· < j.depth))
+    line s!"let t{t} = {tuple (args.map fun a => if a = "" then "()" else a)};"
+    dropAll env drops
+    dropAll env ((ownedIn env j.used).filter (· < j.depth))
     line s!"break 'j{j.label} t{t};"
   | .case x alts d => do
     let some l := env[x]? | throw "unbound variable"
-    let scrutinee := if l.live && l.rep.isSome then s!"v{x}"
-      else if l.live then s!"m.ok(v{x}.branch())" else "m.ok(Val::ERASED.branch())"
+    let scrutinee := match l.live, l.rep with
+      | true, .num _ => s!"v{x}"
+      | true, .out _ => s!"k{x}"
+      | true, .val => s!"m.ok(v{x}.branch())"
+      | _, _ => "m.ok(Val::ERASED.branch())"
     line s!"match {scrutinee} \{"
     let mut seen : List Nat := []
     for (tag, b) in alts do
@@ -669,30 +841,33 @@ where
 def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State := Id.run do
   let sig := ctx.sigs[ctx.self]!
   let params := sig.params.mapIdx fun i (rep, borrowed) =>
-    s!", mut v{i}: {if borrowed then "&'a Val" else Rep.rust rep}"
+    if rep == .unit then "" else s!", mut v{i}: {if borrowed then "&'a Val" else Rep.rust rep}"
   let lifetime := if sig.params.any (·.2) then "<'a>" else ""
   let head := s!"/// {name}\npub fn f{ctx.self}{lifetime}(m: &mut Rt{String.join params.toList}) -> {Rep.rust sig.ret} \{\n"
   let env : Env := sig.params.map fun (rep, borrowed) => { rep, borrowed }
   let code := ((prune (.replicate f.arity none) [] f.body).run #[]).1
-  let joins := ((joinReps ctx.sigs (sig.params.map (·.1)) [] code).run #[]).2
-  let joins := joins.toList.map (·.map (·.getD none))
+  let joins := ((joinReps ctx.sigs sig.ret (sig.params.map (·.1)) [] [] code).run #[]).2
+  let joins := joins.toList.map (·.map (·.getD .val))
   let (r, st) := ((body env [] code).run ctx).run { st with out := "", next := 0, loops := false, joins } |>.run
   let code := match r with
     | .ok () => if st.loops then "'top: loop {\n" ++ st.out ++ "}\n" else st.out
     | .error e => s!"m.missing({quote s!"{name}: {e}"})\n"
   let args := sig.params.mapIdx fun i (rep, borrowed) =>
     match rep with
-    | some _ => s!", a{i}"
-    | none => if borrowed then s!", a{i}" else s!", take(a{i})"
+    | .num _ => s!", a{i}"
+    | .unit => ""
+    | _ => if borrowed then s!", a{i}" else s!", take(a{i})"
   let numbers := sig.params.mapIdx fun i (rep, _) =>
     match rep with
-    | some t => s!"let a{i} = \{ let n = m.ok(a{i}.uint({tyName t})); m.done(take(a{i})); n };\n"
-    | none => ""
+    | .num t => s!"let a{i} = \{ let n = m.ok(a{i}.uint({tyName t})); m.done(take(a{i})); n };\n"
+    | .unit => s!"m.done(take(a{i}));\n"
+    | _ => ""
   let frees := sig.params.mapIdx fun i (_, borrowed) => if borrowed then s!"m.done(take(a{i}));\n" else ""
   let call := s!"f{ctx.self}(m{String.join args.toList})"
   let result := match sig.ret with
-    | some t => s!"Val::num({tyName t}, {call})"
-    | none => call
+    | .num t => s!"Val::num({tyName t}, {call})"
+    | .out _ => s!"\{ let r = {call}; m.hold(r) }"
+    | _ => call
   let slots := list ((Array.range sig.params.size).map (s!"a{·}"))
   let entry := s!"pub fn e{ctx.self}(m: &mut Rt, a: &mut [Val]) -> Val \{
 let [{slots}] = a else \{ m.stop(Trap::arityMismatch) };
@@ -701,12 +876,66 @@ let [{slots}] = a else \{ m.stop(Trap::arityMismatch) };
 }\n"
   return (head ++ code ++ "}\n" ++ (if ctx.closed then entry else ""), st)
 
-def signatures (prog : Program) (names : Array Name) (decl? : Name → Option Lean.IR.Decl) : Array Sig :=
+/-- Where a value comes from: `old` if it may be an object that exists already, and otherwise it is
+new or what one of the functions in `calls` returns. -/
+structure Source where
+  old : Bool := false
+  calls : Array FnId := #[]
+  deriving Inhabited
+
+def Source.or (a b : Source) : Source := { old := a.old || b.old, calls := a.calls ++ b.calls }
+
+/-- Where the results of a function come from. The state has this for the parameters of all join
+points so far, and the results. -/
+partial def sources (env : Array Source) (joins : List Nat) (b : Body) :
+    StateM (Array (Array Source) × Source) Unit := do
+  match b with
+  | .bind e b =>
+    let source : Source := match e with
+      | .ctor _ _ 0 | .lit (.ctor _ #[] _ _) => {}
+      | .fap f _ => { calls := #[f] }
+      | _ => { old := true }
+    sources (env.push source) joins b
+  | .drop _ b | .setField _ _ _ b | .setScalar _ _ _ _ _ b | .setTag _ _ b => sources env joins b
+  | .join n jp b =>
+    let i ← modifyGet fun (s, r) => (s.size, s.push (.replicate n {}), r)
+    sources env (i :: joins) b
+    sources (env ++ (← get).1[i]!) joins jp
+  | .jmp j ys =>
+    let some i := joins[j]? | return
+    modify fun (s, r) => (s.modify i (·.mapIdx fun k old => old.or ((ys[k]?.bind (env[·.i]?)).getD {})), r)
+  | .case _ alts d => do
+    for (_, b) in alts do sources env joins b
+    if let some b := d then sources env joins b
+  | .ret x => modify fun (s, r) => (s, r.or (env[x.i]?.getD { old := true }))
+  | .unreachable | .missing _ => return
+
+/-- Which functions return an `Out`, given what Lean's types say about their results. For most types
+only those that always make a new constructor: there is no use in taking one apart that is there. -/
+def outs (prog : Program) (names : Array Name) (small : Name → Option Types.Small) : Array (Option Nat) := Id.run do
+  let given := prog.mapIdx fun i _ => names[i]?.bind small
+  let from_ := prog.mapIdx fun i f =>
+    match given[i]! with
+    | some { always := false, .. } => ((sources (.replicate f.arity { old := true }) [] f.body).run (#[], {})).2.2
+    | _ => {}
+  let mut out := given.mapIdx fun i s => if from_[i]!.old then none else s.map (·.fields)
+  repeat
+    let next := out.mapIdx fun i n => if from_[i]!.calls.all fun f => (out[f]?.getD none).isSome then n else none
+    if next == out then break
+    out := next
+  return out
+
+def signatures (prog : Program) (names : Array Name) (decl? : Name → Option Lean.IR.Decl)
+    (small : Name → Option Types.Small) : Array Sig :=
+  let outs := outs prog names small
   prog.mapIdx fun i f =>
-    let plain : Sig := { params := .replicate f.arity (none, false) }
+    let plain : Sig := { params := .replicate f.arity (.val, false) }
     -- Functions that were added to the program have no types.
     match (names[i]?.bind decl?).map Sig.ofDecl with
-    | some s => if s.params.size = f.arity then s else plain
+    | some s =>
+      if s.params.size ≠ f.arity then plain
+      else if let (.val, some n) := (s.ret, outs[i]?.getD none) then { s with ret := .out n }
+      else s
     | none => plain
 
 def header : String := "// Written by LeanMachine/ToRust.lean.
@@ -751,10 +980,10 @@ def mainFn (n : Nat) (parts : Array String) (start : String) : String :=
   s!"static PARTS: [&Part; {parts.size}] = [{list (parts.map ("&" ++ ·))}];\nfn main() \{\nmain_({n}, &PARTS, {start})\n}\n"
 
 /-- A whole program. It applies function `start` to its input. -/
-def program (prog : Program) (names : Array Name) (decl? : Name → Option Lean.IR.Decl) (start : FnId) :
-    String :=
+def program (prog : Program) (names : Array Name) (decl? : Name → Option Lean.IR.Decl)
+    (small : Name → Option Types.Small) (start : FnId) : String :=
   let closures := prog.foldl (fun s f => closed f.body s) {start}
-  let (code, _) := part prog names (signatures prog names decl?) closures #[] (Array.range prog.size) 0
+  let (code, _) := part prog names (signatures prog names decl? small) closures #[] (Array.range prog.size) 0
   header ++ code ++ mainFn prog.size #["PART"] s!"e{start}"
 
 /-! ## Programs too large for one crate
@@ -890,13 +1119,14 @@ def Plan.path (p : Plan) : Nat := Id.run do
 /-- Writes a program as a Cargo package, with one more package for each crate of the plan. `runtime`
 is the path of the runtime's package. Closures of the functions in `table` are part of the input. -/
 def writeCrates (dir : System.FilePath) (runtime : String) (prog : Program) (names : Array Name)
-    (decl? : Name → Option Lean.IR.Decl) (start : FnId) (table : Array FnId) (p : Plan) : IO Unit := do
-  let sigs := signatures prog names decl?
+    (decl? : Name → Option Lean.IR.Decl) (small : Name → Option Types.Small) (start : FnId) (table : Array FnId) (p : Plan) : IO Unit := do
+  let sigs := signatures prog names decl? small
   let closures := prog.foldl (fun s f => closed f.body s) (.ofArray (table.push start))
   let manifest (name : String) (uses : Array Nat) (up : String) : String :=
     s!"[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n" ++
     s!"lean-machine = \{ path = \"{runtime}\", features = [\"threads\"] }\n" ++
     String.join (uses.toList.map fun k => s!"c{k} = \{ path = \"{up}c{k}\" }\n")
+  IO.eprintln s!"{(sigs.filter (·.ret matches .out _)).size} functions return constructors as Rust values"
   let mut lits := 0
   for fs in p.crates, k in [0:p.crates.size] do
     let at_ := dir / s!"c{k}"

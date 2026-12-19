@@ -64,13 +64,17 @@ fn keep<T>(list: &mut Vec<Rc<T>>, o: Rc<T>) {
 // One function for each number of fields. If these were generic, every crate of a program would have
 // its own, and the processor would have to load them all.
 macro_rules! sizes {
-    ($($n:literal $c:ident $list:ident $ctor:ident $open:ident),*) => {
+    ($($n:literal $c:ident $list:ident $ctor:ident $make:ident $open:ident),*) => {
         impl Rt {
             $(
             /// A new constructor.
             #[inline(never)]
             pub fn $ctor(&mut self, tag: u32, scalars: usize, fields: [Val; $n]) -> Val {
                 let head = self.head(tag, scalars);
+                self.$make(head, fields)
+            }
+            #[inline(always)]
+            fn $make(&mut self, head: Head, fields: [Val; $n]) -> Val {
                 if let Some(mut o) = self.empty.$list.pop() {
                     if let Some(to) = Rc::get_mut(&mut o) {
                         to.head = head;
@@ -110,9 +114,24 @@ macro_rules! sizes {
     };
 }
 sizes!(
-    0 C0 c0 ctor0 open0, 1 C1 c1 ctor1 open1, 2 C2 c2 ctor2 open2, 3 C3 c3 ctor3 open3, 4 C4 c4 ctor4 open4,
-    5 C5 c5 ctor5 open5, 6 C6 c6 ctor6 open6, 7 C7 c7 ctor7 open7, 8 C8 c8 ctor8 open8
+    0 C0 c0 ctor0 make0 open0, 1 C1 c1 ctor1 make1 open1, 2 C2 c2 ctor2 make2 open2, 3 C3 c3 ctor3 make3 open3, 4 C4 c4 ctor4 make4 open4,
+    5 C5 c5 ctor5 make5 open5, 6 C6 c6 ctor6 make6 open6, 7 C7 c7 ctor7 make7 open7, 8 C8 c8 ctor8 make8 open8
 );
+
+/// A constructor without scalars that is not an object, but a Rust value. Functions return their
+/// result like this if its type in Lean has few fields. If it has to be an object after all, `close`
+/// makes the one that there would have been.
+pub struct Out<const N: usize> {
+    pub kind: u32,
+    /// How many fields it has. The others are erased.
+    pub len: u32,
+    /// Its allocation number, or 0.
+    pub id: u64,
+    pub f: [Val; N],
+}
+
+/// At most how many fields an `Out` has.
+pub const OUT: usize = 3;
 
 /// What one system thread has for itself, and where to find the rest.
 pub struct Rt {
@@ -128,6 +147,8 @@ pub struct Rt {
     /// Which of Lean's threads is running: 0 for the main one.
     pub(crate) current: u64,
     empty: Empty,
+    /// The constructor that the last `Val::Held` stands for: its tag, number of fields and fields.
+    held: (u32, u32, [Val; OUT]),
 }
 
 const USAGE: &str = "usage: PROGRAM [--threads=N] [--args=IMAGE] [FILE [MODULE]]";
@@ -226,7 +247,7 @@ pub fn uint(ty: Ty, r: Res<Val>) -> Res<u64> {
 
 impl Rt {
     pub(crate) fn new(shared: &'static Shared) -> Rt {
-        Rt { ids: 0, last: 0, counted: 0, lits: &shared.lits, shared, current: 0, empty: Empty::default() }
+        Rt { ids: 0, last: 0, counted: 0, lits: &shared.lits, shared, current: 0, empty: Empty::default(), held: Default::default() }
     }
     #[cold]
     #[inline(never)]
@@ -255,12 +276,110 @@ impl Rt {
         &mut self.ids
     }
 
-    /// The next allocation number is for this object.
+    /// The next allocation number.
     #[inline(always)]
-    fn head(&mut self, tag: u32, scalars: usize) -> Head {
+    pub fn id(&mut self) -> u64 {
         let id = self.ids();
         *id += 1;
-        Head::new(tag, *id, Scalars::zeros(scalars))
+        *id
+    }
+    #[inline(always)]
+    fn head(&mut self, tag: u32, scalars: usize) -> Head {
+        Head::new(tag, self.id(), Scalars::zeros(scalars))
+    }
+
+    /// The object that `o` stands for.
+    #[inline(always)]
+    pub fn close<const N: usize>(&mut self, mut o: Out<N>) -> Val {
+        let v = self.close_(o.kind, o.len, o.id, &mut o.f);
+        std::mem::forget(o);
+        v
+    }
+    /// Leaves nothing in `f` that has to be freed.
+    #[inline(never)]
+    fn close_(&mut self, kind: u32, len: u32, id: u64, f: &mut [Val]) -> Val {
+        let head = Head::new(kind, id, Scalars::NONE);
+        match (len, f) {
+            (0, _) if id == 0 => Val::Enum(kind as u64),
+            (0, _) => self.make0(head, []),
+            (1, [a, ..]) => self.make1(head, [take(a)]),
+            (2, [a, b, ..]) => self.make2(head, [take(a), take(b)]),
+            (3, [a, b, c, ..]) => self.make3(head, [take(a), take(b), take(c)]),
+            _ => self.stop(Trap::fieldOutOfRange),
+        }
+    }
+    /// Take an object apart. If there are more than `N` fields, the others are lost. That doesn't
+    /// matter where only the first ones are used, and `close` notices it.
+    #[inline(always)]
+    pub fn out<const N: usize>(&mut self, v: Val) -> Out<N> {
+        let mut f = [const { Val::ERASED }; N];
+        let (kind, len, id) = self.out_(v, &mut f);
+        Out { kind, len, id, f }
+    }
+    #[inline(never)]
+    fn out_(&mut self, v: Val, f: &mut [Val]) -> (u32, u32, u64) {
+        macro_rules! out {
+            ($($c:ident $list:ident),*) => {
+                match v {
+                    Val::Enum(n) => (n as u32, 0, 0),
+                    $(Val::$c(mut o) if o.head.scalars.bytes().is_empty() => {
+                        let r = (o.head.tag(), o.fields.len() as u32, o.head.id());
+                        match Rc::get_mut(&mut o) {
+                            Some(x) => {
+                                f.iter_mut().zip(x.fields.iter_mut()).for_each(|(to, x)| *to = take(x));
+                                x.fields.iter_mut().for_each(|x| self.done(take(x)));
+                                keep(&mut self.empty.$list, o)
+                            }
+                            None => {
+                                f.iter_mut().zip(o.fields.iter()).for_each(|(to, x)| *to = x.clone());
+                                self.done(Val::$c(o))
+                            }
+                        }
+                        r
+                    })*
+                    v => self.out_many(v, f),
+                }
+            };
+        }
+        out!(C1 c1, C2 c2, C3 c3)
+    }
+    #[inline(never)]
+    fn out_many(&mut self, v: Val, f: &mut [Val]) -> (u32, u32, u64) {
+        let kind = v.branch();
+        let kind = self.ok(kind).min(u32::MAX as u64) as u32;
+        let r = match v.parts() {
+            Some((h, fs)) => {
+                f.iter_mut().zip(fs).for_each(|(to, x)| *to = x.clone());
+                // With scalars it can't be closed again.
+                (kind, if h.scalars.bytes().is_empty() { fs.len() as u32 } else { u32::MAX }, h.id())
+            }
+            None => (kind, u32::MAX, 0),
+        };
+        self.done(v);
+        r
+    }
+    /// The same constructor, with room for another number of fields.
+    #[inline(always)]
+    pub fn fit<const N: usize, const M: usize>(&mut self, o: Out<N>) -> Out<M> {
+        let mut f = [const { Val::ERASED }; M];
+        for (i, x) in o.f.into_iter().enumerate() {
+            if i < M { f[i] = x } else { self.done(x) }
+        }
+        Out { kind: o.kind, len: o.len, id: o.id, f }
+    }
+    /// What a closure returns for this.
+    #[inline(always)]
+    pub fn hold<const N: usize>(&mut self, o: Out<N>) -> Val {
+        if o.len == 0 {
+            return self.close(o);
+        }
+        self.held.0 = o.kind;
+        self.held.1 = o.len;
+        for (to, x) in self.held.2.iter_mut().zip(o.f) {
+            // There was nothing.
+            std::mem::forget(std::mem::replace(to, x));
+        }
+        Val::Held(o.id)
     }
 
     /// A constructor with more fields than those below.
@@ -364,7 +483,41 @@ impl Rt {
     }
 
     /// Apply a closure. Like `Entry`, this leaves nothing in `args` that has to be freed.
+    #[inline(never)]
     pub fn apply(&mut self, f: Val, args: &mut [Val]) -> Val {
+        match self.call(f, args) {
+            Val::Held(id) => {
+                let (kind, len, mut f) = take(&mut self.held);
+                self.close_(kind, len, id, &mut f)
+            }
+            v => v,
+        }
+    }
+    /// The same where the result is taken apart.
+    #[inline(always)]
+    pub fn apply_out<const N: usize>(&mut self, f: Val, args: &mut [Val]) -> Out<N> {
+        let mut f_ = [const { Val::ERASED }; N];
+        let (kind, len, id) = self.apply_out_(f, args, &mut f_);
+        Out { kind, len, id, f: f_ }
+    }
+    #[inline(never)]
+    fn apply_out_(&mut self, f: Val, args: &mut [Val], out: &mut [Val]) -> (u32, u32, u64) {
+        match self.call(f, args) {
+            Val::Held(id) => {
+                for (i, x) in self.held.2.iter_mut().enumerate() {
+                    let x = take(x);
+                    match out.get_mut(i) {
+                        Some(to) => *to = x,
+                        None => x.done(),
+                    }
+                }
+                (self.held.0, self.held.1, id)
+            }
+            v => self.out_(v, out),
+        }
+    }
+    /// The result may be a `Val::Held`.
+    fn call(&mut self, f: Val, args: &mut [Val]) -> Val {
         let Val::Clo(c) = f else { self.stop(Trap::notClosure) };
         let Some(&(arity, entry)) = self.shared.fns.get(c.f as usize) else { self.stop(Trap::unknownFn) };
         let (arity, have) = (arity as usize, c.args.len());
@@ -401,7 +554,7 @@ impl Rt {
         if later.is_empty() {
             v
         } else {
-            self.apply(v, later)
+            self.call(v, later)
         }
     }
 
