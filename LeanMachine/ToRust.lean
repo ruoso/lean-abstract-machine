@@ -127,7 +127,7 @@ def primFn (id : Nat) (p : Prim) (n : Nat) : String :=
     | none => s!"x{i}"
   let args := ", ".intercalate args.toList
   let call :=
-    if own then s!"consume({constant p}, &mut [{args}])"
+    if own then s!"consume({constant p}, [{args}])"
     else if n = 0 || n > 3 then s!"look({constant p}, &[{args}])"
     else s!"look{n}({constant p}, {args})"
   let (ret, call) := match primRep p with
@@ -138,6 +138,12 @@ def primFn (id : Nat) (p : Prim) (n : Nat) : String :=
 def sysRep : Sys → Rep
   | .addr => some .usize
   | .initializing | .threadState => some .u8
+  | _ => none
+
+/-- The operations with a function of their own, which only borrows the first operand. -/
+def sysFn : Sys → Option String
+  | .addr => some "addr" | .getRef => some "get_ref" | .takeRef => some "take_ref"
+  | .setRef => some "set_ref" | .swapRef => some "swap_ref"
   | _ => none
 
 /-! ## Literals -/
@@ -157,7 +163,7 @@ def literal : Val → Except String (String ⊕ String)
   | .nat n => return if n < 2 ^ 64 then .inl s!"Val::Nat({n})" else .inr s!"Lit::Nat(&{digits n})"
   | .uint t n => return .inl s!"Val::num({tyName t}, {n})"
   | .ctor tag #[] ⟨#[]⟩ 0 => return .inl s!"Val::Enum({tag})"
-  | .erased => return .inl "Val::Erased"
+  | .erased => return .inl "Val::ERASED"
   | .str s => return .inr s!"Lit::Str({quote s})"
   | v => throw s!"unexpected literal {repr v}"
 
@@ -200,17 +206,99 @@ partial def usedBy (depth : Nat) (joins : List Vars) (b : Body) (acc : Vars := 0
 /-- What is known of a binding. -/
 structure Local where
   rep : Rep := none
-  /-- It is a reference to a value that the caller holds. -/
+  /-- It is a reference to a value that something else holds: the caller, or `root`. -/
   borrowed : Bool := false
+  /-- The binding that has to stay for as long as this reference is used. -/
+  root : Option Nat := none
   /-- It still has its value. -/
   live : Bool := true
+  /-- It is gone, and the fields that the code reads from it are in variables of their own. -/
+  opened : Bool := false
   deriving Inhabited
 
 def Local.owned (l : Local) : Bool := l.live && l.rep.isNone && !l.borrowed
 
+/-- Whether binding `y` can be a reference into what `x` holds, in the code that follows: nothing
+uses `y` after `x` is moved, dropped or changed, and nothing changes `y` itself. If `x` is `none`,
+the caller holds it. `gone` says whether `x` is gone already. Rust checks the same again. -/
+partial def borrows (x : Option Nat) (y : Nat) (b : Body) (depth : Nat) (gone : Bool := false) : Bool :=
+  let uses (xs : Array Var) : Bool := xs.any (·.i == y)
+  let moves (xs : Array Var) : Bool := xs.any fun v => some v.i == x && v.move
+  let ok (xs : Array Var) : Bool := !(uses xs && (gone || moves xs))
+  match b with
+  | .ret v => ok #[v]
+  | .bind e b => let xs := exprUses e; ok xs && borrows x y b (depth + 1) (gone || moves xs)
+  | .drop z b => borrows x y b depth (gone || some z == x)
+  | .setField z _ v b | .setScalar z _ _ _ v b =>
+    z != y && ok #[v] && borrows x y b depth (gone || some z == x || moves #[v])
+  | .setTag z _ b => z != y && borrows x y b depth (gone || some z == x)
+  | .join n j b =>
+    -- A jump forgets what the code there doesn't use.
+    let used := usedBy (depth + n) [] j
+    let stays := match x with | some x => used.has x | none => true
+    (!used.has y || stays) && borrows x y j (depth + n) (!stays) && borrows x y b depth gone
+  | .jmp _ ys => ok ys
+  | .case z alts d =>
+    !(z == y && gone) && alts.all (fun a => borrows x y a.2 depth gone) &&
+      (match d with | some b => borrows x y b depth gone | none => true)
+  | .unreachable | .missing _ => true
+
+/-- The fields that the code reads from `x` before it drops `x`, each with the binding that gets
+it, and whether that could be a reference instead. `none` if it isn't certain that nothing else
+happens to `x`. -/
+partial def opens (x : Nat) (b : Body) (depth : Nat) (acc : Array (Nat × Nat × Bool) := #[]) :
+    Option (Array (Nat × Nat × Bool)) :=
+  match b with
+  | .bind e b =>
+    match e with
+    | .proj i v =>
+      if v.i != x then opens x b (depth + 1) acc
+      else
+        let acc := acc.push (depth, i, !v.move && borrows (some x) depth b (depth + 1))
+        if v.move then some acc else opens x b (depth + 1) acc
+    | _ => if (exprUses e).any (·.i == x) then none else opens x b (depth + 1) acc
+  | .drop z b => if z == x then some acc else opens x b depth acc
+  | .setField z _ v b | .setScalar z _ _ _ v b => if z == x || v.i == x then none else opens x b depth acc
+  | .setTag z _ b => if z == x then none else opens x b depth acc
+  | .join _ _ b => opens x b depth acc
+  | _ => none
+
+/-- Leaves out branches that are never taken, because the number to branch on is a literal. The
+code from Lean has many, as `isShared` always says yes. `lits` has the bindings that are known to
+be a number, and the state what the jumps to each join point give. -/
+partial def prune (lits : Array (Option Nat)) (joins : List Nat) (b : Body) :
+    StateM (Array (Array (Option (Option Nat)))) Body := do
+  match b with
+  | .bind e b => return .bind e (← prune (lits.push (if let .lit (.uint _ n) := e then some n.toNat else none)) joins b)
+  | .drop x b => return .drop x (← prune lits joins b)
+  | .setField x i y b => return .setField x i y (← prune lits joins b)
+  | .setScalar x w o n y b => return .setScalar x w o n y (← prune lits joins b)
+  | .setTag x t b => return .setTag x t (← prune lits joins b)
+  | .join n jp b =>
+    let i ← modifyGet fun s => (s.size, s.push (.replicate n none))
+    let b ← prune lits (i :: joins) b
+    return .join n (← prune (lits ++ (← get)[i]!.map (·.getD none)) joins jp) b
+  | .jmp j ys =>
+    if let some i := joins[j]? then
+      modify fun s => s.modify i fun ps => ps.mapIdx fun k p =>
+        let new := (ys[k]?.bind (lits[·.i]?)).getD none
+        match p with
+        | none => some new
+        | some old => some (if old == new then old else none)
+    return b
+  | .case x alts d =>
+    let taken := ((lits[x]?).getD none).bind fun n => ((alts.find? (·.1 == n)).map (·.2)).or d
+    match taken with
+    | some b => prune lits joins b
+    | none =>
+      let alts ← alts.mapM fun a => return (a.1, ← prune lits joins a.2)
+      return .case x alts (← d.mapM (prune lits joins))
+  | .ret _ | .unreachable | .missing _ => return b
+
 structure Join where
   depth : Nat
-  arity : Nat
+  /-- How its parameters are held. -/
+  reps : Array Rep
   /-- What the code there uses. -/
   used : Vars
   label : Nat
@@ -241,6 +329,8 @@ structure State where
   next : Nat := 0
   /-- Whether the function calls itself at its end. -/
   loops : Bool := false
+  /-- How the parameters of the function's join points are held, in order. -/
+  joins : List (Array Rep) := []
 
 abbrev Gen := ReaderT Ctx (ExceptT String (StateM State))
 
@@ -273,7 +363,7 @@ def operands (env : Env) (xs : Array (Var × Mode)) : Gen (Array String × Env �
     let some l := env[x.i]? | throw "unbound variable"
     let last := xs.any fun (y, _) => y.i == x.i && y.move
     let later := (xs.extract (k + 1) xs.size).any (·.1.i == x.i)
-    let shown := if l.live then boxed x.i l.rep else "Val::Erased"
+    let shown := if l.live then boxed x.i l.rep else "Val::ERASED"
     let simple := l.live && l.rep.isNone
     let s ← match mode with
       | .uint t =>
@@ -324,7 +414,8 @@ def giveBack (call : String) (rep : Rep) : Gen Unit := do
 def tailCall (env : Env) (xs : Array (Var × Mode)) (rep : Rep) (call : Array String → String) : Gen Unit := do
   let (args, env', _) ← operands env xs
   -- What the arguments refer to has to stay.
-  let refs : Vars := xs.foldl (fun s (x, m) => if m == .ref then Vars.add s x.i else s) 0
+  let refs : Vars := xs.foldl (init := 0) fun s (x, m) =>
+    if m == .ref then Vars.add s ((env[x.i]?.bind (·.root)).getD x.i) else s
   let mut names := #[]
   for a in args, (_, mode) in xs do
     if mode == .own then
@@ -340,6 +431,7 @@ def tailCall (env : Env) (xs : Array (Var × Mode)) (rep : Rep) (call : Array St
 def bindTo (k : Nat) (e : String) : Gen Unit := line s!"let mut v{k} = {e};"
 
 def list (xs : Array String) : String := ", ".intercalate xs.toList
+def tuple (xs : Array String) : String := "(" ++ String.join (xs.toList.map (· ++ ", ")) ++ ")"
 
 /-- An expression other than a call at the end of the function. It becomes the next binding. -/
 def expr (env : Env) (e : Core.Expr) : Gen Env := do
@@ -394,12 +486,17 @@ def expr (env : Env) (e : Core.Expr) : Gen Env := do
     simple xs .own none fun a => s!"Val::Clo(Rc::new(Clo \{ f: {f}, args: vec![{list a}] }))"
   | .ap x ys =>
     let (args, env, drops) ← operands env ((ys.push x).map (·, .own))
-    bindTo k s!"m.apply({args.back!}, &mut [{list args.pop}])"
+    bindTo k s!"m.apply({args.back!}, &mut *ManuallyDrop::new([{list args.pop}]))"
     dropAll drops
     return env.push {}
   | .const f => bindTo k s!"m.constant({f}, {ctx.path f})"; return env.push {}
   | .setConst f x => simple #[x] .own none fun a => s!"m.set_constant({f}, {a[0]!})"
   | .sys op xs =>
+    if let some f := sysFn op then
+      let (args, env, drops) ← operands env (xs.mapIdx fun i x => (x, if i = 0 then .ref else .own))
+      bindTo k s!"m.{f}({list args})"
+      dropAll drops
+      return env.push { rep := sysRep op }
     simple xs .own none (fun a => s!"m.sys({constant op}, [{list a}])") >>= fun env => do
       let some t := sysRep op | return env
       line s!"let mut v{k} = m.ok(v{k}.uint({tyName t}));"
@@ -408,6 +505,42 @@ def expr (env : Env) (e : Core.Expr) : Gen Env := do
   | .thread => bindTo k "m.thread()"; return env.push { rep := some .u64 }
   | .wait x => simple #[x] .own none fun a => s!"m.wait({a[0]!})"
   | .spawn _ | .newPromise | .resolve .. | .await _ | .memo _ => throw "machine tasks in compiled code"
+
+/-- How the result of an expression is held. -/
+def exprRep (sigs : Array Sig) : Core.Expr → Rep
+  | .lit (.uint t _) | .getScalar t .. | .unbox t _ => some t
+  | .prim p _ => primRep p
+  | .fap f _ => (sigs[f]?.map (·.ret)).getD none
+  | .sys op _ => sysRep op
+  | .thread => some .u64
+  | _ => none
+
+/-- How to hold the parameters of all join points, in the order in which `body` gets to them: as
+numbers, if all jumps there give numbers of one type. `env` and `joins` are for the bindings and
+join points in scope, the latter by position in the result. -/
+partial def joinReps (sigs : Array Sig) (env : Array Rep) (joins : List Nat) (b : Body) :
+    StateM (Array (Array (Option Rep))) Unit := do
+  match b with
+  | .bind e b => joinReps sigs (env.push (exprRep sigs e)) joins b
+  | .drop _ b | .setField _ _ _ b | .setScalar _ _ _ _ _ b | .setTag _ _ b => joinReps sigs env joins b
+  | .join n jp b =>
+    let i ← modifyGet fun s => (s.size, s.push (.replicate n none))
+    joinReps sigs env (i :: joins) b
+    joinReps sigs (env ++ (← get)[i]!.map (·.getD none)) joins jp
+  | .jmp j ys =>
+    let some i := joins[j]? | return
+    modify fun s => s.modify i fun reps => reps.mapIdx fun k r =>
+      let new := (ys[k]?.bind (env[·.i]?)).getD none
+      match r with
+      | none => some new
+      | some old => some (if old == new then old else none)
+  | .case _ alts d => do
+    let mut seen : List Nat := []
+    for (tag, b) in alts do
+      unless seen.contains tag do joinReps sigs env joins b
+      seen := tag :: seen
+    if let some b := d then joinReps sigs env joins b
+  | .ret _ | .unreachable | .missing _ => return
 
 partial def body (env : Env) (joins : List Join) : Body → Gen Unit
   | .ret x => do
@@ -427,7 +560,8 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
       unless sig.params.size = xs.size do throw "wrong number of arguments"
       let modes := xs.zip (sig.params.map .ofParam)
       -- The loop can only go on with references that the caller gave.
-      if f = ctx.self && modes.all fun (x, m) => m != .ref || (env[x.i]?.map (·.borrowed)).getD false then
+      if f = ctx.self && modes.all fun (x, m) =>
+          m != .ref || (env[x.i]?.map fun l => l.borrowed && l.root.isNone).getD false then
         let (args, _, _) ← operands env modes
         let ts ← args.mapM fun a => do let t ← fresh; line s!"let t{t} = {a};"; pure t
         for t in ts, i in [0:ts.size] do line s!"v{i} = t{t};"
@@ -435,8 +569,27 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
         line "continue 'top;"
       else tailCall env modes sig.ret fun a => s!"{ctx.path f}({list (#["m"] ++ a)})"
     | true, .ap x ys =>
-      tailCall env ((ys.push x).map (·, .own)) none fun a => s!"m.apply({a.back!}, &mut [{list a.pop}])"
+      tailCall env ((ys.push x).map (·, .own)) none fun a => s!"m.apply({a.back!}, &mut *ManuallyDrop::new([{list a.pop}]))"
     | true, .force x => tailCall env #[(x, .own)] none fun a => s!"m.force({a[0]!})"
+    | _, .proj i x => do
+      let some l := env[x.i]? | throw "unbound variable"
+      let root := if l.borrowed then l.root else some x.i
+      let k := env.size
+      if l.opened then
+        line s!"let mut v{k} = o{k};"
+        return ← body (env.push {}) joins b
+      let parts := if l.owned && !env.any (fun l => l.live && l.root == some x.i) then
+        ((opens x.i (.bind e b) k).filter fun ps => ps.any (!·.2.2)).getD #[] else #[]
+      let fields := parts.map (·.2.1)
+      if !parts.isEmpty && (List.range fields.size).all (fun i => !(fields.extract 0 i).contains fields[i]!) then
+        line s!"let [{list (parts.map (s!"mut o{·.1}"))}] = m.ok(v{x.i}.open([{list (fields.map toString)}]));"
+        line s!"let mut v{k} = o{k};"
+        return ← body ((env.set! x.i { l with live := false, opened := true }).push {}) joins b
+      if l.live && l.rep.isNone && (l.borrowed || !x.move) && borrows root k b (k + 1) then
+        line s!"let mut v{k} = m.ok(Val::field_ref({if l.borrowed then "" else "&"}v{x.i}, {i}));"
+        let env := if x.move then env.set! x.i { l with live := false } else env
+        body (env.push { borrowed := true, root }) joins b
+      else body (← expr env e) joins b
     | _, _ => do body (← expr env e) joins b
   | .drop x b => do
     let some l := env[x]? | throw "unbound variable"
@@ -459,25 +612,27 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
     let depth := env.size
     let used := (usedBy (depth + n) (joins.map (·.used)) jp).below depth
     let names := (Array.range n).map fun i => s!"mut v{depth + i}"
-    line s!"let [{list names}]: [Val; {n}] = 'j{label}: \{"
-    body env ({ depth, arity := n, used, label } :: joins) b
+    let reps ← modifyGet fun st => (st.joins.headD #[], { st with joins := st.joins.tail })
+    unless reps.size = n do throw "a join point without types"
+    line s!"let {tuple names}: {tuple (reps.map Rep.rust)} = 'j{label}: \{"
+    body env ({ depth, reps, used, label } :: joins) b
     line "};"
     -- The jumps forget what is not used here.
     let env := env.mapIdx fun i l => if used.has i then l else { l with live := false }
-    body (env ++ Array.replicate n {}) joins jp
+    body (env ++ reps.map ({ rep := · })) joins jp
   | .jmp j ys => do
     let some j := joins[j]? | throw "unknown join point"
-    unless ys.size = j.arity do throw "wrong number of arguments"
-    let (args, env, drops) ← operands env (ys.map (·, .own))
+    unless ys.size = j.reps.size do throw "wrong number of arguments"
+    let (args, env, drops) ← operands env (ys.zip (j.reps.map fun | some t => .uint t | none => .own))
     let t ← fresh
-    line s!"let t{t} = [{list args}];"
+    line s!"let t{t} = {tuple args};"
     dropAll drops
     dropAll ((ownedIn env j.used).filter (· < j.depth))
     line s!"break 'j{j.label} t{t};"
   | .case x alts d => do
     let some l := env[x]? | throw "unbound variable"
     let scrutinee := if l.live && l.rep.isSome then s!"v{x}"
-      else if l.live then s!"m.ok(v{x}.branch())" else "m.ok(Val::Erased.branch())"
+      else if l.live then s!"m.ok(v{x}.branch())" else "m.ok(Val::ERASED.branch())"
     line s!"match {scrutinee} \{"
     let mut seen : List Nat := []
     for (tag, b) in alts do
@@ -512,7 +667,10 @@ def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State :
   let lifetime := if sig.params.any (·.2) then "<'a>" else ""
   let head := s!"/// {name}\npub fn f{ctx.self}{lifetime}(m: &mut Rt{String.join params.toList}) -> {Rep.rust sig.ret} \{\n"
   let env : Env := sig.params.map fun (rep, borrowed) => { rep, borrowed }
-  let (r, st) := ((body env [] f.body).run ctx).run { st with out := "", next := 0, loops := false } |>.run
+  let code := ((prune (.replicate f.arity none) [] f.body).run #[]).1
+  let joins := ((joinReps ctx.sigs (sig.params.map (·.1)) [] code).run #[]).2
+  let joins := joins.toList.map (·.map (·.getD none))
+  let (r, st) := ((body env [] code).run ctx).run { st with out := "", next := 0, loops := false, joins } |>.run
   let code := match r with
     | .ok () => if st.loops then "'top: loop {\n" ++ st.out ++ "}\n" else st.out
     | .error e => s!"m.missing({quote s!"{name}: {e}"})\n"
@@ -522,8 +680,9 @@ def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State :
     | none => if borrowed then s!", a{i}" else s!", take(a{i})"
   let numbers := sig.params.mapIdx fun i (rep, _) =>
     match rep with
-    | some t => s!"let a{i} = m.ok(a{i}.uint({tyName t}));\n"
+    | some t => s!"let a{i} = \{ let n = m.ok(a{i}.uint({tyName t})); take(a{i}).done(); n };\n"
     | none => ""
+  let frees := sig.params.mapIdx fun i (_, borrowed) => if borrowed then s!"take(a{i}).done();\n" else ""
   let call := s!"f{ctx.self}(m{String.join args.toList})"
   let result := match sig.ret with
     | some t => s!"Val::num({tyName t}, {call})"
@@ -531,7 +690,8 @@ def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State :
   let slots := list ((Array.range sig.params.size).map (s!"a{·}"))
   let entry := s!"pub fn e{ctx.self}(m: &mut Rt, a: &mut [Val]) -> Val \{
 let [{slots}] = a else \{ m.stop(Trap::arityMismatch) };
-{String.join numbers.toList}{result}
+{String.join numbers.toList}let r = {result};
+{String.join frees.toList}r
 }\n"
   return (head ++ code ++ "}\n" ++ (if ctx.closed then entry else ""), st)
 

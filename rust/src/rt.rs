@@ -4,14 +4,16 @@
 //! one. It doesn't count steps. `threads.rs` has Lean's tasks. A trap ends the process.
 
 pub use crate::image::Sys;
-pub use crate::prim::{consume, look, look1, look2, look3, Bin, Cmp, IntOp, Prim};
+pub use crate::prim::{look, look1, look2, look3, Bin, Cmp, IntOp, Prim};
 pub use crate::val::*;
 use crate::threads::{Cell, Waiter, Worker};
 use std::collections::VecDeque;
 use std::io::Write;
+pub use std::mem::ManuallyDrop;
 use std::mem::take;
 
-/// A function as closures call it: takes its arguments out of a list of the right length.
+/// A function as closures call it. Takes its arguments out of a list of the right length, and
+/// leaves nothing there that has to be freed.
 pub type Entry = fn(&mut Rt, &mut [Val]) -> Val;
 
 enum Thunk {
@@ -65,7 +67,7 @@ const USAGE: &str = "usage: PROGRAM [--args=IMAGE] [FILE [MODULE]]";
 /// Run a program of `n` functions, starting with `start`. The literals of all parts are numbered in
 /// order. The image on the command line has no code, only arguments.
 pub fn main_(n: usize, parts: &'static [&'static Part], start: Entry) -> ! {
-    crate::with_stack(move || {
+    crate::with_stack(true, move || {
         let (mut args, ids) = match arguments() {
             Ok(x) => x,
             Err(e) => {
@@ -110,8 +112,19 @@ fn arguments() -> Result<(Vec<Val>, u64), String> {
 
 /// A number as an operand, which doesn't have to be freed.
 #[inline(always)]
-pub fn num(ty: Ty, n: u64) -> std::mem::ManuallyDrop<Val> {
-    std::mem::ManuallyDrop::new(Val::num(ty, n))
+pub fn num(ty: Ty, n: u64) -> ManuallyDrop<Val> {
+    ManuallyDrop::new(Val::num(ty, n))
+}
+
+/// `consume`, where what it leaves of its arguments is freed.
+#[inline(always)]
+pub fn consume<const N: usize>(p: Prim, args: [Val; N]) -> Res<Val> {
+    let mut args = ManuallyDrop::new(args);
+    let r = crate::prim::consume(p, &mut args[..]);
+    for x in args.iter_mut() {
+        take(x).done();
+    }
+    r
 }
 
 /// A result of type `ty`.
@@ -169,7 +182,9 @@ impl Rt {
     }
 
     #[inline(always)]
-    pub fn ctor<const N: usize>(&mut self, tag: u32, scalars: usize, mut fields: [Val; N]) -> Val {
+    pub fn ctor<const N: usize>(&mut self, tag: u32, scalars: usize, fields: [Val; N]) -> Val {
+        // All fields are taken, so there is nothing to free.
+        let mut fields = ManuallyDrop::new(fields);
         self.ids += 1;
         Val::ctor(Head::new(tag, self.ids, Scalars::zeros(scalars)), N, |i| take(&mut fields[i]))
     }
@@ -191,6 +206,7 @@ impl Rt {
         Val::UNIT
     }
 
+    /// Apply a closure. Like `Entry`, this leaves nothing in `args` that has to be freed.
     pub fn apply(&mut self, f: Val, args: &mut [Val]) -> Val {
         let Val::Clo(c) = f else { self.stop(Trap::notClosure) };
         let Some(&(arity, entry)) = self.fns.get(c.f as usize) else { self.stop(Trap::unknownFn) };
@@ -204,9 +220,10 @@ impl Rt {
         let total = have + args.len();
         let f = c.f;
         // If this was the only use of the closure, what it holds is not shared any more.
-        let mut held = Rc::try_unwrap(c);
+        let mut held = Rc::try_unwrap(c).map(|c| c.args.into_iter());
+        // This is called once for each, in order.
         let mut held = |i: usize| match &mut held {
-            Ok(c) => take(&mut c.args[i]),
+            Ok(args) => args.next().unwrap_or_default(),
             Err(c) => c.args[i].clone(),
         };
         if total < arity {
@@ -215,7 +232,7 @@ impl Rt {
         }
         let (now, later) = args.split_at_mut(arity - have);
         let v = if arity <= 8 {
-            let mut all: [Val; 8] = Default::default();
+            let mut all: ManuallyDrop<[Val; 8]> = Default::default();
             for (i, x) in all[..arity].iter_mut().enumerate() {
                 *x = if i < have { held(i) } else { take(&mut now[i - have]) };
             }
@@ -243,6 +260,7 @@ impl Rt {
         v
     }
 
+    #[inline(always)]
     fn slot(&mut self, x: &Val) -> Res<&mut Val> {
         match x {
             Val::Ref(i) => self.refs.get_mut(*i as usize).ok_or(Trap::danglingRef),
@@ -254,7 +272,34 @@ impl Rt {
         Val::Thunk(self.thunks.len() as u64 - 1)
     }
 
-    /// An operation on the state of the machine.
+    #[inline(always)]
+    pub fn addr(&mut self, x: &Val) -> u64 {
+        x.addr(&mut self.ids)
+    }
+    #[inline]
+    pub fn get_ref(&mut self, x: &Val) -> Val {
+        let r = self.slot(x).map(|v| v.clone());
+        self.ok(r)
+    }
+    #[inline]
+    pub fn take_ref(&mut self, x: &Val) -> Val {
+        let r = self.slot(x).map(take);
+        self.ok(r)
+    }
+    #[inline]
+    pub fn swap_ref(&mut self, x: &Val, y: Val) -> Val {
+        match self.slot(x) {
+            Ok(v) => std::mem::replace(v, y),
+            Err(t) => self.stop(t),
+        }
+    }
+    #[inline]
+    pub fn set_ref(&mut self, x: &Val, y: Val) -> Val {
+        self.swap_ref(x, y).done();
+        Val::UNIT
+    }
+
+    /// Any other operation on the state of the machine.
     #[inline]
     pub fn sys<const N: usize>(&mut self, op: Sys, args: [Val; N]) -> Val {
         let mut a: [Val; 3] = Default::default();
@@ -270,16 +315,8 @@ impl Rt {
                 self.refs.push(x);
                 Val::Ref(self.refs.len() as u64 - 1)
             }
-            (Sys::GetRef, 1) => self.slot(&x)?.clone(),
-            (Sys::TakeRef, 1) => take(self.slot(&x)?),
-            (Sys::SetRef, 2) => {
-                *self.slot(&x)? = y;
-                Val::UNIT
-            }
-            (Sys::SwapRef, 2) => std::mem::replace(self.slot(&x)?, y),
             (Sys::MkThunk, 1) => self.thunk(Thunk::Suspended(x)),
             (Sys::ThunkPure, 1) => self.thunk(Thunk::Done(x)),
-            (Sys::Addr, 1) => Val::num(Ty::Usize, x.addr(&mut self.ids)),
             (Sys::Output, 1) => {
                 let _ = self.out.write_all(x.as_str()?.as_bytes());
                 Val::UNIT

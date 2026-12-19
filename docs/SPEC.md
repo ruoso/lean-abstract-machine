@@ -201,6 +201,18 @@ It differs from the machine in these ways:
 - A chain of calls at the end of functions may use stack, unless a function calls itself.
 - Compiled code can't leave a function in the middle and come back to it, so each of Lean's threads runs on one of the system's. Only one runs at a time: the one that owns the state of the machine. When it has to wait or is finished, it passes that state to the next through a channel. So there are no races, and the order is the interpreter's. Rust checks that nothing is shared without it, which needs atomic reference counts. Those cost up to 30% in a small program, and mostly under 10%.
 
+Much of the time of a compiled program can go to counting references, and to jumps that the processor guesses wrong. So the translation avoids both:
+
+- A field is a Rust reference to the place in its constructor, if nothing uses it after the constructor is moved, changed or dropped. Otherwise it is a copy, which has to be counted.
+- If a constructor is dropped after its fields are read, they are moved out of it when nothing else refers to it.
+- Branches on a literal are decided in the translation. Lean's code has many, because `isShared` always answers yes here.
+- A join point gets numbers as numbers, if all jumps to it give one.
+- The kinds of values are ordered so that one comparison tells which own memory, and which are constructors.
+
+None of this has to be trusted to be safe. If a reference could outlive what it refers to, the program doesn't compile.
+
+All threads of a program run on one processor, through `taskset` if there is one. Only one runs at a time anyway, and starting the next one on another processor takes longer.
+
 A large program becomes many crates, because Rust compiles one crate mostly on one processor, and all of it in memory. Crates can't refer to each other in circles, so functions that call each other stay together: in all of Lean, 70 at most. `tests/compiler.sh` translates the whole compiler, builds it, and compiles files with it.
 
 The translated compiler has all of Lean's functions, so that it can compile any file. Its table of functions to call has only those that the file imports, because a file can declare the names of other modules itself.

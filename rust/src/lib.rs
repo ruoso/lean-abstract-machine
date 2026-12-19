@@ -52,23 +52,39 @@ pub fn input(names: &[&String]) -> Result<Option<String>, String> {
 /// one page at a time, with a system call for each.
 const MALLOC: [(&str, &str); 2] = [("MALLOC_ARENA_MAX", "1"), ("MALLOC_TOP_PAD_", "67108864")];
 
+/// The processor that this program runs on.
+#[cfg(target_os = "linux")]
+fn processor() -> Option<String> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // The name of the program comes second, and may have spaces.
+    stat.rsplit_once(')')?.1.split_whitespace().nth(36).map(String::from)
+}
+
 /// Start this program again with the settings in `MALLOC`, which are only read at the start.
 /// If that fails, go on without.
+///
+/// A compiled program has many threads, but only one runs at a time. With `one_processor`, they all
+/// run on the same one. Otherwise the next one often starts on another, which takes longer to wake
+/// up and has nothing in its cache.
 #[cfg(target_os = "linux")]
-fn set_malloc() {
+fn restart(one_processor: bool) {
     use std::os::unix::process::CommandExt;
     if MALLOC.iter().any(|(k, _)| std::env::var_os(k).is_none()) {
         if let Ok(exe) = std::env::current_exe() {
+            if let (true, Some(p)) = (one_processor, processor()) {
+                let mut taskset = std::process::Command::new("taskset");
+                let _ = taskset.args(["-c", &p]).arg(&exe).args(std::env::args_os().skip(1)).envs(MALLOC).exec();
+            }
             let _ = std::process::Command::new(exe).args(std::env::args_os().skip(1)).envs(MALLOC).exec();
         }
     }
 }
 #[cfg(not(target_os = "linux"))]
-fn set_malloc() {}
+fn restart(_: bool) {}
 
 /// Run `f` with a very large stack, and exit with the code it gives.
-pub fn with_stack(f: impl FnOnce() -> i32 + Send + 'static) -> ! {
-    set_malloc();
+pub fn with_stack(one_processor: bool, f: impl FnOnce() -> i32 + Send + 'static) -> ! {
+    restart(one_processor);
     // Exit at once, without freeing what the program left.
     match std::thread::Builder::new().stack_size(STACK).spawn(move || std::process::exit(f())) {
         Ok(t) => drop(t.join()),

@@ -480,7 +480,7 @@ impl<'p> Machine<'p> {
                 Instr::Nat(n) => push!(Val::Nat(n)),
                 Instr::UInt(ty, n) => push!(Val::num(ty, n)),
                 Instr::Enum(tag) => push!(Val::Enum(tag as u64)),
-                Instr::Erased => push!(Val::Erased),
+                Instr::Erased => push!(Val::ERASED),
                 Instr::Ctor { tag, n, scalars, args } => {
                     self.ids += 1;
                     let uses = &prog.uses[args as usize..args as usize + n as usize];
@@ -724,7 +724,7 @@ impl<'p> Machine<'p> {
             xs.iter().take(12).map(|x| self.show(x, depth - 1)).collect::<Vec<_>>().join(" ") + &more
         };
         match v {
-            Val::Erased => "_".into(),
+            Val::Erased(_) => "_".into(),
             Val::Nat(n) => n.to_string(),
             Val::BigNat(b) => format!("{b:x?}"),
             Val::Int(n) => format!("{n}i"),

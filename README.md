@@ -26,25 +26,25 @@ There are two implementations of the machine. The one in Lean is the reference. 
 
 | | Steps | Machine in Lean | Machine in Rust | Translated to Rust | Lean |
 |---|---|---|---|---|---|
-| `Init/Prelude.lean` | 1.9 billion | 170 s | 36 s | 20 s | 2.7 s |
-| A small file that imports `Init` | 250 million | 29 s | 7.5 s | 2.9 s | 1.2 s |
+| `Init/Prelude.lean` | 1.9 billion | 170 s | 36 s | 9.4 s | 2.7 s |
+| A small file that imports `Init` | 250 million | 29 s | 7.5 s | 2.2 s | 1.2 s |
 
 The times for Rust don't include writing the program's image, which takes about 5 seconds. An image can be used again for any file with the same imports.
 
-The translated compiler is 15 million lines of Rust, in 265 crates that Cargo can build side by side. The build takes 15 minutes on a processor with 8 cores and 16 threads, and makes a program of 530 MB that can compile any file. About half of its time goes to counting references, and allocating and freeing memory.
+The translated compiler is 12 million lines of Rust, in 265 crates that Cargo can build side by side. The build takes 15 minutes on a processor with 8 cores and 16 threads, and makes a program of 400 MB that can compile any file.
 
 Times in milliseconds for small programs:
 
 | | Lean | Translated to Rust | Interpreted in Rust |
 |---|---|---|---|
-| `mix`: 64-bit arithmetic | 285 | 414 | 22151 |
-| `closures`: a monad that isn't specialized | 93 | 191 | 964 |
-| `fib`: calls, natural numbers | 54 | 125 | 2473 |
-| `sort`: a million numbers | 120 | 497 | 3434 |
-| `trees`: making and freeing objects | 31 | 148 | 951 |
-| `strings`: pushing, splitting, joining | 188 | 1159 | 5327 |
-| `table`: a hash table | 59 | 364 | 1710 |
-| `sieve`: a large array | 92 | 627 | 3522 |
+| `mix`: 64-bit arithmetic | 285 | 294 | 22151 |
+| `closures`: a monad that isn't specialized | 93 | 237 | 964 |
+| `fib`: calls, natural numbers | 54 | 124 | 2473 |
+| `sort`: a million numbers | 120 | 441 | 3434 |
+| `trees`: making and freeing objects | 31 | 61 | 951 |
+| `strings`: pushing, splitting, joining | 188 | 730 | 5327 |
+| `table`: a hash table | 59 | 320 | 1710 |
+| `sieve`: a large array | 92 | 641 | 3522 |
 
 What does not work yet:
 

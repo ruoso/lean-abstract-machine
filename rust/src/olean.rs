@@ -53,7 +53,7 @@ pub fn load(b: &[u8], deps: &[Region], ids: &mut u64) -> Result<Region, String> 
     let mut p = START;
     while p < stop {
         // The space of the previous object, and the header, hold no values.
-        objects.resize(p / 8, Val::Erased);
+        objects.resize(p / 8, Val::ERASED);
         let header = word(b, p)?;
         let size = (header >> 32 & 0xffff) as usize;
         let other = (header >> 48 & 0xff) as usize;
@@ -70,7 +70,7 @@ pub fn load(b: &[u8], deps: &[Region], ids: &mut u64) -> Result<Region, String> 
             let v = Val::ctor(head, other, |i| {
                 get(p + 8 + 8 * i).unwrap_or_else(|e| {
                     bad = Some(e);
-                    Val::Erased
+                    Val::ERASED
                 })
             });
             if let Some(e) = bad {

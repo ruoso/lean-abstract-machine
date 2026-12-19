@@ -227,7 +227,7 @@ impl<'a> Reader<'a> {
                 let f = self.small()?;
                 Val::Clo(Rc::new(Clo { f, args: self.all(Self::val)? }))
             }
-            7 => Val::Erased,
+            7 => Val::ERASED,
             8 => Val::str(self.str()?.to_string()),
             9 => Val::array(self.all(Self::val)?),
             10 => Val::Bytes(Rc::new(self.raw()?.to_vec())),
@@ -443,7 +443,7 @@ impl<'a> Reader<'a> {
         Ok(Ok(match self.byte()? {
             0 => match self.val()? {
                 Val::Nat(n) => Instr::Nat(n),
-                Val::Erased => Instr::Erased,
+                Val::Erased(_) => Instr::Erased,
                 Val::Enum(tag) => Instr::Enum(tag as u32),
                 v if v.as_num().is_some() => {
                     let (ty, n) = v.as_num().ok_or("not a number")?;

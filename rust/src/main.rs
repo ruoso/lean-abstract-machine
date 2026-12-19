@@ -15,7 +15,7 @@ const USAGE: &str = "usage: lean-machine IMAGE [FILE [MODULE]] [--trace] [--at=N
        lean-machine --prims PATH";
 
 fn main() {
-    with_stack(|| {
+    with_stack(false, || {
         let args: Vec<String> = std::env::args().skip(1).collect();
         command(&args).unwrap_or_else(|e| {
             eprintln!("{e}");
@@ -108,7 +108,7 @@ fn same(a: &Val, b: &Val) -> bool {
         return a == b;
     }
     match (a, b) {
-        (Val::Erased, Val::Erased) => true,
+        (Val::Erased(_), Val::Erased(_)) => true,
         (Val::Nat(a), Val::Nat(b)) => a == b,
         (Val::BigNat(a), Val::BigNat(b)) => a == b,
         (Val::Int(a), Val::Int(b)) => a == b,

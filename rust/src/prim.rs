@@ -1025,7 +1025,7 @@ pub fn consume(p: Prim, args: &mut [Val]) -> Res<Val> {
             ctor_of(x)?;
             let i = y.pos()?;
             let slot = x.parts_mut().and_then(|(_, fs)| fs.get_mut(i)).ok_or(Trap::fieldOutOfRange)?;
-            *slot = take(z);
+            replace(slot, take(z)).done();
             Ok(take(x))
         }
         (ObjSetTag, [x, y]) => {

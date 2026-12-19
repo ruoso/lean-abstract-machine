@@ -147,8 +147,10 @@ impl Head {
     }
 }
 
-/// `F` is an array of the fields, or a vector if there are many.
+/// `F` is an array of the fields, or a vector if there are many. With this layout, the head and the
+/// first fields are at the same place whatever `F` is, so reading them needs no jump table.
 #[derive(Clone)]
+#[repr(C)]
 pub struct Obj<F> {
     pub head: Head,
     pub fields: F,
@@ -161,26 +163,36 @@ pub struct Clo {
 
 /// Every variant has at most one field, of 8 bytes. So Rust passes a value in two registers, and
 /// not in memory, which matters a lot for compiled programs.
-#[derive(Default)]
+///
+/// The order matters too. Those that own no memory are first, and then constructors are together,
+/// so that one comparison tells them apart.
 pub enum Val {
-    #[default]
-    Erased,
+    /// The number means nothing. It is here so that all values can be copied in the same way.
+    Erased(u64),
     Nat(u64),
-    /// At least 2^64.
-    BigNat(Rc<Big>),
-    Int(i64),
-    /// Whether it is negative, and the size, for a number outside the range of `Int`.
-    BigInt(Rc<(bool, Big)>),
+    /// A constructor without fields, scalars or allocation number.
+    Enum(u64),
     /// Fixed-width numbers: see `num` and `as_num`.
     U8(u64),
     U16(u64),
     U32(u64),
     U64(u64),
     Usize(u64),
+    Int(i64),
     Float(u64),
     Float32(u64),
-    /// A constructor without fields, scalars or allocation number.
-    Enum(u64),
+    Ref(u64),
+    Cell(u64),
+    Thunk(u64),
+    /// At least 2^64.
+    BigNat(Rc<Big>),
+    /// Whether it is negative, and the size, for a number outside the range of `Int`.
+    BigInt(Rc<(bool, Big)>),
+    Clo(Rc<Clo>),
+    Str(Rc<String>),
+    Array(Rc<Vec<Val>>),
+    Bytes(Rc<Vec<u8>>),
+    CN(Rc<Obj<Vec<Val>>>),
     C0(Rc<Obj<[Val; 0]>>),
     C1(Rc<Obj<[Val; 1]>>),
     C2(Rc<Obj<[Val; 2]>>),
@@ -190,49 +202,64 @@ pub enum Val {
     C6(Rc<Obj<[Val; 6]>>),
     C7(Rc<Obj<[Val; 7]>>),
     C8(Rc<Obj<[Val; 8]>>),
-    CN(Rc<Obj<Vec<Val>>>),
-    Clo(Rc<Clo>),
-    Ref(u64),
-    Cell(u64),
-    Thunk(u64),
-    Str(Rc<String>),
-    Array(Rc<Vec<Val>>),
-    Bytes(Rc<Vec<u8>>),
 }
 
 const _: () = assert!(std::mem::size_of::<Val>() == 16);
 
+// Rust makes a jump table of a `match` with more than two outcomes. Each is in another place of the
+// program every time, so the processor often guesses wrong where it goes. The functions here that
+// compiled programs use everywhere therefore test for the common cases, one at a time.
+impl Default for Val {
+    #[inline(always)]
+    fn default() -> Val {
+        Val::ERASED
+    }
+}
+
 impl Clone for Val {
-    /// The values that take no memory are first, as code that is compiled in many places.
     #[inline(always)]
     fn clone(&self) -> Val {
-        match self {
-            Val::Nat(n) => Val::Nat(*n),
-            Val::Enum(t) => Val::Enum(*t),
-            Val::U8(n) => Val::U8(*n),
-            Val::U64(n) => Val::U64(*n),
-            _ => self.share(),
+        // After this test, all variants that are left do the same. Without it, this is a jump table.
+        if self.is_flat() {
+            self.copy()
+        } else {
+            self.share()
         }
     }
 }
 
 impl Val {
+    /// A copy of a value that owns memory. This is a function of its own because the compiler
+    /// otherwise makes one jump table of both cases. There is still one here, but for all values
+    /// that come here it goes to the same place.
     #[inline(never)]
     fn share(&self) -> Val {
+        self.copy()
+    }
+    #[inline(always)]
+    fn copy(&self) -> Val {
         match self {
-            Val::Erased => Val::Erased,
-            Val::Nat(n) => Val::Nat(*n),
-            Val::BigNat(x) => Val::BigNat(x.clone()),
-            Val::Int(n) => Val::Int(*n),
-            Val::BigInt(x) => Val::BigInt(x.clone()),
-            Val::U8(n) => Val::U8(*n),
-            Val::U16(n) => Val::U16(*n),
-            Val::U32(n) => Val::U32(*n),
-            Val::U64(n) => Val::U64(*n),
-            Val::Usize(n) => Val::Usize(*n),
+            Val::Erased(n) => Val::Erased(*n),
+            Val::Nat(x) => Val::Nat(*x),
+            Val::Enum(x) => Val::Enum(*x),
+            Val::U8(x) => Val::U8(*x),
+            Val::U16(x) => Val::U16(*x),
+            Val::U32(x) => Val::U32(*x),
+            Val::U64(x) => Val::U64(*x),
+            Val::Usize(x) => Val::Usize(*x),
+            Val::Int(x) => Val::Int(*x),
             Val::Float(x) => Val::Float(*x),
             Val::Float32(x) => Val::Float32(*x),
-            Val::Enum(t) => Val::Enum(*t),
+            Val::Ref(x) => Val::Ref(*x),
+            Val::Cell(x) => Val::Cell(*x),
+            Val::Thunk(x) => Val::Thunk(*x),
+            Val::BigNat(x) => Val::BigNat(x.clone()),
+            Val::BigInt(x) => Val::BigInt(x.clone()),
+            Val::Clo(x) => Val::Clo(x.clone()),
+            Val::Str(x) => Val::Str(x.clone()),
+            Val::Array(x) => Val::Array(x.clone()),
+            Val::Bytes(x) => Val::Bytes(x.clone()),
+            Val::CN(x) => Val::CN(x.clone()),
             Val::C0(x) => Val::C0(x.clone()),
             Val::C1(x) => Val::C1(x.clone()),
             Val::C2(x) => Val::C2(x.clone()),
@@ -242,16 +269,11 @@ impl Val {
             Val::C6(x) => Val::C6(x.clone()),
             Val::C7(x) => Val::C7(x.clone()),
             Val::C8(x) => Val::C8(x.clone()),
-            Val::CN(x) => Val::CN(x.clone()),
-            Val::Clo(x) => Val::Clo(x.clone()),
-            Val::Ref(i) => Val::Ref(*i),
-            Val::Cell(i) => Val::Cell(*i),
-            Val::Thunk(i) => Val::Thunk(*i),
-            Val::Str(x) => Val::Str(x.clone()),
-            Val::Array(x) => Val::Array(x.clone()),
-            Val::Bytes(x) => Val::Bytes(x.clone()),
         }
     }
+}
+
+impl Val {
     /// Forget this value. The same as `drop`, which is a call even for a number.
     #[inline(always)]
     pub fn done(self) {
@@ -265,10 +287,15 @@ impl Val {
             free(self)
         }
     }
-    /// Whether this is one of the common values that own no memory.
+    /// Whether this value owns no memory.
     #[inline(always)]
     pub fn is_flat(&self) -> bool {
-        self.as_num().is_some() || matches!(self, Val::Nat(_) | Val::Enum(_) | Val::Erased)
+        use Val::*;
+        matches!(
+            self,
+            Erased(_) | Nat(_) | Enum(_) | U8(_) | U16(_) | U32(_) | U64(_) | Usize(_) | Int(_) | Float(_) | Float32(_)
+                | Ref(_) | Cell(_) | Thunk(_)
+        )
     }
 }
 
@@ -326,6 +353,7 @@ impl Val {
         Val::ctor(Head::new(tag, 0, Scalars::NONE), it.len(), |_| it.next().unwrap_or_default())
     }
     pub const UNIT: Val = Val::Enum(0);
+    pub const ERASED: Val = Val::Erased(0);
 
     /// A fixed-width number, which has to fit.
     #[inline(always)]
@@ -396,6 +424,11 @@ impl Val {
         Val::Array(Rc::new(xs))
     }
 
+    /// What every constructor has.
+    #[inline(always)]
+    fn head(&self) -> Option<&Head> {
+        object!(self, o => Some(&o.head), None)
+    }
     /// Fields, tag, scalars and allocation number, if this is a constructor.
     #[inline]
     pub fn parts(&self) -> Option<(&Head, &[Val])> {
@@ -407,13 +440,77 @@ impl Val {
         object!(self, o => { let o = Rc::make_mut(o); Some((&mut o.head, &mut o.fields[..])) }, None)
     }
 
-    /// A copy of field `i`.
-    #[inline]
-    pub fn field(&self, i: usize) -> Res<Val> {
-        match self {
-            Val::Enum(_) => Err(Trap::fieldOutOfRange),
-            _ => self.parts().ok_or(Trap::notCtor)?.1.get(i).cloned().ok_or(Trap::fieldOutOfRange),
+    /// Field `i`.
+    #[inline(always)]
+    pub fn field_ref(&self, i: usize) -> Res<&Val> {
+        macro_rules! get {
+            ($($c:ident),*) => {
+                match self {
+                    $(Val::$c(o) if i < o.fields.len() => Some(&o.fields[i]),)*
+                    _ => None,
+                }
+            };
         }
+        match get!(C1, C2, C3, C4, C5, C6, C7, C8).or_else(|| self.field_of_many(i)) {
+            Some(v) => Ok(v),
+            None => Err(self.no_field()),
+        }
+    }
+    #[inline(never)]
+    fn field_of_many(&self, i: usize) -> Option<&Val> {
+        if let Val::CN(o) = self { o.fields.get(i) } else { None }
+    }
+    #[cold]
+    fn no_field(&self) -> Trap {
+        if matches!(self, Val::Enum(_)) || self.head().is_some() { Trap::fieldOutOfRange } else { Trap::notCtor }
+    }
+    /// Forget this constructor, except for the given fields, which are all different. If nothing else
+    /// refers to it, they don't have to be counted.
+    #[inline]
+    pub fn open<const N: usize>(self, fields: [usize; N]) -> Res<[Val; N]> {
+        // Mostly these are all the fields, and then there is nothing else to free.
+        macro_rules! all {
+            ($($c:ident $n:literal),*) => {
+                match self {
+                    $(Val::$c(o) if $n == N && fields.iter().all(|i| *i < $n) => match Rc::try_unwrap(o) {
+                        Ok(o) => {
+                            let mut fs = std::mem::ManuallyDrop::new(o.fields);
+                            Ok(std::array::from_fn(|k| std::mem::take(&mut fs[fields[k]])))
+                        }
+                        Err(o) => {
+                            let out = std::array::from_fn(|k| o.fields[fields[k]].clone());
+                            Val::$c(o).done();
+                            Ok(out)
+                        }
+                    },)*
+                    v => v.open_some(fields),
+                }
+            };
+        }
+        all!(C1 1, C2 2, C3 3, C4 4, C5 5, C6 6, C7 7, C8 8)
+    }
+    #[inline(never)]
+    fn open_some<const N: usize>(mut self, fields: [usize; N]) -> Res<[Val; N]> {
+        let mut out = [const { Val::ERASED }; N];
+        if self.take_fields(&fields, &mut out) {
+            self.done();
+            Ok(out)
+        } else {
+            Err(self.no_field())
+        }
+    }
+    #[inline(never)]
+    fn take_fields(&mut self, fields: &[usize], out: &mut [Val]) -> bool {
+        if let Some(fs) = object!(self, o => Rc::get_mut(o).map(|o| &mut o.fields[..]), None) {
+            return fields.iter().zip(out).all(|(i, v)| fs.get_mut(*i).map(|f| std::mem::swap(v, f)).is_some());
+        }
+        let Some((_, fs)) = self.parts() else { return false };
+        fields.iter().zip(out).all(|(i, v)| fs.get(*i).map(|f| *v = f.clone()).is_some())
+    }
+    /// A copy of field `i`.
+    #[inline(always)]
+    pub fn field(&self, i: usize) -> Res<Val> {
+        Ok(self.field_ref(i)?.clone())
     }
     #[inline]
     pub fn set_field(&mut self, i: usize, v: Val) -> Res<()> {
@@ -421,16 +518,29 @@ impl Val {
             Val::Enum(_) => return Err(Trap::fieldOutOfRange),
             x => x.parts_mut().ok_or(Trap::notCtor)?.1,
         };
-        *fs.get_mut(i).ok_or(Trap::fieldOutOfRange)? = v;
+        std::mem::replace(fs.get_mut(i).ok_or(Trap::fieldOutOfRange)?, v).done();
         Ok(())
     }
     /// An unboxed field: `width` bytes at `offset` after word `word`.
-    #[inline]
+    #[inline(always)]
     pub fn scalar(&self, word: usize, offset: usize, width: usize) -> Res<u64> {
+        // Nearly always the fields are all words before it, so `word` says which variant this is.
+        macro_rules! get {
+            ($($c:ident),*) => {
+                match self {
+                    $(Val::$c(o) if o.fields.len() == word => read_bytes(o.head.scalars.bytes(), offset, width),)*
+                    _ => self.other_scalar(word, offset, width),
+                }
+            };
+        }
+        get!(C0, C1, C2, C3, C4, C5, C6, C7, C8)
+    }
+    #[inline(never)]
+    fn other_scalar(&self, word: usize, offset: usize, width: usize) -> Res<u64> {
         let (h, fs) = self.parts().ok_or(Trap::notCtor)?;
         read_bytes(h.scalars.bytes(), scalar_at(fs.len(), word, offset)?, width)
     }
-    #[inline]
+    #[inline(always)]
     pub fn set_scalar(&mut self, word: usize, offset: usize, width: usize, v: &Val) -> Res<()> {
         let (h, fs) = self.parts_mut().ok_or(Trap::notCtor)?;
         let at = scalar_at(fs.len(), word, offset)?;
@@ -453,13 +563,21 @@ impl Val {
 
     /// An object's address is eight times its allocation number, and that of a tagged word is
     /// odd. Anything else gets a new number each time, so it is never equal to anything.
+    #[inline(always)]
     pub fn addr(&self, ids: &mut u64) -> u64 {
+        match self.head() {
+            Some(h) if h.id() != 0 => 8 * h.id(),
+            _ => self.other_addr(ids),
+        }
+    }
+    #[inline(never)]
+    fn other_addr(&self, ids: &mut u64) -> u64 {
         match self {
             Val::Enum(t) => 2 * t + 1,
             Val::Nat(n) | Val::U8(n) | Val::U16(n) | Val::U32(n) | Val::U64(n) | Val::Usize(n) if *n < 1 << 63 => {
                 2 * n + 1
             }
-            Val::Erased => 1,
+            Val::Erased(_) => 1,
             _ => match self.parts() {
                 Some((h, _)) if h.id() != 0 => 8 * h.id(),
                 // Without an allocation number, but with scalars and no fields.
@@ -485,11 +603,20 @@ impl Val {
     /// The tag to branch on. A number too large to be one has no alternative.
     #[inline]
     pub fn branch(&self) -> Res<u64> {
+        match self.head() {
+            Some(h) => Ok(h.tag() as u64),
+            None => match self {
+                Val::Enum(n) => Ok(*n),
+                _ => self.other_branch().ok_or(Trap::notCtor),
+            },
+        }
+    }
+    #[inline(never)]
+    fn other_branch(&self) -> Option<u64> {
         match self {
-            Val::Enum(n) | Val::U8(n) | Val::Nat(n) => Ok(*n),
-            Val::U16(n) | Val::U32(n) | Val::U64(n) | Val::Usize(n) => Ok(*n),
-            Val::BigNat(_) => Ok(u64::MAX),
-            _ => object!(self, o => Ok(o.head.tag() as u64), Err(Trap::notCtor)),
+            Val::U8(n) | Val::Nat(n) | Val::U16(n) | Val::U32(n) | Val::U64(n) | Val::Usize(n) => Some(*n),
+            Val::BigNat(_) => Some(u64::MAX),
+            _ => None,
         }
     }
 
@@ -499,7 +626,7 @@ impl Val {
         match self {
             Val::Nat(n) => Ok(Some(*n)),
             Val::Enum(t) => Ok(Some(*t)),
-            Val::Erased => Ok(Some(0)),
+            Val::Erased(_) => Ok(Some(0)),
             Val::BigNat(_) => Ok(None),
             Val::C0(o) => Ok(Some(o.head.tag() as u64)),
             _ => Err(Trap::notNat),

@@ -170,7 +170,7 @@ impl Rt {
             (Sys::ThreadPure, 1) => Val::Cell(self.new_cell(Cell::Done(x))),
             (Sys::ThreadSpawn, 1) => {
                 let cell = self.new_cell(Cell::Pending(vec![], None));
-                let job = Job { f: x, arg: Val::Erased, io: false, bind: false, cell };
+                let job = Job { f: x, arg: Val::ERASED, io: false, bind: false, cell };
                 self.ready.push_back((Val::UNIT, Waiter::Job(job)));
                 Val::Cell(cell)
             }
@@ -179,7 +179,7 @@ impl Rt {
                 let cell = self.new_cell(Cell::Pending(vec![], None));
                 let job = Waiter::Job(Job {
                     f: x,
-                    arg: Val::Erased,
+                    arg: Val::ERASED,
                     io: matches!(op, Sys::ThreadMapIO | Sys::ThreadBindIO),
                     bind: matches!(op, Sys::ThreadBind | Sys::ThreadBindIO),
                     cell,
