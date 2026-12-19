@@ -5,43 +5,23 @@
 
 #![forbid(unsafe_code)]
 
-mod big;
-mod image;
-mod olean;
-mod prim;
-mod run;
-mod val;
-
-use image::Reader;
-use run::{Cell, Machine, Stop};
+use lean_machine::image::{self, Reader};
+use lean_machine::run::{Cell, Machine, Stop};
+use lean_machine::val::{Trap, Val};
+use lean_machine::{olean, prim, with_stack};
 use std::time::Instant;
-use val::{Trap, Val};
 
 const USAGE: &str = "usage: lean-machine IMAGE [FILE [MODULE]] [--trace] [--at=N]
        lean-machine --prims PATH";
 
-/// Enough for the recursion that frees a list of tens of millions of elements. Only what is
-/// used takes memory.
-const STACK: usize = 4 << 30;
-
 fn main() {
-    let run = std::thread::Builder::new().stack_size(STACK).spawn(|| {
+    with_stack(|| {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let code = match command(&args) {
-            Ok(code) => code,
-            Err(e) => {
-                eprintln!("{e}");
-                2
-            }
-        };
-        // Without freeing what the program left.
-        std::process::exit(code)
-    });
-    match run {
-        Ok(t) => drop(t.join()),
-        Err(e) => eprintln!("cannot start: {e}"),
-    }
-    std::process::exit(2)
+        command(&args).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            2
+        })
+    })
 }
 
 fn command(args: &[String]) -> Result<i32, String> {
@@ -114,6 +94,7 @@ fn command(args: &[String]) -> Result<i32, String> {
     match stop {
         Stop::Finish(v) => {
             eprintln!("finished after {steps} steps, {ms} ms: {}", m.show(&v, 3));
+            eprintln!("finished, {} allocations", m.ids);
             // The result of an `IO` action: the first constructor means success.
             Ok(if v.branch() == Ok(0) { 0 } else { 1 })
         }
@@ -144,14 +125,16 @@ fn text(b: Vec<u8>) -> Result<String, String> {
 /// Whether two results are the same, including their allocation numbers.
 fn same(a: &Val, b: &Val) -> bool {
     let all = |a: &[Val], b: &[Val]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b));
+    if let (Some(a), Some(b)) = (a.as_num(), b.as_num()) {
+        return a == b;
+    }
     match (a, b) {
         (Val::Erased, Val::Erased) => true,
         (Val::Nat(a), Val::Nat(b)) => a == b,
         (Val::BigNat(a), Val::BigNat(b)) => a == b,
         (Val::Int(a), Val::Int(b)) => a == b,
         (Val::BigInt(a), Val::BigInt(b)) => a == b,
-        (Val::UInt(s, a), Val::UInt(t, b)) => s == t && a == b,
-        (Val::Float(a), Val::Float(b)) => a == b,
+                (Val::Float(a), Val::Float(b)) => a == b,
         (Val::Float32(a), Val::Float32(b)) => a == b,
         (Val::Enum(a), Val::Enum(b)) => a == b,
         (Val::Str(a), Val::Str(b)) => a == b,

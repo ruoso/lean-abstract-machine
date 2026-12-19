@@ -2,6 +2,8 @@ import LeanMachine.Load
 import LeanMachine.Check
 import LeanMachine.Olean
 import LeanMachine.Image
+import LeanMachine.ToRust
+import LeanMachine.Bench
 
 /-!
 # The runner
@@ -17,6 +19,8 @@ after a line with the name `MODULE` if there is one.
   file that imports these modules.
 * `--image=PATH` writes the program to a file instead of running it, for the implementation in
   `rust`. `FILE` then only says what to import.
+* `--rust=PATH` writes a Rust program instead. This works for the functions in `LeanMachine.Bench`,
+  which are `MAIN` too.
 * `leanmachine prims PATH` writes the results of many primitive operations, for the same purpose.
 * `leanmachine missing` lists the functions that cannot be translated.
 -/
@@ -114,6 +118,7 @@ unsafe def main (args : List String) : IO UInt32 := do
   let debug := args.contains "--trace"
   let native := args.contains "--native"
   let stops := args.filterMap fun a => (a.dropPrefix? "--at=").bind (·.toNat?)
+  let rust? := args.findSome? fun a => (a.dropPrefix? "--rust=").map (·.toString)
   let image? := args.findSome? fun a => (a.dropPrefix? "--image=").map (·.toString)
   let args := args.filter (!·.startsWith "--")
   let mainName :: rest := args | throw (.userError "usage: leanmachine MAIN [FILE [MODULE]]")
@@ -132,10 +137,17 @@ unsafe def main (args : List String) : IO UInt32 := do
     IO.FS.writeBinFile path bytes
     IO.println s!"{n} cases"
     return 0
+  let bench? := Bench.all.lookup mainName
+  if let (some f, true) := (bench?, native) then
+    let t0 ← IO.monoMsNow
+    IO.print (f input)
+    IO.eprintln s!"finished after {(← IO.monoMsNow) - t0} ms"
+    return 0
   initSearchPath (← findSysroot) [".lake/build/lib/lean"]
   let t0 ← IO.monoMsNow
   let env ← importModules (leakEnv := true)
-    #[{ module := `Lean }, { module := `LeanMachine.Compile }] {}
+    #[{ module := `Lean }, { module := `LeanMachine.Support },
+      { module := if bench?.isSome then `LeanMachine.Bench else `LeanMachine.Compile }] {}
   if native then
     let run ← IO.ofExcept (env.evalConst (String → IO Unit) {} (`LeanMachine.Compile ++ mainName.toName))
     run input
@@ -149,8 +161,16 @@ unsafe def main (args : List String) : IO UInt32 := do
     | "compile" => `compileWith
     | s => s.toName
   let inProgram := modules.filter fun m => [`Init, `Std, `Lean].contains m.getRoot
-  let built := Load.build env (`LeanMachine.Compile ++ main) `LeanMachine.Support
-    (args := if compiling then 3 else 1) (table := Load.codeOf env inProgram)
+  let built ← if bench?.isSome then
+      let (built, src) := Load.buildPure env (`LeanMachine.Bench ++ mainName.toName)
+      if let some path := rust? then
+        IO.FS.writeFile path (ToRust.program built.program built.names src.decl? built.start)
+      for m in built.missing do IO.eprintln s!"not translated: {m}"
+      pure built
+    else
+      pure <| Load.build env (`LeanMachine.Compile ++ main) `LeanMachine.Support
+        (args := if compiling then 3 else 1) (table := Load.codeOf env inProgram)
+  if rust?.isSome && image?.isNone then return 0
   let prog := built.program
   IO.eprintln s!"{prog.size} functions, {built.missing.size} untranslated"
   if mainName == "missing" then

@@ -22,11 +22,11 @@ pub enum Frame {
     ApplyTo(Val),
     /// Keep the returned value as that of a constant, or of a thunk.
     Const(u32),
-    Thunk(u32),
+    Thunk(u64),
     /// Wait for the returned Lean task.
     Wait,
     /// The end of a thread: the result of a cell.
-    Finish(u32),
+    Finish(u64),
 }
 
 #[derive(Default)]
@@ -93,7 +93,7 @@ fn get(stack: &mut [Val], base: usize, x: Use) -> Val {
 #[inline(always)]
 fn forget(stack: &mut [Val], base: usize, x: Use) {
     if x & 1 == 1 {
-        stack[base + (x >> 1) as usize] = Val::Erased;
+        take(&mut stack[base + (x >> 1) as usize]).done();
     }
 }
 
@@ -223,7 +223,7 @@ impl<'p> Machine<'p> {
     }
 
     /// Wait for a cell. Gives the value to return next, maybe in another thread.
-    fn wait(&mut self, i: u32) -> Result<Val, Stop> {
+    fn wait(&mut self, i: u64) -> Result<Val, Stop> {
         match self.cells.get_mut(i as usize) {
             Some(Cell::Done(v)) => Ok(v.clone()),
             Some(Cell::Pending(ws)) => {
@@ -234,7 +234,7 @@ impl<'p> Machine<'p> {
         }
     }
 
-    fn finish(&mut self, i: u32, v: Val) -> Res<()> {
+    fn finish(&mut self, i: u64, v: Val) -> Res<()> {
         let cell = self.cells.get_mut(i as usize).ok_or(Trap::danglingRef)?;
         if let Cell::Pending(ws) = cell {
             let ws = take(ws);
@@ -257,13 +257,13 @@ impl<'p> Machine<'p> {
         Ok(v)
     }
 
-    fn new_cell(&mut self, c: Cell) -> u32 {
+    fn new_cell(&mut self, c: Cell) -> u64 {
         self.cells.push(c);
-        self.cells.len() as u32 - 1
+        self.cells.len() as u64 - 1
     }
 
     /// A new thread with these frames, the last first, that gets the value of `cell`.
-    fn spawn(&mut self, cell: u32, frames: Vec<Frame>) -> Res<()> {
+    fn spawn(&mut self, cell: u64, frames: Vec<Frame>) -> Res<()> {
         let t = Thread { stack: vec![], frames };
         match self.cells.get_mut(cell as usize).ok_or(Trap::danglingRef)? {
             Cell::Done(v) => {
@@ -278,7 +278,7 @@ impl<'p> Machine<'p> {
     /// Nothing can run. A promise that nothing refers to any more has the result `none`.
     fn drop_promises(&mut self) -> Res<()> {
         let awaited = self.awaited();
-        for i in 0..self.cells.len() as u32 {
+        for i in 0..self.cells.len() as u64 {
             if let Cell::Pending(ws) = &self.cells[i as usize] {
                 if !ws.is_empty() && !awaited.contains(&i) {
                     self.finish(i, Val::Enum(0))?;
@@ -289,7 +289,7 @@ impl<'p> Machine<'p> {
     }
 
     /// The cells that a waiting thread, or anything it can reach, could still give a value.
-    fn awaited(&self) -> HashSet<u32> {
+    fn awaited(&self) -> HashSet<u64> {
         let mut found = HashSet::new();
         let mut todo: Vec<&Val> = self.consts.iter().flatten().collect();
         for c in &self.cells {
@@ -312,7 +312,7 @@ impl<'p> Machine<'p> {
         let mut refs = vec![false; self.refs.len()];
         let mut thunks = vec![false; self.thunks.len()];
         let mut cells = vec![false; self.cells.len()];
-        let first = |seen: &mut Vec<bool>, i: u32| !std::mem::replace(&mut seen[i as usize], true);
+        let first = |seen: &mut Vec<bool>, i: u64| !std::mem::replace(&mut seen[i as usize], true);
         while let Some(v) = todo.pop() {
             match v {
                 Val::Ref(i) if first(&mut refs, *i) => todo.push(&self.refs[*i as usize]),
@@ -342,26 +342,6 @@ impl<'p> Machine<'p> {
         found
     }
 
-    /// An object's address is eight times its allocation number, and that of a tagged word is
-    /// odd. Anything else gets a new number each time, so it is never equal to anything.
-    fn addr(&mut self, v: &Val) -> Val {
-        let a = match v {
-            Val::Enum(t) => 2 * *t as u64 + 1,
-            Val::Nat(n) | Val::UInt(_, n) if *n < 1 << 63 => 2 * n + 1,
-            Val::Erased => 1,
-            _ => match v.parts() {
-                Some((h, _)) if h.id() != 0 => 8 * h.id(),
-                // Without an allocation number, but with scalars and no fields.
-                Some((h, [])) => 2 * h.tag() as u64 + 1,
-                _ => {
-                    self.ids += 1;
-                    8 * self.ids
-                }
-            },
-        };
-        Val::UInt(Ty::Usize, a)
-    }
-
     fn sys(&mut self, op: Sys, n: usize, args: usize) -> Result<Val, Stop> {
         let mut a: [Val; 3] = Default::default();
         for i in 0..n {
@@ -373,7 +353,7 @@ impl<'p> Machine<'p> {
         Ok(match (op, n) {
             (Sys::MkRef, 1) => {
                 self.refs.push(x);
-                Val::Ref(self.refs.len() as u32 - 1)
+                Val::Ref(self.refs.len() as u64 - 1)
             }
             (Sys::GetRef, 1) => self.refs.get(refs(&x)?).cloned().ok_or(Trap::danglingRef)?,
             (Sys::TakeRef, 1) => take(self.refs.get_mut(refs(&x)?).ok_or(Trap::danglingRef)?),
@@ -386,13 +366,13 @@ impl<'p> Machine<'p> {
             }
             (Sys::MkThunk, 1) => {
                 self.thunks.push(Thunk::Suspended(x));
-                Val::Thunk(self.thunks.len() as u32 - 1)
+                Val::Thunk(self.thunks.len() as u64 - 1)
             }
             (Sys::ThunkPure, 1) => {
                 self.thunks.push(Thunk::Done(x));
-                Val::Thunk(self.thunks.len() as u32 - 1)
+                Val::Thunk(self.thunks.len() as u64 - 1)
             }
-            (Sys::Addr, 1) => self.addr(&x),
+            (Sys::Addr, 1) => Val::num(Ty::Usize, x.addr(&mut self.ids)),
             (Sys::ThreadPure, 1) => Val::Cell(self.new_cell(Cell::Done(x))),
             (Sys::ThreadSpawn, 1) => {
                 let i = self.new_cell(Cell::Pending(vec![]));
@@ -415,8 +395,8 @@ impl<'p> Machine<'p> {
                 Val::Cell(i)
             }
             (Sys::ThreadState, 1) => match self.cells.get(cell(&x)? as usize) {
-                Some(Cell::Done(_)) => Val::UInt(Ty::U8, 2),
-                Some(Cell::Pending(_)) => Val::UInt(Ty::U8, 0),
+                Some(Cell::Done(_)) => Val::num(Ty::U8, 2),
+                Some(Cell::Pending(_)) => Val::num(Ty::U8, 0),
                 None => return Err(Trap::danglingRef.into()),
             },
             (Sys::NewCell, 0) => {
@@ -447,13 +427,7 @@ impl<'p> Machine<'p> {
                 self.initialized = true;
                 Val::UNIT
             }
-            (Sys::MkCtor, 3) => {
-                let fs = y.as_array()?;
-                let n = z.small_nat()?.filter(|n| *n < 1 << 16).ok_or(Trap::tooLarge)?;
-                let tag = x.small_nat()?.filter(|t| *t < 1 << 16).ok_or(Trap::tooLarge)?;
-                self.ids += 1;
-                Val::ctor(Head::new(tag as u32, self.ids, Scalars::zeros(n as usize)), fs.len(), |i| fs[i].clone())
-            }
+            (Sys::MkCtor, 3) => Val::make(&x, &y, &z, &mut self.ids)?,
             _ => return Err(Trap::primArity.into()),
         })
     }
@@ -505,8 +479,8 @@ impl<'p> Machine<'p> {
             match instr {
                 Instr::Lit(i) => push!(prog.lits[i as usize].clone()),
                 Instr::Nat(n) => push!(Val::Nat(n)),
-                Instr::UInt(ty, n) => push!(Val::UInt(ty, n)),
-                Instr::Enum(tag) => push!(Val::Enum(tag)),
+                Instr::UInt(ty, n) => push!(Val::num(ty, n)),
+                Instr::Enum(tag) => push!(Val::Enum(tag as u64)),
                 Instr::Erased => push!(Val::Erased),
                 Instr::Ctor { tag, n, scalars, args } => {
                     self.ids += 1;
@@ -516,27 +490,17 @@ impl<'p> Machine<'p> {
                     push!(v)
                 }
                 Instr::Proj { i, x } => {
-                    let v = match at!(x) {
-                        Val::Enum(_) => return Err(Trap::fieldOutOfRange.into()),
-                        v => {
-                            let fs = v.parts().ok_or(Trap::notCtor)?.1;
-                            fs.get(i as usize).ok_or(Trap::fieldOutOfRange)?.clone()
-                        }
-                    };
+                    let v = at!(x).field(i as usize)?;
                     forget!(x);
                     push!(v)
                 }
                 Instr::GetScalar { ty, word, offset, x } => {
-                    let (h, fs) = at!(x).parts().ok_or(Trap::notCtor)?;
-                    let at = scalar_at(fs.len(), word as usize, offset as usize)?;
-                    let n = read_bytes(h.scalars.bytes(), at, ty.bytes())?;
+                    let n = at!(x).scalar(word as usize, offset as usize, ty.bytes())?;
                     forget!(x);
-                    push!(Val::UInt(ty, n))
+                    push!(Val::num(ty, n))
                 }
                 Instr::GetFloat { word, offset, x } => {
-                    let (h, fs) = at!(x).parts().ok_or(Trap::notCtor)?;
-                    let at = scalar_at(fs.len(), word as usize, offset as usize)?;
-                    let n = read_bytes(h.scalars.bytes(), at, 8)?;
+                    let n = at!(x).scalar(word as usize, offset as usize, 8)?;
                     forget!(x);
                     push!(Val::Float(n))
                 }
@@ -578,15 +542,14 @@ impl<'p> Machine<'p> {
                     push!(v)
                 }
                 Instr::ArrGetD(d, xs, i) => {
-                    let a = at!(xs).as_array()?;
-                    let v = a.get(at!(i).pos()?).unwrap_or(at!(d)).clone();
+                    let v = at!(xs).get_or(at!(i), at!(d))?;
                     forget!(d, xs, i);
                     push!(v)
                 }
                 Instr::Unbox(ty, x) => {
                     let n = at!(x).uint(ty)?;
                     forget!(x);
-                    push!(Val::UInt(ty, n))
+                    push!(Val::num(ty, n))
                 }
                 Instr::Call { tail, n, f, args } => {
                     let n = n as usize;
@@ -672,7 +635,7 @@ impl<'p> Machine<'p> {
                         Some(Frame::Finish(i)) => *i as u64 + 1,
                         _ => 0,
                     };
-                    push!(Val::UInt(Ty::U64, i))
+                    push!(Val::num(Ty::U64, i))
                 }
                 Instr::Ret(x) => {
                     let v = take(&mut self.thread.stack[self.base + (x >> 1) as usize]);
@@ -688,25 +651,17 @@ impl<'p> Machine<'p> {
                         self.ret(v)?
                     }
                 }
-                Instr::Drop(x) => self.thread.stack[self.base + x as usize] = Val::Erased,
+                Instr::Drop(x) => take(&mut self.thread.stack[self.base + x as usize]).done(),
                 Instr::SetField { x, i, y } => {
                     let v = if y >> 1 == x { at!(y).clone() } else { get!(y) };
-                    let (_, fs) = match &mut self.thread.stack[self.base + x as usize] {
-                        Val::Enum(_) => return Err(Trap::fieldOutOfRange.into()),
-                        x => x.parts_mut().ok_or(Trap::notCtor)?,
-                    };
-                    *fs.get_mut(i as usize).ok_or(Trap::fieldOutOfRange)? = v;
+                    self.thread.stack[self.base + x as usize].set_field(i as usize, v)?;
                 }
                 Instr::SetScalar { width, word, offset, x, y } => {
                     let v = if y >> 1 == x { at!(y).clone() } else { get!(y) };
-                    let (h, fs) = self.thread.stack[self.base + x as usize].parts_mut().ok_or(Trap::notCtor)?;
-                    let at = scalar_at(fs.len(), word as usize, offset as usize)?;
-                    write_scalar(h.scalars.bytes_mut(), at, width as usize, &v)?;
+                    let x = &mut self.thread.stack[self.base + x as usize];
+                    x.set_scalar(word as usize, offset as usize, width as usize, &v)?;
                 }
-                Instr::SetTag { x, tag } => match &mut self.thread.stack[self.base + x as usize] {
-                    Val::Enum(t) => *t = tag as u32,
-                    x => x.parts_mut().ok_or(Trap::notCtor)?.0.set_tag(tag as u32),
-                },
+                Instr::SetTag { x, tag } => self.thread.stack[self.base + x as usize].set_tag(tag as u32)?,
                 Instr::Join(to) => self.pc = to as usize,
                 Instr::Jmp { n, depth, target, args } => {
                     let n = n as usize;
@@ -775,9 +730,9 @@ impl<'p> Machine<'p> {
             Val::BigNat(b) => format!("{b:x?}"),
             Val::Int(n) => format!("{n}i"),
             Val::BigInt(b) => format!("{b:x?}i"),
-            Val::UInt(_, n) => format!("{n}u"),
+            Val::U8(n) | Val::U16(n) | Val::U32(n) | Val::U64(n) | Val::Usize(n) => format!("{n}u"),
             Val::Float(b) => format!("{}", f64::from_bits(*b)),
-            Val::Float32(b) => format!("{}", f32::from_bits(*b)),
+            Val::Float32(b) => format!("{}", f32::from_bits(*b as u32)),
             Val::Enum(t) => format!("#{t}"),
             Val::Clo(c) => {
                 let name = self.prog.names.get(c.f as usize).map_or("unknown", |s| s);

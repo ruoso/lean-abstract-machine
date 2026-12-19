@@ -190,6 +190,17 @@ Not supported yet:
 - `Kernel.isDefEq`, and arrays of floating-point numbers in compiled files.
 - Processes, networking and the SAT solver, which are left out on purpose.
 
+### From the machine to Rust
+
+`ToRust.lean` writes a core program as Rust source. It adds nothing to what a program can do: the code has no `unsafe`, and uses the operations of the interpreter in Rust. Nothing about it is proved. The tests compare output and number of allocations with the interpreter.
+
+It differs from the machine in these ways:
+
+- Steps aren't counted, so a limit on them needs something else, such as counting calls.
+- Fixed-width numbers are checked when they are passed to a function. So a value of the wrong type can trap earlier.
+- A chain of calls at the end of functions may use stack, unless a function calls itself.
+- Tasks, promises and waiting are traps. Suspending a thread needs a way to leave compiled code and come back to it.
+
 ### Code compiled during the run
 
 Lean runs a file's own macros, notation and tactics while it compiles the rest of the file. `Eval.lean` interprets that code from its IR. The interpreter is a Lean program that runs on the machine, so the code it runs has no more power than any other. It calls functions of the program directly, through the table. It interprets everything else, including imported modules that aren't part of the program, whose `initialize` blocks it also runs. The machine has a few operations for it that make, read and update constructors at positions given as numbers.

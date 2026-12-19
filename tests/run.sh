@@ -4,7 +4,7 @@
 # Takes a few minutes. Up to three runs at a time, of up to 3 GB of memory each.
 set -u
 cd "$(dirname "$0")/.."
-lake build leanmachine LeanMachine || exit 1
+lake build leanmachine LeanMachine LeanMachine.Bench || exit 1
 (cd rust && cargo build --release -j "$(nproc)") || exit 1
 exe=.lake/build/bin/leanmachine
 rust=rust/target/release/lean-machine
@@ -28,7 +28,50 @@ same() { # NAME PROGRAM [FILE MODULE]: the run in Lean wrote NAME.machine and NA
   local a b
   a=$(grep -oE '(finished|trap) after [0-9]+ steps' "$out/$1.err"); b=$(grep -oE '(finished|trap) after [0-9]+ steps' "$out/$1.rust.err")
   test -n "$a" && test "$a" = "$b" || { bad "$1: $a, but in Rust: $(tail -1 "$out/$1.rust.err")"; return 1; }
-  ok "$1: the same in Rust, $(tail -1 "$out/$1.rust.err")"
+  ok "$1: the same in Rust, $(grep -E '^(finished|trap) after' "$out/$1.rust.err")"
+}
+
+# Small programs, translated to Rust. They must print the same as with Lean's own compiler and on
+# both machines, and allocate as many objects as on the one in Rust.
+translated() { # NAME INPUT...
+  local names=() pair n
+  mkdir -p "$out/gen/src/bin"
+  cat > "$out/gen/Cargo.toml" <<T
+[package]
+name = "gen"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+lean-machine = { path = "$PWD/rust" }
+[profile.release]
+panic = "abort"
+T
+  for pair in "$@"; do
+    n=${pair%=*}; names+=("$n"); echo "${pair#*=}" > "$out/$n.in"
+    "$exe" "$n" --rust="$out/gen/src/bin/$n.rs" --image="$out/$n.img" 2> "$out/$n.gen.err" || { bad "$n: not translated"; return 1; }
+    ! grep "not translated" "$out/$n.gen.err" || { bad "$n: not translated"; return 1; }
+  done
+  (cd "$out/gen" && CARGO_TARGET_DIR="$out/gen/target" cargo build --release --offline -q -j "${BUILD_JOBS:-4}") ||
+    { bad "translated programs do not build"; return 1; }
+  local failed=0
+  for n in "${names[@]}"; do
+    "$exe" "$n" "$out/$n.in" --native > "$out/$n.native" 2>/dev/null
+    machine "$n" "$out/$n.in" > "$out/$n.machine" 2> "$out/$n.err" || { bad "$n: the machine fails"; failed=1; }
+    "$rust" "$out/$n.img" "$out/$n.in" > "$out/$n.rust" 2> "$out/$n.rust.err" || { bad "$n: Rust fails"; failed=1; }
+    "$out/gen/target/release/$n" "$out/$n.in" > "$out/$n.compiled" 2> "$out/$n.compiled.err"
+    local code=$?
+    cmp "$out/$n.native" "$out/$n.machine" && cmp "$out/$n.native" "$out/$n.rust" || { bad "$n: the machines differ from Lean"; failed=1; }
+    if [ "$n" = task ]; then
+      # It has to stop, and not go on with something else.
+      [ $code = 1 ] && [ ! -s "$out/$n.compiled" ] && grep -q 'trap: missing.*in compiled code' "$out/$n.compiled.err" &&
+        ok "$n: refused in compiled code" || { bad "$n: not refused"; failed=1; }
+      continue
+    fi
+    cmp "$out/$n.native" "$out/$n.compiled" || { bad "$n: compiled code differs"; tail -1 "$out/$n.compiled.err"; failed=1; continue; }
+    [ "$(tail -1 "$out/$n.rust.err")" = "$(tail -1 "$out/$n.compiled.err")" ] || { bad "$n: other allocations"; failed=1; continue; }
+    ok "$n: the same compiled, $(cat "$out/$n.compiled"), $(tail -1 "$out/$n.compiled.err")"
+  done
+  return $failed
 }
 
 # Both compilers must write the same bytes, and Lean's kernel must accept them.
@@ -83,6 +126,7 @@ run() {
   while [ "$(jobs -rp | wc -l)" -ge "${JOBS:-3}" ]; do wait -n; done
   { "$@" || echo "$*" >> "$out/failures"; } &
 }
+run translated fib=20 mix=20000 sieve=20000 sort=3000 strings=20000 trees=8 table=5000 closures=3000 task=5
 run compare prelude "$prelude" Init.Prelude
 run compare terms "$out/Terms.lean" Terms
 run compare imports tests/Imports.lean Imports Init

@@ -203,17 +203,17 @@ impl<'a> Reader<'a> {
             }
             2 => {
                 let ty = self.ty()?;
-                Val::UInt(ty, self.u64()?)
+                Val::num(ty, self.u64()?)
             }
             3 => Val::Float(self.u64()?),
-            4 => Val::Float32(self.small()?),
+            4 => Val::Float32(self.small::<u32>()? as u64),
             5 => {
                 let tag: u16 = self.small()?;
                 let id = self.u64()?;
                 let fields = self.all(Self::val)?;
                 let scalars = self.raw()?;
                 if fields.is_empty() && scalars.is_empty() && id == 0 {
-                    return Ok(Val::Enum(tag as u32));
+                    return Ok(Val::Enum(tag as u64));
                 }
                 let number = if id == 0 { 0 } else { id + self.ids };
                 let mut it = fields.into_iter();
@@ -444,9 +444,12 @@ impl<'a> Reader<'a> {
         Ok(Ok(match self.byte()? {
             0 => match self.val()? {
                 Val::Nat(n) => Instr::Nat(n),
-                Val::UInt(ty, n) => Instr::UInt(ty, n),
-                Val::Enum(tag) => Instr::Enum(tag),
                 Val::Erased => Instr::Erased,
+                Val::Enum(tag) => Instr::Enum(tag as u32),
+                v if v.as_num().is_some() => {
+                    let (ty, n) = v.as_num().ok_or("not a number")?;
+                    Instr::UInt(ty, n)
+                }
                 v => {
                     p.lits.push(v);
                     Instr::Lit(p.lits.len() as u32 - 1)

@@ -31,7 +31,22 @@ There are two implementations of the machine. The one in Lean is the reference. 
 
 The times for Rust don't include writing the program's image, which takes about 5 seconds. An image can be used again for any file with the same imports.
 
+There is also a translation from Lean to Rust, so that nothing needs to be interpreted. It works for small programs so far, and not yet for the compiler. Times in milliseconds:
+
+| | Lean | Translated to Rust | Interpreted in Rust |
+|---|---|---|---|
+| `mix`: 64-bit arithmetic | 285 | 292 | 22151 |
+| `closures`: a monad that isn't specialized | 93 | 175 | 964 |
+| `fib`: calls, natural numbers | 54 | 126 | 2473 |
+| `sort`: a million numbers | 120 | 480 | 3434 |
+| `trees`: making and freeing objects | 31 | 148 | 951 |
+| `strings`: pushing, splitting, joining | 188 | 1122 | 5327 |
+| `table`: a hash table | 59 | 331 | 1710 |
+| `sieve`: a large array | 92 | 638 | 3522 |
+
 What does not work yet:
+
+- **Translating the compiler to Rust.** Translated programs can't use tasks or promises yet, and the compiler has about 190,000 functions, where these programs have up to 100.
 
 - **Size.** Only `Init` has been tried. Loading it takes 12 million objects, and 1.3 GB in Rust or 3.6 GB in Lean. `import Lean` would need several times that, and Mathlib far more.
 - **Compiled output.** The machine writes an export for proof checkers, but no `.olean` file, so imported modules still have to be compiled by Lean.
@@ -55,6 +70,7 @@ The [specification](docs/SPEC.md) is a draft. The translation from Lean's compil
 | [`Compile.lean`](LeanMachine/Compile.lean), [`Export.lean`](LeanMachine/Export.lean) | The programs that run on the machine: the compiler, and the export |
 | [`Check.lean`](LeanMachine/Check.lean) | Has Lean's kernel check an export, outside the machine |
 | [`IRTest.lean`](LeanMachine/IRTest.lean), [`KernelTest.lean`](LeanMachine/KernelTest.lean), [`MVarTest.lean`](LeanMachine/MVarTest.lean), [`LinkTest.lean`](LeanMachine/LinkTest.lean) | Comparisons with Lean: compiled functions, all its inductive types, metavariables, types of replaced functions |
+| [`ToRust.lean`](LeanMachine/ToRust.lean), [`Bench.lean`](LeanMachine/Bench.lean) | Translation to Rust, and programs to try it with. The translated code uses [`rt.rs`](rust/src/rt.rs) |
 | [`Test.lean`](LeanMachine/Test.lean) | Tests, checked during the build |
 | [`rust/`](rust/src/main.rs), [`Image.lean`](LeanMachine/Image.lean) | A faster implementation of the machine, and how it gets its programs |
 

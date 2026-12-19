@@ -1,0 +1,117 @@
+import Std.Data.HashMap
+
+/-!
+# Small programs to compare speed
+
+Each is a function of its input, a number, so that it runs in three ways: with Lean's own
+compiler, interpreted on the machine, and translated to Rust.
+-/
+
+namespace LeanMachine.Bench
+
+def number (input : String) (default : Nat) : Nat := input.trimAscii.toNat?.getD default
+
+/-- Calls and natural numbers. -/
+def fibNat : Nat → Nat
+  | 0 => 0
+  | 1 => 1
+  | n + 2 => fibNat n + fibNat (n + 1)
+
+def fib (input : String) : String := toString (fibNat (number input 35))
+
+/-- Fixed-width numbers in a loop. -/
+def mixLoop : Nat → UInt64 → UInt64
+  | 0, h => h
+  | n + 1, h => mixLoop n ((h ^^^ (h >>> 27)) * 0x94d049bb133111eb + 1)
+
+def mix (input : String) : String := toString (mixLoop (number input 200000000) 7)
+
+/-- Arrays, read and updated in place. -/
+def sieve (input : String) : String := Id.run do
+  let n := number input 5000000
+  let mut composite := Array.replicate (n + 1) false
+  let mut count := 0
+  for i in [2:n + 1] do
+    unless composite[i]! do
+      count := count + 1
+      let mut j := i * i
+      while j ≤ n do
+        composite := composite.set! j true
+        j := j + i
+  return toString count
+
+def randoms (n : Nat) : Array Nat := Id.run do
+  let mut x : UInt64 := 88172645463325252
+  let mut out := #[]
+  for _ in [0:n] do
+    x := x ^^^ (x <<< 13)
+    x := x ^^^ (x >>> 7)
+    x := x ^^^ (x <<< 17)
+    out := out.push (x % 1000000007).toNat
+  return out
+
+/-- A function argument that the compiler may or may not specialize, and swaps. -/
+def sort (input : String) : String :=
+  let xs := (randoms (number input 1000000)).qsort (· < ·)
+  toString (xs[0]!, xs[xs.size / 2]!, xs[xs.size - 1]!)
+
+/-- Strings: built one character at a time, then searched, split and joined. -/
+def strings (input : String) : String := Id.run do
+  let n := number input 5000000
+  let mut s := ""
+  for i in [0:n] do
+    s := s.push (if i % 7 == 6 then ' ' else if i % 31 == 0 then 'é' else Char.ofNat (97 + i % 26))
+  let words := s.splitOn " "
+  let long := words.filter (·.length > 5)
+  let upper := "-".intercalate (long.map (·.capitalize))
+  let vowels := upper.foldl (fun k c => if c ∈ ['a', 'e', 'i', 'o', 'u', 'é'] then k + 1 else k) 0
+  return s!"{words.length} {long.length} {upper.length} {vowels} {upper.hash}"
+
+inductive Tree where
+  | leaf
+  | node (l r : Tree)
+
+def Tree.make : Nat → Tree
+  | 0 => .leaf
+  | n + 1 => .node (make n) (make n)
+
+def Tree.size : Tree → Nat
+  | .leaf => 1
+  | .node l r => l.size + r.size + 1
+
+/-- Objects: made, read and freed. -/
+def trees (input : String) : String := Id.run do
+  let mut total := 0
+  for _ in [0:40] do total := total + (Tree.make (number input 18)).size
+  return toString total
+
+/-- A hash table, as the elaborator uses many. -/
+def table (input : String) : String := Id.run do
+  let n := number input 1000000
+  let mut m : Std.HashMap Nat Nat := {}
+  for x in randoms n do
+    let k := x % 100003
+    m := m.insert k (m.getD k 0 + x)
+  let mut sum := 0
+  for (k, v) in m do sum := (sum + k * v) % 1000000007
+  return s!"{m.size} {sum}"
+
+/-- A monad that is not specialized: closures. -/
+@[noinline] def twice {m : Type → Type} [Monad m] (f : Nat → m Nat) (x : Nat) : m Nat := do f (← f x)
+
+@[noinline] def steps {m : Type → Type} [Monad m] (f : Nat → m Nat) : Nat → Nat → m Nat
+  | 0, x => return x
+  | n + 1, x => do steps f n (← twice f x)
+
+def closures (input : String) : String :=
+  let f (x : Nat) : StateM Nat Nat := do modify (· + x % 3); return x + 1
+  toString ((steps f (number input 3000000) 0).run 0)
+
+/-- Uses a thread, which compiled programs cannot do yet. -/
+def task (input : String) : String := toString (Task.spawn fun _ => number input 3 + 1).get
+
+def all : List (String × (String → String)) :=
+  [("fib", fib), ("mix", mix), ("sieve", sieve), ("sort", sort), ("strings", strings),
+    ("trees", trees), ("table", table), ("closures", closures), ("task", task)]
+
+end LeanMachine.Bench

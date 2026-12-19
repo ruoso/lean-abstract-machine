@@ -1,0 +1,557 @@
+import LeanMachine.FromIR
+
+/-!
+# Translation to Rust
+
+Writes a core program as a Rust program, which uses the runtime in `rust/src/rt.rs`. The Rust
+compiler makes machine code of it, so nothing interprets it any more.
+
+* Every function of the program becomes a Rust function, without `unsafe`. The operations are
+  those of the interpreter in Rust, with the same checks.
+* The types in Lean's IR say which values are fixed-width numbers. Those are Rust numbers here,
+  and only become values of the machine where they have to.
+* A parameter that the IR marks as borrowed is a reference, so that passing it costs nothing.
+* A join point is the code after a labelled block, and a jump leaves that block.
+* A function that ends by calling itself is a loop. Other calls at the end of a function forget
+  all values first, as the machine does, but may still use stack.
+
+A value of the wrong type is a trap, as in the machine, but may be noticed earlier: where it is
+passed to a function, and not only where it is used.
+-/
+
+namespace LeanMachine.ToRust
+
+open Lean (Name)
+open LeanMachine.Core
+
+/-- How Rust holds a value: as a number of this type, or if there is none, as a `Val`. -/
+abbrev Rep := Option IntTy
+
+structure Sig where
+  /-- The parameters, and whether each is borrowed. -/
+  params : Array (Rep × Bool)
+  ret : Rep := none
+  deriving Inhabited
+
+def Sig.ofDecl (d : Lean.IR.Decl) : Sig where
+  params := d.params.map fun p =>
+    let rep := FromIR.intTy? p.ty
+    (rep, p.borrow && rep.isNone)
+  ret := if d.params.isEmpty then none else FromIR.intTy? d.resultType
+
+def Rep.rust (r : Rep) : String := if r.isSome then "u64" else "Val"
+
+def tyName : IntTy → String
+  | .u8 => "Ty::U8" | .u16 => "Ty::U16" | .u32 => "Ty::U32" | .u64 => "Ty::U64" | .usize => "Ty::Usize"
+
+/-! ## Operations -/
+
+/-- The Rust expression for a constant of one of the enumerations in `prim.rs`, which have the
+same names except for a few. -/
+def constant {α : Type} [Repr α] (a : α) : String :=
+  let word (w : String) : String :=
+    match w.splitOn "." with
+    | ["LeanMachine", "Core", type, name] =>
+      let upper := match name with
+        | "land" => "And" | "lor" => "Or" | "strGet?" => "StrGetOpt"
+        | "tdiv" => "TDiv" | "tmod" => "TMod" | "ediv" => "EDiv" | "emod" => "EMod"
+        | _ =>
+          if type == "FloatOp" && name == "div" then "TDiv"
+          else if name.startsWith "uint" then "UInt" ++ name.drop 4
+          else if name.startsWith "sint" then "SInt" ++ name.drop 4
+          else name.capitalize
+      let type := match type with
+        | "BinOp" => "Bin" | "FloatOp" => "IntOp" | "IntTy" => "Ty" | t => t
+      s!"{type}::{upper}"
+    | _ => match w with
+      | "some" => "Some" | "none" => "None" | w => w
+  -- `A.f (B.g) x` becomes `A::f(B::g, x)`.
+  let text := ((repr a).pretty 1000000).replace "(" " ( " |>.replace ")" " ) "
+  let words := (text.splitOn " ").filter (· ≠ "")
+  -- Every application is in parentheses, except the outermost one.
+  let rec go (fuel : Nat) (ws : List String) (parts : List String) : String × List String :=
+    let close (parts : List String) : String :=
+      match parts.reverse with
+      | [] => ""
+      | [f] => f
+      | f :: xs => s!"{f}({", ".intercalate xs})"
+    match fuel, ws with
+    | 0, _ | _, [] => (close parts, [])
+    | _, ")" :: ws => (close parts, ws)
+    | fuel + 1, "(" :: ws => let (s, ws) := go fuel ws []; go fuel ws (s :: parts)
+    | fuel + 1, w :: ws => go fuel ws (word w :: parts)
+  (go (words.length + 1) words []).1
+
+/-- Which operations take their arguments, to update one in place. As in `prim.rs`. -/
+def consumes : Prim → Bool
+  | .last _ | .objSetField | .objSetTag | .objSetScalar | .strAppend | .strPush | .strSet
+  | .arrPush | .arrPop | .arrSetD | .arrSwapD | .arrSet _ | .arrSwap | .bytesPush | .bytesSetD
+  | .bytesCopySlice | .arrReplicate => true
+  | _ => false
+
+/-- The type of the result, if it always is a fixed-width number. -/
+def primRep : Prim → Rep
+  | .uintBin t _ | .uintNot t | .uintNeg t | .uintLog2 t | .uintOfNat t | .uintCast _ t
+  | .sintBin t _ | .sintOfInt t => some t
+  | .natCmp _ | .intCmp _ | .uintCmp .. | .sintCmp .. | .floatCmp _ | .floatIsNaN | .floatIsInf
+  | .boolAnd | .boolOr | .nameEq | .strEq | .strLt | .strCompare | .strAtEnd | .strIsValidPos
+  | .strGetByte _ | .strMemEq | .bytesGet _ | .bytesGetD | .bytesValid => some .u8
+  | .strGet | .strGetFast | .mixHash32 | .float32ToBits => some .u32
+  | .mixHash | .firstScalar | .strHash | .floatToBits | .floatToU64 => some .u64
+  | .arrUSize => some .usize
+  | _ => none
+
+/-- The operands that have to be fixed-width numbers. The others are values of any kind. -/
+def primParams (p : Prim) (n : Nat) : Array Rep :=
+  match p with
+  | .uintBin t _ | .uintCmp t _ | .sintBin t _ | .sintCmp t _ => #[some t, some t]
+  | .uintNot t | .uintNeg t | .uintLog2 t | .uintToNat t | .uintCast t _ | .sintToInt t => #[some t]
+  | .boolAnd | .boolOr => #[some .u8, some .u8]
+  | .mixHash => #[some .u64, some .u64]
+  | .mixHash32 => #[some .u32, some .u32]
+  | .strPush => #[none, some .u32]
+  | .bytesPush => #[none, some .u8]
+  | .strGetByte t | .arrGet t | .bytesGet t => #[none, t]
+  | .arrSet t => #[none, t, none]
+  | _ => .replicate n none
+
+/-- A Rust function for one operation. The compiler sees which one it is, and so makes no more
+code than that operation needs. -/
+def primFn (id : Nat) (p : Prim) (n : Nat) : String :=
+  let own := consumes p
+  let reps := (primParams p n).extract 0 n
+  let params := reps.mapIdx fun i r => s!"x{i}: {if own || r.isSome then r.rust else "&Val"}"
+  let args := reps.mapIdx fun i r =>
+    match r with
+    | some t => if own then s!"Val::num({tyName t}, x{i})" else s!"&num({tyName t}, x{i})"
+    | none => s!"x{i}"
+  let args := ", ".intercalate args.toList
+  let call :=
+    if own then s!"consume({constant p}, &mut [{args}])"
+    else if n = 0 || n > 3 then s!"look({constant p}, &[{args}])"
+    else s!"look{n}({constant p}, {args})"
+  let (ret, call) := match primRep p with
+    | some t => ("u64", s!"uint({tyName t}, {call})")
+    | none => ("Val", call)
+  s!"#[inline]\nfn p{id}({", ".intercalate params.toList}) -> Res<{ret}> \{\n{call}\n}\n"
+
+def sysRep : Sys → Rep
+  | .addr => some .usize
+  | .initializing | .threadState => some .u8
+  | _ => none
+
+/-! ## Literals -/
+
+/-- A string literal. Everything but plain ASCII is written by number. -/
+def quote (s : String) : String :=
+  let char (c : Char) : String :=
+    if c == '"' then "\\\"" else if c == '\\' then "\\\\"
+    else if ' ' ≤ c && c ≤ '~' then c.toString
+    else "\\u{" ++ String.ofList (Nat.toDigits 16 c.toNat) ++ "}"
+  "\"" ++ s.foldl (fun r c => r ++ char c) "" ++ "\""
+
+partial def digits (n : Nat) : List Nat := if n = 0 then [] else n % 2 ^ 64 :: digits (n / 2 ^ 64)
+
+/-- A literal that takes no memory, or the code that makes one that does. -/
+def literal : Val → Except String (String ⊕ String)
+  | .nat n => return if n < 2 ^ 64 then .inl s!"Val::Nat({n})" else .inr s!"Val::big_nat(vec!{digits n})"
+  | .uint t n => return .inl s!"Val::num({tyName t}, {n})"
+  | .ctor tag #[] ⟨#[]⟩ 0 => return .inl s!"Val::Enum({tag})"
+  | .erased => return .inl "Val::Erased"
+  | .str s => return .inr s!"Val::str({quote s}.to_string())"
+  | v => throw s!"unexpected literal {repr v}"
+
+/-! ## Functions -/
+
+abbrev Vars := Nat
+def Vars.has (s : Vars) (x : Nat) : Bool := s.testBit x
+def Vars.add (s : Vars) (x : Nat) : Vars := s ||| (1 <<< x)
+
+def exprUses : Core.Expr → Array Var
+  | .ctor _ xs _ | .prim _ xs | .fap _ xs | .pap _ xs | .sys _ xs => xs
+  | .proj _ x | .getScalar _ _ _ x | .getFloat _ _ x | .unbox _ x | .setConst _ x | .force x
+  | .wait x | .spawn x | .await x | .memo x => #[x]
+  | .arrGetD d xs i => #[d, xs, i]
+  | .ap x ys => ys.push x
+  | .resolve p x => #[p, x]
+  | .lit _ | .const _ | .thread | .newPromise => #[]
+
+/-- The variables below `depth`. -/
+def Vars.below (s : Vars) (depth : Nat) : Vars := s % (1 <<< depth)
+
+/-- The bindings that a body uses, or the code that it jumps to. It has `depth` bindings, and
+`joins` says what the join points in scope use. -/
+partial def usedBy (depth : Nat) (joins : List Vars) (b : Body) (acc : Vars := 0) : Vars :=
+  let all (xs : Array Var) (acc : Vars) : Vars := xs.foldl (fun s x => s.add x.i) acc
+  match b with
+  | .ret x => acc.add x.i
+  | .bind e b => usedBy (depth + 1) joins b (all (exprUses e) acc)
+  | .drop x b | .setTag x _ b => usedBy depth joins b (acc.add x)
+  | .setField x _ y b | .setScalar x _ _ _ y b => usedBy depth joins b ((acc.add x).add y.i)
+  | .join n j b =>
+    let used := (usedBy (depth + n) joins j).below depth
+    usedBy depth (used :: joins) b (acc ||| used)
+  | .jmp j ys => all ys (acc ||| joins.getD j 0)
+  | .case x alts d =>
+    let acc := alts.foldl (fun s a => usedBy depth joins a.2 s) (acc.add x)
+    match d with | some b => usedBy depth joins b acc | none => acc
+  | .unreachable | .missing _ => acc
+
+/-- What is known of a binding. -/
+structure Local where
+  rep : Rep := none
+  /-- It is a reference to a value that the caller holds. -/
+  borrowed : Bool := false
+  /-- It still has its value. -/
+  live : Bool := true
+  deriving Inhabited
+
+def Local.owned (l : Local) : Bool := l.live && l.rep.isNone && !l.borrowed
+
+structure Join where
+  depth : Nat
+  arity : Nat
+  /-- What the code there uses. -/
+  used : Vars
+  label : Nat
+
+structure Ctx where
+  self : FnId
+  sigs : Array Sig
+  deriving Inhabited
+
+structure State where
+  out : String := ""
+  /-- Code for the literals that need memory. -/
+  lits : Array String := #[]
+  /-- The operations used, with their number of operands. -/
+  prims : Array (Prim × Nat) := #[]
+  /-- The last number used in a name. -/
+  next : Nat := 0
+  /-- Whether the function calls itself at its end. -/
+  loops : Bool := false
+
+abbrev Gen := ReaderT Ctx (ExceptT String (StateM State))
+
+def line (s : String) : Gen Unit := modify fun st => { st with out := st.out ++ s ++ "\n" }
+def fresh : Gen Nat := modifyGet fun st => (st.next + 1, { st with next := st.next + 1 })
+
+abbrev Env := Array Local
+
+/-- How an operand is needed: as a reference, as a value, or as a number. -/
+inductive Mode where
+  | ref | own | uint (t : IntTy)
+  deriving BEq
+
+def Mode.ofParam : Rep × Bool → Mode
+  | (some t, _) => .uint t
+  | (none, true) => .ref
+  | (none, false) => .own
+
+def boxed (x : Nat) : Rep → String
+  | some t => s!"Val::num({tyName t}, v{x})"
+  | none => s!"v{x}"
+
+/-- The operands of one expression, and the bindings after it. Those that are to be forgotten,
+but can only be after the expression, are returned too. -/
+def operands (env : Env) (xs : Array (Var × Mode)) : Gen (Array String × Env × Array Nat) := do
+  let mut out := #[]
+  let mut env' := env
+  let mut drops := #[]
+  for (x, mode) in xs, k in [0:xs.size] do
+    let some l := env[x.i]? | throw "unbound variable"
+    let last := xs.any fun (y, _) => y.i == x.i && y.move
+    let later := (xs.extract (k + 1) xs.size).any (·.1.i == x.i)
+    let shown := if l.live then boxed x.i l.rep else "Val::Erased"
+    let simple := l.live && l.rep.isNone
+    let s ← match mode with
+      | .uint t =>
+        if l.live && l.rep == some t then pure s!"v{x.i}"
+        else do
+          let t' ← fresh
+          line s!"let t{t'} = m.ok(({shown}).uint({tyName t}));"
+          pure s!"t{t'}"
+      | .ref => pure (if simple && l.borrowed then shown else s!"&{shown}")
+      | .own =>
+        if !simple then pure shown
+        -- A reference in the same expression still needs the value.
+        else if l.owned && last && !xs.any fun (y, m) => y.i == x.i && m == .ref then
+          if later then pure s!"{shown}.clone()" else pure shown
+        else pure s!"{shown}.clone()"
+    out := out.push s
+    if last && !later then
+      if l.owned && s != s!"v{x.i}" then drops := drops.push x.i
+      env' := env'.set! x.i { l with live := false }
+  return (out, env', drops)
+
+def dropAll (xs : Array Nat) : Gen Unit := xs.forM fun x => line s!"v{x}.done();"
+
+def ownedIn (env : Env) (keep : Vars := 0) : Array Nat :=
+  (Array.range env.size).filter fun i => env[i]!.owned && !keep.has i
+
+/-- From one representation to another. -/
+def convert (e : String) (src dst : Rep) : Gen String := do
+  match src, dst with
+  | none, none => return e
+  | some s, some t =>
+    if s == t then return e
+    let k ← fresh
+    line s!"let t{k} = {e};"
+    return s!"m.ok(Val::num({tyName s}, t{k}).uint({tyName t}))"
+  | some s, none => return s!"Val::num({tyName s}, {e})"
+  | none, some t =>
+    let k ← fresh
+    line s!"let t{k} = {e};"
+    return s!"m.ok(t{k}.uint({tyName t}))"
+
+/-- The result of a call at the end of the function. -/
+def giveBack (call : String) (rep : Rep) : Gen Unit := do
+  let ctx ← read
+  line s!"return {← convert call rep ctx.sigs[ctx.self]!.ret};"
+
+/-- A call at the end of the function. `args` are the arguments, with the bindings after them. -/
+def tailCall (env : Env) (xs : Array (Var × Mode)) (rep : Rep) (call : Array String → String) : Gen Unit := do
+  let (args, env', _) ← operands env xs
+  -- What the arguments refer to has to stay.
+  let refs : Vars := xs.foldl (fun s (x, m) => if m == .ref then Vars.add s x.i else s) 0
+  let mut names := #[]
+  for a in args, (_, mode) in xs do
+    if mode == .own then
+      let k ← fresh
+      line s!"let t{k} = {a};"
+      names := names.push s!"t{k}"
+    else names := names.push a
+  let gone (i : Nat) : Bool := args.any (· == s!"v{i}") && env[i]!.owned
+  dropAll ((ownedIn env refs).filter (!gone ·))
+  let _ := env'
+  giveBack (call names) rep
+
+def bindTo (k : Nat) (e : String) : Gen Unit := line s!"let mut v{k} = {e};"
+
+def list (xs : Array String) : String := ", ".intercalate xs.toList
+
+/-- An expression other than a call at the end of the function. It becomes the next binding. -/
+def expr (env : Env) (e : Core.Expr) : Gen Env := do
+  let ctx ← read
+  let k := env.size
+  let simple (xs : Array Var) (mode : Mode) (rep : Rep) (f : Array String → String) : Gen Env := do
+    let (args, env, drops) ← operands env (xs.map (·, mode))
+    bindTo k (f args)
+    dropAll drops
+    return env.push { rep }
+  match e with
+  | .lit (.uint t n) => bindTo k s!"{n}u64"; return env.push { rep := some t }
+  | .lit v =>
+    match literal v with
+    | .ok (.inl s) => bindTo k s
+    | .ok (.inr s) =>
+      let i := (← get).lits.size
+      modify fun st => { st with lits := st.lits.push s }
+      bindTo k s!"m.lits[{i}].clone()"
+    | .error e => throw e
+    return env.push {}
+  | .ctor tag xs scalars => simple xs .own none fun a => s!"m.ctor({tag}, {scalars}, [{list a}])"
+  | .proj i x => simple #[x] .ref none fun a => s!"m.ok(Val::field({a[0]!}, {i}))"
+  | .getScalar t w o x =>
+    simple #[x] .ref (some t) fun a => s!"m.ok(Val::scalar({a[0]!}, {w}, {o}, {t.bytes}))"
+  | .getFloat w o x =>
+    simple #[x] .ref none fun a => s!"Val::Float(m.ok(Val::scalar({a[0]!}, {w}, {o}, 8)))"
+  | .prim p xs =>
+    let i ← match (← get).prims.findIdx? (· == (p, xs.size)) with
+      | some i => pure i
+      | none => modifyGet fun st => (st.prims.size, { st with prims := st.prims.push (p, xs.size) })
+    let reps := primParams p xs.size
+    unless reps.size = xs.size do throw "wrong number of operands"
+    let modes := reps.map fun
+      | some t => Mode.uint t
+      | none => if consumes p then .own else .ref
+    let (args, env, drops) ← operands env (xs.zip modes)
+    bindTo k s!"m.ok(p{i}({list args}))"
+    dropAll drops
+    return env.push { rep := primRep p }
+  | .arrGetD d xs i =>
+    simple #[xs, i, d] .ref none fun a => s!"m.ok(Val::get_or({list a}))"
+  | .unbox t x => simple #[x] (.uint t) (some t) (·[0]!)
+  | .fap f xs =>
+    let some sig := ctx.sigs[f]? | throw "unknown function"
+    unless sig.params.size = xs.size do throw "wrong number of arguments"
+    let (args, env, drops) ← operands env (xs.zip (sig.params.map .ofParam))
+    bindTo k s!"f{f}({list (#["m"] ++ args)})"
+    dropAll drops
+    return env.push { rep := sig.ret }
+  | .pap f xs =>
+    simple xs .own none fun a => s!"Val::Clo(Rc::new(Clo \{ f: {f}, args: vec![{list a}] }))"
+  | .ap x ys =>
+    let (args, env, drops) ← operands env ((ys.push x).map (·, .own))
+    bindTo k s!"m.apply({args.back!}, &mut [{list args.pop}])"
+    dropAll drops
+    return env.push {}
+  | .const f => bindTo k s!"m.constant({f}, f{f})"; return env.push {}
+  | .setConst f x => simple #[x] .own none fun a => s!"m.set_constant({f}, {a[0]!})"
+  | .sys op xs =>
+    simple xs .own none (fun a => s!"m.sys({constant op}, [{list a}])") >>= fun env => do
+      let some t := sysRep op | return env
+      line s!"let mut v{k} = m.ok(v{k}.uint({tyName t}));"
+      return env.set! k { rep := some t }
+  | .force x => simple #[x] .own none fun a => s!"m.force({a[0]!})"
+  -- There are no threads yet, so this is the main one.
+  | .thread => bindTo k "0u64"; return env.push { rep := some .u64 }
+  | .wait _ => throw "waiting in compiled code"
+  | .spawn _ | .newPromise | .resolve .. | .await _ | .memo _ => throw "machine tasks in compiled code"
+
+partial def body (env : Env) (joins : List Join) : Body → Gen Unit
+  | .ret x => do
+    let ctx ← read
+    let mode := match ctx.sigs[ctx.self]!.ret with | some t => .uint t | none => .own
+    let (a, env', _) ← operands env #[({ x with move := true }, mode)]
+    let t ← fresh
+    line s!"let t{t} = {a[0]!};"
+    dropAll (ownedIn env')
+    line s!"return t{t};"
+  | .bind e b => do
+    let ctx ← read
+    let tail := if let .ret x := b then x.i == env.size else false
+    match tail, e with
+    | true, .fap f xs => do
+      let some sig := ctx.sigs[f]? | throw "unknown function"
+      unless sig.params.size = xs.size do throw "wrong number of arguments"
+      let modes := xs.zip (sig.params.map .ofParam)
+      -- The loop can only go on with references that the caller gave.
+      if f = ctx.self && modes.all fun (x, m) => m != .ref || (env[x.i]?.map (·.borrowed)).getD false then
+        let (args, _, _) ← operands env modes
+        let ts ← args.mapM fun a => do let t ← fresh; line s!"let t{t} = {a};"; pure t
+        for t in ts, i in [0:ts.size] do line s!"v{i} = t{t};"
+        modify fun st => { st with loops := true }
+        line "continue 'top;"
+      else tailCall env modes sig.ret fun a => s!"f{f}({list (#["m"] ++ a)})"
+    | true, .ap x ys =>
+      tailCall env ((ys.push x).map (·, .own)) none fun a => s!"m.apply({a.back!}, &mut [{list a.pop}])"
+    | true, .force x => tailCall env #[(x, .own)] none fun a => s!"m.force({a[0]!})"
+    | _, _ => do body (← expr env e) joins b
+  | .drop x b => do
+    let some l := env[x]? | throw "unbound variable"
+    if l.owned then line s!"v{x}.done();"
+    body (env.set! x { l with live := false }) joins b
+  | .setField x i y b => do
+    let ((y, env), x) := (← value env x y, x)
+    line s!"m.ok(v{x}.set_field({i}, {y}));"
+    body env joins b
+  | .setScalar x w o n y b => do
+    let ((y, env), x) := (← value env x y, x)
+    line s!"m.ok(v{x}.set_scalar({w}, {o}, {n}, &{y}));"
+    body env joins b
+  | .setTag x t b => do
+    unless (env[x]?.map (·.owned)).getD false do throw "updating a borrowed value"
+    line s!"m.ok(v{x}.set_tag({t}));"
+    body env joins b
+  | .join n jp b => do
+    let label ← fresh
+    let depth := env.size
+    let used := (usedBy (depth + n) (joins.map (·.used)) jp).below depth
+    let names := (Array.range n).map fun i => s!"mut v{depth + i}"
+    line s!"let [{list names}]: [Val; {n}] = 'j{label}: \{"
+    body env ({ depth, arity := n, used, label } :: joins) b
+    line "};"
+    -- The jumps forget what is not used here.
+    let env := env.mapIdx fun i l => if used.has i then l else { l with live := false }
+    body (env ++ Array.replicate n {}) joins jp
+  | .jmp j ys => do
+    let some j := joins[j]? | throw "unknown join point"
+    unless ys.size = j.arity do throw "wrong number of arguments"
+    let (args, env, drops) ← operands env (ys.map (·, .own))
+    let t ← fresh
+    line s!"let t{t} = [{list args}];"
+    dropAll drops
+    dropAll ((ownedIn env j.used).filter (· < j.depth))
+    line s!"break 'j{j.label} t{t};"
+  | .case x alts d => do
+    let some l := env[x]? | throw "unbound variable"
+    let scrutinee := if l.live && l.rep.isSome then s!"v{x}"
+      else if l.live then s!"m.ok(v{x}.branch())" else "m.ok(Val::Erased.branch())"
+    line s!"match {scrutinee} \{"
+    let mut seen : List Nat := []
+    for (tag, b) in alts do
+      unless seen.contains tag do
+        line s!"{tag} => \{"
+        body env joins b
+        line "}"
+      seen := tag :: seen
+    line "_ => {"
+    match d with
+    | some b => body env joins b
+    | none => line "m.stop(Trap::noAlternative)"
+    line "}"
+    line "}"
+  | .unreachable => line "m.stop(Trap::unreachable)"
+  | .missing s => line s!"m.missing({quote s})"
+where
+  /-- The value to write into a field of `x`. -/
+  value (env : Env) (x : Nat) (y : Var) : Gen (String × Env) := do
+    unless (env[x]?.map (·.owned)).getD false do throw "updating a borrowed value"
+    let y := if y.i = x then { y with move := false } else y
+    let (a, env, _) ← operands env #[(y, .own)]
+    let t ← fresh
+    line s!"let t{t} = {a[0]!};"
+    return (s!"t{t}", env)
+
+/-- A function, and the one that closures call instead, which takes its arguments from a list. -/
+def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State := Id.run do
+  let sig := ctx.sigs[ctx.self]!
+  let params := sig.params.mapIdx fun i (rep, borrowed) =>
+    s!", mut v{i}: {if borrowed then "&'a Val" else Rep.rust rep}"
+  let lifetime := if sig.params.any (·.2) then "<'a>" else ""
+  let head := s!"/// {name}\nfn f{ctx.self}{lifetime}(m: &mut Rt{String.join params.toList}) -> {Rep.rust sig.ret} \{\n"
+  let env : Env := sig.params.map fun (rep, borrowed) => { rep, borrowed }
+  let (r, st) := ((body env [] f.body).run ctx).run { st with out := "", next := 0, loops := false } |>.run
+  let code := match r with
+    | .ok () => if st.loops then "'top: loop {\n" ++ st.out ++ "}\n" else st.out
+    | .error e => s!"m.missing({quote s!"{name}: {e}"})\n"
+  let args := sig.params.mapIdx fun i (rep, borrowed) =>
+    match rep with
+    | some _ => s!", a{i}"
+    | none => if borrowed then s!", a{i}" else s!", take(a{i})"
+  let numbers := sig.params.mapIdx fun i (rep, _) =>
+    match rep with
+    | some t => s!"let a{i} = m.ok(a{i}.uint({tyName t}));\n"
+    | none => ""
+  let call := s!"f{ctx.self}(m{String.join args.toList})"
+  let result := match sig.ret with
+    | some t => s!"Val::num({tyName t}, {call})"
+    | none => call
+  let slots := list ((Array.range sig.params.size).map (s!"a{·}"))
+  let entry := s!"fn e{ctx.self}(m: &mut Rt, a: &mut [Val]) -> Val \{
+let [{slots}] = a else \{ m.stop(Trap::arityMismatch) };
+{String.join numbers.toList}{result}
+}\n"
+  return (head ++ code ++ "}\n" ++ entry, st)
+
+/-- A whole program. It applies function `start` to its input. -/
+def program (prog : Program) (names : Array Name) (decl? : Name → Option Lean.IR.Decl) (start : FnId) :
+    String := Id.run do
+  let sigs := prog.mapIdx fun i f =>
+    -- Functions that were added to the program have no types.
+    let sig := (names[i]?.bind decl?).map Sig.ofDecl
+    match sig with
+    | some s => if s.params.size = f.arity then s else { params := .replicate f.arity (none, false) }
+    | none => { params := .replicate f.arity (none, false) }
+  let mut out := "// Written by LeanMachine/ToRust.lean.
+#![forbid(unsafe_code)]
+#![allow(unused, unreachable_code, non_snake_case)]
+use lean_machine::rt::*;
+use std::mem::take;
+use std::rc::Rc;
+
+"
+  let mut st : State := {}
+  for f in prog, i in [0:prog.size] do
+    let (code, st') := function { self := i, sigs } (names[i]?.getD `unknown) f st
+    out := out ++ code
+    st := st'
+  for (p, n) in st.prims, i in [0:st.prims.size] do out := out ++ primFn i p n
+  out := out ++ s!"static FNS: [(u32, Entry); {prog.size}] = [\n"
+  for f in prog, i in [0:prog.size] do out := out ++ s!"({f.arity}, e{i}),\n"
+  out := out ++ "];\nfn lits() -> Vec<Val> {\nvec![\n"
+  for l in st.lits do out := out ++ l ++ ",\n"
+  return out ++ s!"]\n}\nfn main() \{\nmain_(&FNS, lits, e{start})\n}\n"
+
+end LeanMachine.ToRust

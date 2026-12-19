@@ -152,7 +152,9 @@ pub struct Clo {
     pub args: Vec<Val>,
 }
 
-#[derive(Clone, Default)]
+/// Every variant has at most one field, of 8 bytes. So Rust passes a value in two registers, and
+/// not in memory, which matters a lot for compiled programs.
+#[derive(Default)]
 pub enum Val {
     #[default]
     Erased,
@@ -162,11 +164,16 @@ pub enum Val {
     Int(i64),
     /// Whether it is negative, and the size, for a number outside the range of `Int`.
     BigInt(Rc<(bool, Big)>),
-    UInt(Ty, u64),
+    /// Fixed-width numbers: see `num` and `as_num`.
+    U8(u64),
+    U16(u64),
+    U32(u64),
+    U64(u64),
+    Usize(u64),
     Float(u64),
-    Float32(u32),
+    Float32(u64),
     /// A constructor without fields, scalars or allocation number.
-    Enum(u32),
+    Enum(u64),
     C0(Rc<Obj<[Val; 0]>>),
     C1(Rc<Obj<[Val; 1]>>),
     C2(Rc<Obj<[Val; 2]>>),
@@ -178,15 +185,85 @@ pub enum Val {
     C8(Rc<Obj<[Val; 8]>>),
     CN(Rc<Obj<Vec<Val>>>),
     Clo(Rc<Clo>),
-    Ref(u32),
-    Cell(u32),
-    Thunk(u32),
+    Ref(u64),
+    Cell(u64),
+    Thunk(u64),
     Str(Rc<String>),
     Array(Rc<Vec<Val>>),
     Bytes(Rc<Vec<u8>>),
 }
 
 const _: () = assert!(std::mem::size_of::<Val>() == 16);
+
+impl Clone for Val {
+    /// The values that take no memory are first, as code that is compiled in many places.
+    #[inline(always)]
+    fn clone(&self) -> Val {
+        match self {
+            Val::Nat(n) => Val::Nat(*n),
+            Val::Enum(t) => Val::Enum(*t),
+            Val::U8(n) => Val::U8(*n),
+            Val::U64(n) => Val::U64(*n),
+            _ => self.share(),
+        }
+    }
+}
+
+impl Val {
+    #[inline(never)]
+    fn share(&self) -> Val {
+        match self {
+            Val::Erased => Val::Erased,
+            Val::Nat(n) => Val::Nat(*n),
+            Val::BigNat(x) => Val::BigNat(x.clone()),
+            Val::Int(n) => Val::Int(*n),
+            Val::BigInt(x) => Val::BigInt(x.clone()),
+            Val::U8(n) => Val::U8(*n),
+            Val::U16(n) => Val::U16(*n),
+            Val::U32(n) => Val::U32(*n),
+            Val::U64(n) => Val::U64(*n),
+            Val::Usize(n) => Val::Usize(*n),
+            Val::Float(x) => Val::Float(*x),
+            Val::Float32(x) => Val::Float32(*x),
+            Val::Enum(t) => Val::Enum(*t),
+            Val::C0(x) => Val::C0(x.clone()),
+            Val::C1(x) => Val::C1(x.clone()),
+            Val::C2(x) => Val::C2(x.clone()),
+            Val::C3(x) => Val::C3(x.clone()),
+            Val::C4(x) => Val::C4(x.clone()),
+            Val::C5(x) => Val::C5(x.clone()),
+            Val::C6(x) => Val::C6(x.clone()),
+            Val::C7(x) => Val::C7(x.clone()),
+            Val::C8(x) => Val::C8(x.clone()),
+            Val::CN(x) => Val::CN(x.clone()),
+            Val::Clo(x) => Val::Clo(x.clone()),
+            Val::Ref(i) => Val::Ref(*i),
+            Val::Cell(i) => Val::Cell(*i),
+            Val::Thunk(i) => Val::Thunk(*i),
+            Val::Str(x) => Val::Str(x.clone()),
+            Val::Array(x) => Val::Array(x.clone()),
+            Val::Bytes(x) => Val::Bytes(x.clone()),
+        }
+    }
+    /// Forget this value. The same as `drop`, which is a call even for a number.
+    #[inline(always)]
+    pub fn done(self) {
+        #[inline(never)]
+        fn free(v: Val) {
+            drop(v)
+        }
+        if self.is_flat() {
+            std::mem::forget(self)
+        } else {
+            free(self)
+        }
+    }
+    /// Whether this is one of the common values that own no memory.
+    #[inline(always)]
+    pub fn is_flat(&self) -> bool {
+        self.as_num().is_some() || matches!(self, Val::Nat(_) | Val::Enum(_) | Val::Erased)
+    }
+}
 
 /// Run `$e` with `$o` the object, whatever its number of fields.
 #[macro_export]
@@ -236,20 +313,43 @@ impl Val {
     /// Without an allocation number.
     pub fn plain(tag: u32, fields: Vec<Val>) -> Val {
         if fields.is_empty() {
-            return Val::Enum(tag);
+            return Val::Enum(tag as u64);
         }
         let mut it = fields.into_iter();
         Val::ctor(Head::new(tag, 0, Scalars::NONE), it.len(), |_| it.next().unwrap_or_default())
     }
     pub const UNIT: Val = Val::Enum(0);
 
+    /// A fixed-width number, which has to fit.
+    #[inline(always)]
+    pub fn num(ty: Ty, n: u64) -> Val {
+        match ty {
+            Ty::U8 => Val::U8(n),
+            Ty::U16 => Val::U16(n),
+            Ty::U32 => Val::U32(n),
+            Ty::U64 => Val::U64(n),
+            Ty::Usize => Val::Usize(n),
+        }
+    }
+    #[inline(always)]
+    pub fn as_num(&self) -> Option<(Ty, u64)> {
+        Some(match self {
+            Val::U8(n) => (Ty::U8, *n),
+            Val::U16(n) => (Ty::U16, *n),
+            Val::U32(n) => (Ty::U32, *n),
+            Val::U64(n) => (Ty::U64, *n),
+            Val::Usize(n) => (Ty::Usize, *n),
+            _ => return None,
+        })
+    }
+
     #[inline]
     pub fn bool(b: bool) -> Val {
-        Val::UInt(Ty::U8, b as u64)
+        Val::U8(b as u64)
     }
     #[inline]
     pub fn wrap(ty: Ty, n: u64) -> Val {
-        Val::UInt(ty, n & ty.mask())
+        Val::num(ty, n & ty.mask())
     }
     pub fn big_nat(n: Big) -> Val {
         match n[..] {
@@ -280,7 +380,7 @@ impl Val {
         Val::Float(if x.is_nan() { 0x7ff8 << 48 } else { x.to_bits() })
     }
     pub fn float32(x: f32) -> Val {
-        Val::Float32(if x.is_nan() { 0x7fc0 << 16 } else { x.to_bits() })
+        Val::Float32(if x.is_nan() { 0x7fc0 << 16 } else { x.to_bits() as u64 })
     }
     pub fn str(s: String) -> Val {
         Val::Str(Rc::new(s))
@@ -300,12 +400,87 @@ impl Val {
         object!(self, o => { let o = Rc::make_mut(o); Some((&mut o.head, &mut o.fields[..])) }, None)
     }
 
+    /// A copy of field `i`.
+    #[inline]
+    pub fn field(&self, i: usize) -> Res<Val> {
+        match self {
+            Val::Enum(_) => Err(Trap::fieldOutOfRange),
+            _ => self.parts().ok_or(Trap::notCtor)?.1.get(i).cloned().ok_or(Trap::fieldOutOfRange),
+        }
+    }
+    #[inline]
+    pub fn set_field(&mut self, i: usize, v: Val) -> Res<()> {
+        let fs = match self {
+            Val::Enum(_) => return Err(Trap::fieldOutOfRange),
+            x => x.parts_mut().ok_or(Trap::notCtor)?.1,
+        };
+        *fs.get_mut(i).ok_or(Trap::fieldOutOfRange)? = v;
+        Ok(())
+    }
+    /// An unboxed field: `width` bytes at `offset` after word `word`.
+    #[inline]
+    pub fn scalar(&self, word: usize, offset: usize, width: usize) -> Res<u64> {
+        let (h, fs) = self.parts().ok_or(Trap::notCtor)?;
+        read_bytes(h.scalars.bytes(), scalar_at(fs.len(), word, offset)?, width)
+    }
+    #[inline]
+    pub fn set_scalar(&mut self, word: usize, offset: usize, width: usize, v: &Val) -> Res<()> {
+        let (h, fs) = self.parts_mut().ok_or(Trap::notCtor)?;
+        let at = scalar_at(fs.len(), word, offset)?;
+        write_scalar(h.scalars.bytes_mut(), at, width, v)
+    }
+    #[inline]
+    pub fn set_tag(&mut self, tag: u32) -> Res<()> {
+        match self {
+            Val::Enum(t) => *t = tag as u64,
+            x => x.parts_mut().ok_or(Trap::notCtor)?.0.set_tag(tag),
+        }
+        Ok(())
+    }
+    /// An element of this array, or `d` if there is none.
+    #[inline]
+    pub fn get_or(&self, i: &Val, d: &Val) -> Res<Val> {
+        let xs = self.as_array()?;
+        Ok(xs.get(i.pos()?).unwrap_or(d).clone())
+    }
+
+    /// An object's address is eight times its allocation number, and that of a tagged word is
+    /// odd. Anything else gets a new number each time, so it is never equal to anything.
+    pub fn addr(&self, ids: &mut u64) -> u64 {
+        match self {
+            Val::Enum(t) => 2 * t + 1,
+            Val::Nat(n) | Val::U8(n) | Val::U16(n) | Val::U32(n) | Val::U64(n) | Val::Usize(n) if *n < 1 << 63 => {
+                2 * n + 1
+            }
+            Val::Erased => 1,
+            _ => match self.parts() {
+                Some((h, _)) if h.id() != 0 => 8 * h.id(),
+                // Without an allocation number, but with scalars and no fields.
+                Some((h, [])) => 2 * h.tag() as u64 + 1,
+                _ => {
+                    *ids += 1;
+                    8 * *ids
+                }
+            },
+        }
+    }
+
+    /// A constructor made from a tag, an array of fields and a number of scalar bytes.
+    pub fn make(tag: &Val, fields: &Val, scalars: &Val, ids: &mut u64) -> Res<Val> {
+        let fs = fields.as_array()?;
+        let n = scalars.small_nat()?.filter(|n| *n < 1 << 16).ok_or(Trap::tooLarge)?;
+        let tag = tag.small_nat()?.filter(|t| *t < 1 << 16).ok_or(Trap::tooLarge)?;
+        *ids += 1;
+        let head = Head::new(tag as u32, *ids, Scalars::zeros(n as usize));
+        Ok(Val::ctor(head, fs.len(), |i| fs[i].clone()))
+    }
+
     /// The tag to branch on. A number too large to be one has no alternative.
     #[inline]
     pub fn branch(&self) -> Res<u64> {
         match self {
-            Val::Enum(t) => Ok(*t as u64),
-            Val::UInt(_, n) | Val::Nat(n) => Ok(*n),
+            Val::Enum(n) | Val::U8(n) | Val::Nat(n) => Ok(*n),
+            Val::U16(n) | Val::U32(n) | Val::U64(n) | Val::Usize(n) => Ok(*n),
             Val::BigNat(_) => Ok(u64::MAX),
             _ => object!(self, o => Ok(o.head.tag() as u64), Err(Trap::notCtor)),
         }
@@ -316,7 +491,7 @@ impl Val {
     pub fn small_nat(&self) -> Res<Option<u64>> {
         match self {
             Val::Nat(n) => Ok(Some(*n)),
-            Val::Enum(t) => Ok(Some(*t as u64)),
+            Val::Enum(t) => Ok(Some(*t)),
             Val::Erased => Ok(Some(0)),
             Val::BigNat(_) => Ok(None),
             Val::C0(o) => Ok(Some(o.head.tag() as u64)),
@@ -361,15 +536,10 @@ impl Val {
     }
     #[inline]
     pub fn uint(&self, ty: Ty) -> Res<u64> {
-        match self {
-            Val::UInt(t, n) => {
-                if *t == ty {
-                    Ok(*n)
-                } else {
-                    Err(Trap::notUInt)
-                }
-            }
-            _ => self.boxed(ty),
+        match self.as_num() {
+            Some((t, n)) if t == ty => Ok(n),
+            Some(_) => Err(Trap::notUInt),
+            None => self.boxed(ty),
         }
     }
     pub fn f64(&self) -> Res<f64> {
@@ -380,7 +550,7 @@ impl Val {
     }
     pub fn f32(&self) -> Res<f32> {
         match self {
-            Val::Float32(b) => Ok(f32::from_bits(*b)),
+            Val::Float32(b) => Ok(f32::from_bits(*b as u32)),
             _ => Err(Trap::notFloat),
         }
     }
@@ -491,8 +661,8 @@ pub fn scalar_at(fields: usize, word: usize, offset: usize) -> Res<usize> {
 pub fn write_scalar(b: &mut [u8], at: usize, width: usize, v: &Val) -> Res<()> {
     let fits = |ok: bool, e: Trap| if ok { Ok(()) } else { Err(e) };
     let n = match v {
-        Val::UInt(ty, n) => {
-            fits(ty.bytes() == width, Trap::notUInt)?;
+        Val::U8(n) | Val::U16(n) | Val::U32(n) | Val::U64(n) | Val::Usize(n) => {
+            fits(v.as_num().is_some_and(|(ty, _)| ty.bytes() == width), Trap::notUInt)?;
             *n
         }
         Val::Float(n) => {
@@ -501,7 +671,7 @@ pub fn write_scalar(b: &mut [u8], at: usize, width: usize, v: &Val) -> Res<()> {
         }
         Val::Float32(n) => {
             fits(width == 4, Trap::notFloat)?;
-            *n as u64
+            *n
         }
         Val::Nat(n) => {
             fits(width >= 8 || *n >> (8 * width) == 0, Trap::notUInt)?;

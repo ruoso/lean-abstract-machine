@@ -325,8 +325,30 @@ fn nat_bin_slow(op: Bin, x: &Val, y: &Val) -> Res<Val> {
     }))
 }
 
-#[inline]
+#[inline(always)]
 fn nat_bin(op: Bin, x: &Val, y: &Val) -> Res<Val> {
+    if let (Val::Nat(a), Val::Nat(b)) = (x, y) {
+        let r = match op {
+            Bin::Add => a.checked_add(*b),
+            Bin::Sub => Some(a.saturating_sub(*b)),
+            Bin::Mul => a.checked_mul(*b),
+            Bin::Div => Some(a.checked_div(*b).unwrap_or(0)),
+            Bin::Mod => Some(a.checked_rem(*b).unwrap_or(*a)),
+            Bin::And => Some(a & b),
+            Bin::Or => Some(a | b),
+            Bin::Xor => Some(a ^ b),
+            Bin::Shr => Some(if *b < 64 { a >> b } else { 0 }),
+            Bin::Shl | Bin::Pow | Bin::Gcd => None,
+        };
+        if let Some(r) = r {
+            return Ok(Val::Nat(r));
+        }
+    }
+    nat_bin_any(op, x, y)
+}
+
+#[inline(never)]
+fn nat_bin_any(op: Bin, x: &Val, y: &Val) -> Res<Val> {
     if let (Some(a), Some(b)) = (x.small_nat()?, y.small_nat()?) {
         let r = match op {
             Bin::Add => a.checked_add(b),
@@ -349,8 +371,16 @@ fn nat_bin(op: Bin, x: &Val, y: &Val) -> Res<Val> {
     nat_bin_slow(op, x, y)
 }
 
-#[inline]
+#[inline(always)]
 fn nat_cmp(x: &Val, y: &Val) -> Res<Ordering> {
+    match (x, y) {
+        (Val::Nat(a), Val::Nat(b)) => Ok(a.cmp(b)),
+        _ => nat_cmp_any(x, y),
+    }
+}
+
+#[inline(never)]
+fn nat_cmp_any(x: &Val, y: &Val) -> Res<Ordering> {
     match (x.small_nat()?, y.small_nat()?) {
         (Some(a), Some(b)) => Ok(a.cmp(&b)),
         _ => {
@@ -543,7 +573,7 @@ pub fn name_eq(a: &Val, b: &Val) -> Res<bool> {
         // A constructor as its tag, scalars, fields and number.
         fn view(v: &Val) -> Option<(u32, &[u8], &[Val], u64)> {
             match v {
-                Val::Enum(t) => Some((*t, &[], &[], 0)),
+                Val::Enum(t) => Some((*t as u32, &[], &[], 0)),
                 _ => v.parts().map(|(h, fs)| (h.tag(), h.scalars.bytes(), fs, h.id())),
             }
         }
@@ -584,7 +614,7 @@ fn next(s: &str, p: usize) -> usize {
     p + char_at(s, p).unwrap_or(DEFAULT_CHAR).len_utf8()
 }
 fn chr(c: char) -> Val {
-    Val::UInt(Ty::U32, c as u64)
+    Val::num(Ty::U32, c as u64)
 }
 
 fn extract(s: &str, b: usize, e: usize) -> &str {
@@ -629,7 +659,7 @@ fn ctor_of(v: &Val) -> Res<(&[u8], &[Val])> {
 }
 
 /// An operation that only looks at its arguments.
-#[inline]
+#[inline(always)]
 pub fn look(p: Prim, args: &[&Val]) -> Res<Val> {
     match *args {
         [x] => look1(p, x),
@@ -640,9 +670,9 @@ pub fn look(p: Prim, args: &[&Val]) -> Res<Val> {
             let (kind, width) = scalar_kind(kind)?;
             let n = read_bytes(scalars, scalar_at(fields.len(), word.pos()?, offset.pos()?)?, width)?;
             Ok(match kind {
-                Kind::Int(ty) => Val::UInt(ty, n),
+                Kind::Int(ty) => Val::num(ty, n),
                 Kind::Float => Val::Float(n),
-                Kind::Float32 => Val::Float32(n as u32),
+                Kind::Float32 => Val::Float32(n),
             })
         }
         [x, y, i, j, n] if p == Prim::StrMemEq => {
@@ -659,7 +689,7 @@ pub fn look(p: Prim, args: &[&Val]) -> Res<Val> {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub fn look1(p: Prim, x: &Val) -> Res<Val> {
     use Prim::*;
     Ok(match p {
@@ -697,17 +727,17 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
         FloatIsInf => Val::bool(x.f64()?.is_infinite()),
         FloatOfBits => Val::float(f64::from_bits(x.uint(Ty::U64)?)),
         FloatToBits => match Val::float(x.f64()?) {
-            Val::Float(b) => Val::UInt(Ty::U64, b),
+            Val::Float(b) => Val::num(Ty::U64, b),
             v => v,
         },
         FloatToString => Val::str(format!("{:.6}", x.f64()?)),
-        FloatToU64 => Val::UInt(Ty::U64, x.f64()? as u64),
+        FloatToU64 => Val::num(Ty::U64, x.f64()? as u64),
         FloatOfU64 => Val::float(x.uint(Ty::U64)? as f64),
         FloatRound => Val::float(x.f64()?.round()),
         Float32Neg => Val::float32(-x.f32()?),
         Float32OfBits => Val::float32(f32::from_bits(x.uint(Ty::U32)? as u32)),
         Float32ToBits => match Val::float32(x.f32()?) {
-            Val::Float32(b) => Val::UInt(Ty::U32, b as u64),
+            Val::Float32(b) => Val::num(Ty::U32, b),
             v => v,
         },
         Float32OfU64 => Val::float32(x.uint(Ty::U64)? as f32),
@@ -719,11 +749,11 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
             Val::C1(o) if o.head.tag() == PROMISE => o.fields[0].clone(),
             _ => return Err(Trap::notPromise),
         },
-        FirstScalar => Val::UInt(Ty::U64, read_bytes(ctor_of(x)?.0, 0, 8)?),
+        FirstScalar => Val::num(Ty::U64, read_bytes(ctor_of(x)?.0, 0, 8)?),
         StrOfList => Val::str(x.list()?.iter().map(Val::char).collect::<Res<String>>()?),
         StrLength => Val::Nat(x.as_str()?.chars().count() as u64),
         StrByteSize => Val::Nat(x.as_str()?.len() as u64),
-        StrHash => Val::UInt(Ty::U64, hash_bytes(x.as_str()?.as_bytes(), 11)),
+        StrHash => Val::num(Ty::U64, hash_bytes(x.as_str()?.as_bytes(), 11)),
         StrOfUSize => Val::str(x.uint(Ty::Usize)?.to_string()),
         StrToBytes => Val::Bytes(Rc::new(x.as_str()?.as_bytes().to_vec())),
         StrOfBytes => match String::from_utf8(x.as_bytes()?.clone()) {
@@ -738,7 +768,7 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
             Val::array(vec![])
         }
         ArrSize => Val::Nat(x.as_array()?.len() as u64),
-        ArrUSize => Val::UInt(Ty::Usize, x.as_array()?.len() as u64),
+        ArrUSize => Val::num(Ty::Usize, x.as_array()?.len() as u64),
         BytesOfArray => {
             let bytes: Res<Vec<u8>> = x.as_array()?.iter().map(|v| Ok(v.uint(Ty::U8)? as u8)).collect();
             Val::Bytes(Rc::new(bytes?))
@@ -753,7 +783,7 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
     })
 }
 
-#[inline]
+#[inline(always)]
 pub fn look2(p: Prim, x: &Val, y: &Val) -> Res<Val> {
     use Prim::*;
     Ok(match p {
@@ -780,13 +810,13 @@ pub fn look2(p: Prim, x: &Val, y: &Val) -> Res<Val> {
             let (x, y) = (x.uint(Ty::U8)? != 0, y.uint(Ty::U8)? != 0);
             Val::bool(if p == BoolAnd { x && y } else { x || y })
         }
-        MixHash => Val::UInt(Ty::U64, mix_hash(x.uint(Ty::U64)?, y.uint(Ty::U64)?)),
-        MixHash32 => Val::UInt(Ty::U32, mix_hash32(x.uint(Ty::U32)? as u32, y.uint(Ty::U32)? as u32) as u64),
+        MixHash => Val::num(Ty::U64, mix_hash(x.uint(Ty::U64)?, y.uint(Ty::U64)?)),
+        MixHash32 => Val::num(Ty::U32, mix_hash32(x.uint(Ty::U32)? as u32, y.uint(Ty::U32)? as u32) as u64),
         NameEq => Val::bool(name_eq(x, y)?),
         ObjField => ctor_of(x)?.1.get(y.pos()?).cloned().ok_or(Trap::fieldOutOfRange)?,
         StrEq => Val::bool(x.as_str()? == y.as_str()?),
         StrLt => Val::bool(x.as_str()? < y.as_str()?),
-        StrCompare => Val::UInt(Ty::U8, (x.as_str()?.cmp(y.as_str()?) as i8 + 1) as u64),
+        StrCompare => Val::num(Ty::U8, (x.as_str()?.cmp(y.as_str()?) as i8 + 1) as u64),
         StrGet => {
             let p = y.pos()?;
             chr(char_at(x.as_str()?, p).unwrap_or(DEFAULT_CHAR))
@@ -850,7 +880,7 @@ pub fn look2(p: Prim, x: &Val, y: &Val) -> Res<Val> {
         }
         StrGetByte(ty) => {
             let (s, i) = (x.as_str()?, y.index(ty)?);
-            Val::UInt(Ty::U8, *s.as_bytes().get(i).ok_or(Trap::outOfRange)? as u64)
+            Val::num(Ty::U8, *s.as_bytes().get(i).ok_or(Trap::outOfRange)? as u64)
         }
         ArrGet(ty) => {
             let (xs, i) = (x.as_array()?, y.index(ty)?);
@@ -858,16 +888,17 @@ pub fn look2(p: Prim, x: &Val, y: &Val) -> Res<Val> {
         }
         BytesGet(ty) => {
             let (xs, i) = (x.as_bytes()?, y.index(ty)?);
-            Val::UInt(Ty::U8, *xs.get(i).ok_or(Trap::outOfRange)? as u64)
+            Val::num(Ty::U8, *xs.get(i).ok_or(Trap::outOfRange)? as u64)
         }
         BytesGetD => {
             let (xs, i) = (x.as_bytes()?, y.pos()?);
-            Val::UInt(Ty::U8, xs.get(i).copied().unwrap_or(0) as u64)
+            Val::num(Ty::U8, xs.get(i).copied().unwrap_or(0) as u64)
         }
         _ => return Err(Trap::primArity),
     })
 }
 
+#[inline(always)]
 pub fn look3(p: Prim, x: &Val, y: &Val, z: &Val) -> Res<Val> {
     use Prim::*;
     Ok(match p {
@@ -894,10 +925,10 @@ pub fn look3(p: Prim, x: &Val, y: &Val, z: &Val) -> Res<Val> {
 
 /// An operation that takes its arguments, and updates the first in place if nothing else
 /// refers to it. It may leave anything in `args`.
-#[inline]
+#[inline(always)]
 pub fn consume(p: Prim, args: &mut [Val]) -> Res<Val> {
     use Prim::*;
-    use std::mem::take;
+    use std::mem::{replace, take};
     match (p, args) {
         (ArrPush, [x, y]) => {
             x.array_mut()?.push(take(y));
@@ -908,7 +939,8 @@ pub fn consume(p: Prim, args: &mut [Val]) -> Res<Val> {
                 x.as_array()?;
                 y.index(ty)?
             };
-            *x.array_mut()?.get_mut(i).ok_or(Trap::outOfRange)? = take(z);
+            let slot = x.array_mut()?.get_mut(i).ok_or(Trap::outOfRange)?;
+            replace(slot, take(z)).done();
             Ok(take(x))
         }
         (ArrSetD, [x, y, z]) => {
@@ -917,7 +949,7 @@ pub fn consume(p: Prim, args: &mut [Val]) -> Res<Val> {
                 y.pos()?
             };
             if let Some(slot) = x.array_mut()?.get_mut(i) {
-                *slot = take(z);
+                replace(slot, take(z)).done();
             }
             Ok(take(x))
         }
@@ -1001,7 +1033,7 @@ pub fn consume(p: Prim, args: &mut [Val]) -> Res<Val> {
             ctor_of(x)?;
             let tag = y.small_nat()?.filter(|t| *t < 1 << 16).ok_or(Trap::tooLarge)? as u32;
             match x {
-                Val::Enum(t) => *t = tag,
+                Val::Enum(t) => *t = tag as u64,
                 _ => x.parts_mut().ok_or(Trap::notCtor)?.0.set_tag(tag),
             }
             Ok(take(x))

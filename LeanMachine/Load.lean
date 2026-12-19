@@ -123,6 +123,32 @@ def build (env : Environment) (main : Name) (first : Name := .anonymous) (args :
     else entries := entries.push (n, arity, id)
   return { program, names, missing := r.missing, start, table := entries }
 
+/-- A program that prints what `main`, a function from strings to strings, makes of its input. It
+has only the code that this needs, with the initializers of the constants it uses. -/
+def buildPure (env : Environment) (main : Name) : Built × FromIR.Source := Id.run do
+  let src := sourceOf env
+  let all := initializers env .anonymous
+  let mut inits := #[]
+  let mut r := FromIR.translateAll src #[main]
+  repeat
+    let names : NameSet := r.names.foldl (·.insert ·) {}
+    let more := all.filter fun i => (i.result?.map names.contains).getD false
+    if more.size = inits.size then break
+    inits := more
+    r := FromIR.translateAll src (#[main] ++ more.map (·.action))
+  let mut body : Nat → Body := fun depth =>
+    .bind (.fap 0 #[⟨0, true⟩]) <| .bind (.sys .output #[⟨depth, true⟩]) <| .bind (.lit .unit) <|
+      .ret ⟨depth + 2, true⟩
+  for i in inits.reverse do
+    let some c := i.result?.bind (r.names.idxOf? ·) | continue
+    let some a := r.names.idxOf? i.action | continue
+    let rest := body
+    body := fun depth => runIO r.program a depth s!"initializer {i.action}" fun x =>
+      .bind (.setConst c ⟨x, true⟩) (rest (x + 2))
+  let start := r.program.size
+  return ({ program := r.program.push ⟨1, body 1⟩, names := r.names.push `start, missing := r.missing,
+            start, table := #[] }, src)
+
 /-- A name as a value. Names share their prefixes, and get allocation numbers after `ids`. -/
 partial def nameVal (n : Name) : StateM (Std.HashMap Name Val × Nat) Val := do
   if let some v := (← get).1[n]? then return v
