@@ -225,7 +225,7 @@ impl<'a> Reader<'a> {
             }
             6 => {
                 let f = self.small()?;
-                Val::Clo(Rc::new(Clo { f, args: self.all(Self::val)? }))
+                Val::Clo(Rc::new(Clo { f, args: self.all(Self::val)?.into() }))
             }
             7 => Val::ERASED,
             8 => Val::str(self.str()?.to_string()),

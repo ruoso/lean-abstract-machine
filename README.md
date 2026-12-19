@@ -26,34 +26,34 @@ There are two implementations of the machine. The one in Lean is the reference. 
 
 | | Steps | Machine in Lean | Machine in Rust | Translated to Rust | Lean |
 |---|---|---|---|---|---|
-| `Init/Prelude.lean` | 1.9 billion | 170 s | 36 s | 7.1 s | 2.6 s |
-| A small file that imports `Init` | 250 million | 29 s | 7.5 s | 2.2 s | 1.2 s |
+| `Init/Prelude.lean` | 1.9 billion | 170 s | 36 s | 6.5 s | 2.6 s |
+| A small file that imports `Init` | 250 million | 29 s | 7.5 s | 2.1 s | 1.2 s |
 
 The times for Rust don't include writing the program's image, which takes about 5 seconds. An image can be used again for any file with the same imports.
 
-The translated compiler is 12 million lines of Rust, in 265 crates that Cargo can build side by side. The build takes 15 minutes on a processor with 8 cores and 16 threads, and makes a program of 350 MB that can compile any file.
+The translated compiler is 12 million lines of Rust, in 263 crates that Cargo can build side by side. The build takes 15 minutes on a processor with 8 cores and 16 threads, and makes a program of 350 MB that can compile any file.
 
 It runs Lean's tasks in parallel, as Lean does. Seconds on the same processor, where Lean also writes the same output:
 
 | | `--threads=1` | 16 threads | Lean |
 |---|---|---|---|
-| `Init/Prelude.lean` | 9.9 | 7.1 | 2.6 |
-| `Init/Data/Nat/Lemmas.lean` | 14.9 | 6.9 | 2.5 |
-| `Init/Data/Array/Lemmas.lean` | 38 | 15.1 | 4.6 |
-| `Init/Data/BitVec/Lemmas.lean` | 72 | 23.5 | 9.9 |
+| `Init/Prelude.lean` | 9.0 | 6.5 | 2.6 |
+| `Init/Data/Nat/Lemmas.lean` | 13.3 | 6.4 | 2.5 |
+| `Init/Data/Array/Lemmas.lean` | 35 | 14.4 | 4.6 |
+| `Init/Data/BitVec/Lemmas.lean` | 64 | 22.3 | 9.9 |
 
 Times in milliseconds for small programs:
 
 | | Lean | Translated to Rust | Interpreted in Rust |
 |---|---|---|---|
-| `mix`: 64-bit arithmetic | 285 | 292 | 22151 |
-| `closures`: a monad that isn't specialized | 93 | 209 | 964 |
-| `fib`: calls, natural numbers | 54 | 126 | 2473 |
-| `sort`: a million numbers | 120 | 435 | 3434 |
-| `trees`: making and freeing objects | 31 | 65 | 951 |
-| `strings`: pushing, splitting, joining | 188 | 644 | 5327 |
-| `table`: a hash table | 59 | 288 | 1710 |
-| `sieve`: a large array | 92 | 493 | 3522 |
+| `mix`: 64-bit arithmetic | 285 | 287 | 22151 |
+| `closures`: a monad that isn't specialized | 93 | 234 | 964 |
+| `fib`: calls, natural numbers | 54 | 122 | 2473 |
+| `sort`: a million numbers | 120 | 378 | 3434 |
+| `trees`: making and freeing objects | 31 | 62 | 951 |
+| `strings`: pushing, splitting, joining | 188 | 622 | 5327 |
+| `table`: a hash table | 59 | 275 | 1710 |
+| `sieve`: a large array | 92 | 484 | 3522 |
 
 What does not work yet:
 

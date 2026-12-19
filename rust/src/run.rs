@@ -134,7 +134,7 @@ impl<'p> Machine<'p> {
     /// Call a function. Continue with `run`.
     pub fn start(&mut self, f: u32, args: Vec<Val>) -> Result<(), Stop> {
         self.steps += 1;
-        let clo = Val::Clo(Rc::new(Clo { f, args: vec![] }));
+        let clo = Val::Clo(Rc::new(Clo { f, args: Args::default() }));
         self.after(Some(clo), args)
     }
 
@@ -169,7 +169,7 @@ impl<'p> Machine<'p> {
             let mut all = Vec::with_capacity(total);
             all.extend_from_slice(&c.args);
             all.append(&mut args);
-            return Ok(Some(Val::Clo(Rc::new(Clo { f: c.f, args: all }))));
+            return Ok(Some(Val::Clo(Rc::new(Clo { f: c.f, args: all.into() }))));
         }
         if total > arity {
             if c.args.len() > arity {
@@ -323,7 +323,7 @@ impl<'p> Machine<'p> {
                         todo.push(v)
                     }
                 }
-                Val::Clo(c) if !c.args.is_empty() && seen.insert(Rc::as_ptr(c) as usize) => todo.extend(&c.args),
+                Val::Clo(c) if !c.args.is_empty() && seen.insert(Rc::as_ptr(c) as usize) => todo.extend(c.args.iter()),
                 Val::Array(xs) if !xs.is_empty() && seen.insert(Rc::as_ptr(xs) as usize) => todo.extend(xs.iter()),
                 _ => object!(v, o => {
                     let id = o.head.id();
@@ -564,7 +564,8 @@ impl<'p> Machine<'p> {
                 }
                 Instr::Pap { n, f, args } => {
                     let uses = &prog.uses[args as usize..args as usize + n as usize];
-                    let args = uses.iter().map(|x| get!(*x)).collect();
+                    let mut args = Args::default();
+                    args.set(uses.len(), |i| get!(uses[i]));
                     push!(Val::Clo(Rc::new(Clo { f, args })))
                 }
                 Instr::Apply { tail, n, x, args } => {

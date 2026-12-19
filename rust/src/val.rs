@@ -162,14 +162,59 @@ impl Head {
 /// first fields are at the same place whatever `F` is, so reading them needs no jump table.
 #[derive(Clone)]
 #[repr(C)]
-pub struct Obj<F> {
+pub struct Obj<F: ?Sized> {
     pub head: Head,
     pub fields: F,
 }
 
+#[derive(Default)]
 pub struct Clo {
     pub f: u32,
-    pub args: Vec<Val>,
+    pub args: Args,
+}
+
+const FEW: usize = 4;
+
+/// What a closure holds. Most hold few values, which then need no memory of their own.
+#[derive(Default)]
+pub struct Args {
+    n: u32,
+    few: [Val; FEW],
+    /// All of them, if there are more.
+    more: Vec<Val>,
+}
+
+impl Args {
+    /// `f` is called once for each position, in order.
+    #[inline(always)]
+    pub fn set(&mut self, n: usize, mut f: impl FnMut(usize) -> Val) {
+        self.n = n as u32;
+        if n <= FEW {
+            self.few.iter_mut().take(n).enumerate().for_each(|(i, x)| *x = f(i));
+        } else {
+            self.more = (0..n).map(f).collect();
+        }
+    }
+    #[inline(always)]
+    pub fn slice_mut(&mut self) -> &mut [Val] {
+        if self.n as usize <= FEW { &mut self.few[..self.n as usize] } else { &mut self.more }
+    }
+}
+
+impl std::ops::Deref for Args {
+    type Target = [Val];
+    #[inline(always)]
+    fn deref(&self) -> &[Val] {
+        if self.n as usize <= FEW { &self.few[..self.n as usize] } else { &self.more }
+    }
+}
+
+impl From<Vec<Val>> for Args {
+    fn from(mut v: Vec<Val>) -> Args {
+        let mut args = Args::default();
+        args.set(v.len(), |i| std::mem::take(&mut v[i]));
+        args
+    }
 }
 
 /// Every variant has at most one field, of 8 bytes. So Rust passes a value in two registers, and
@@ -488,6 +533,39 @@ impl Val {
     #[cold]
     pub(crate) fn no_field(&self) -> Trap {
         if matches!(self, Val::Enum(_)) || self.head().is_some() { Trap::fieldOutOfRange } else { Trap::notCtor }
+    }
+    /// How many references there are to what this one refers to, at least if there is only one. The
+    /// count is at the same place in all of them, so this needs no jump table.
+    #[cfg(feature = "threads")]
+    #[inline(always)]
+    pub(crate) fn count(&self) -> usize {
+        macro_rules! count {
+            ($($c:ident),*) => {
+                match self {
+                    $(Val::$c(x) => Rc::strong_count(x),)*
+                    _ => 0,
+                }
+            };
+        }
+        count!(Ref, Cell, Thunk, Guard, BigNat, BigInt, Clo, Str, Array, Bytes, CN, C0, C1, C2, C3, C4, C5, C6, C7, C8)
+    }
+    /// The object, whatever its number of fields, unless it has more than eight. This takes no jump
+    /// table either.
+    #[cfg(feature = "threads")]
+    #[inline(always)]
+    pub(crate) fn object(self) -> Result<Rc<Obj<[Val]>>, Val> {
+        Ok(match self {
+            Val::C0(o) => o,
+            Val::C1(o) => o,
+            Val::C2(o) => o,
+            Val::C3(o) => o,
+            Val::C4(o) => o,
+            Val::C5(o) => o,
+            Val::C6(o) => o,
+            Val::C7(o) => o,
+            Val::C8(o) => o,
+            v => return Err(v),
+        })
     }
     /// Move the given fields out of this constructor, or copy them if something else refers to it.
     #[cfg(feature = "threads")]

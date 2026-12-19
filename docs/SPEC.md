@@ -209,6 +209,8 @@ Much of the time of a compiled program can go to counting references, and to jum
 - A field is a Rust reference to the place in its constructor, if nothing uses it after the constructor is moved, changed or dropped. Otherwise it is a copy, which has to be counted.
 - If a constructor is dropped after its fields are read, they are moved out of it when nothing else refers to it.
 - Each thread keeps up to 1024 empty objects of each size, and makes new ones from them. Lean's code says where an object can be used again (`reset`, `reuse`), but that only covers places near each other. An object gets a new allocation number, so a program can't tell.
+- The same goes for closures. One with at most four values needs no other memory for them.
+- Counting a reference less takes no jump table, because the count is at the same place in objects of every size.
 - The functions that make and open objects exist once for each size. With a copy in every crate, the processor spends more time loading code than this saves.
 - Branches on a literal are decided in the translation. Lean's code has many, because `isShared` always answers yes here.
 - A join point gets numbers as numbers, if all jumps to it give one.

@@ -286,7 +286,7 @@ abbrev Cache := Std.HashMap (USize × Nat) Expr
 /-- Replace subterms. `skip` says that nothing in a term changes; `leaf` gives a
 replacement. Both are given the number of binders crossed. -/
 @[specialize] unsafe def replaceAux (skip : Expr → Nat → Bool) (leaf : Expr → Nat → Option Expr)
-    (e : Expr) (o : Nat) : StateM Cache Expr := do
+    (e : @& Expr) (o : Nat) : StateM Cache Expr := do
   if skip e o then return e
   if let some r := leaf e o then return r
   let deep := e.approxDepth ≥ shallow
@@ -332,7 +332,7 @@ unsafe def hasLooseBVar (e : @& Expr) (i : @& Nat) : Bool :=
     | _ => false
 
 /-- Replace loose variable `i` by `subst i` for `i < n`, and lower the others by `n`. -/
-@[specialize] unsafe def instantiateCore (e : Expr) (n : Nat) (subst : Nat → Expr) : Expr :=
+@[specialize] unsafe def instantiateCore (e : @& Expr) (n : Nat) (subst : Nat → Expr) : Expr :=
   if n = 0 || e.looseBVarRange = 0 then e
   else (replaceAux (fun e o => o ≥ e.looseBVarRange)
     (fun e o => match e with
@@ -370,7 +370,7 @@ unsafe def abstractRange (e : @& Expr) (n : @& Nat) (xs : @& Array Expr) : Expr 
 
 unsafe def abstract (e : @& Expr) (xs : @& Array Expr) : Expr := abstractRange e xs.size xs
 
-@[specialize] unsafe def replaceCore (f : Expr → Option Expr) (e : Expr) :
+@[specialize] unsafe def replaceCore (f : Expr → Option Expr) (e : @& Expr) :
     StateM (Std.HashMap USize Expr) Expr := do
   if let some r := (← get)[ptrAddrUnsafe e]? then return r
   let r ← match f e with
@@ -399,7 +399,7 @@ unsafe def instantiateLevelParams (e : @& Expr) (ps : @& List Name) (us : @& Lis
       | _ => none) e 0).run' {}
 
 /-- Search before subterms. `p` answers 0 for found, 1 to search the subterms, 2 to skip them. -/
-@[specialize] unsafe def findCore (partialApps : Bool) (p : Expr → UInt8) (e : Expr) (skipTest : Bool) :
+@[specialize] unsafe def findCore (partialApps : Bool) (p : Expr → UInt8) (e : @& Expr) (skipTest : Bool) :
     StateM (Std.HashSet USize) (Option Expr) := do
   let deep := !skipTest && e.approxDepth ≥ shallow
   if deep then

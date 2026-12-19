@@ -52,6 +52,7 @@ struct Empty {
     c6: Vec<Rc<Obj<[Val; 6]>>>,
     c7: Vec<Rc<Obj<[Val; 7]>>>,
     c8: Vec<Rc<Obj<[Val; 8]>>>,
+    closures: Vec<Rc<Clo>>,
 }
 
 #[inline(always)]
@@ -401,11 +402,14 @@ impl Rt {
     /// of each is next in the loop, so a long list doesn't need a deep stack.
     #[inline(never)]
     fn free(&mut self, mut v: Val) {
+        // Mostly there are others.
+        if v.count() > 1 {
+            return drop(v.object());
+        }
         macro_rules! free {
             ($($c:ident $list:ident),*) => {
                 match v {
                     $(Val::$c(mut o) => {
-                        // Mostly this says already that there are others, and takes less time.
                         if Rc::strong_count(&o) > 1 {
                             return;
                         }
@@ -432,9 +436,10 @@ impl Rt {
                         }
                         return;
                     }
-                    Val::Clo(c) => {
-                        if let Ok(c) = Rc::try_unwrap(c) {
-                            c.args.into_iter().for_each(|x| self.done(x))
+                    Val::Clo(mut c) => {
+                        if let Some(x) = Rc::get_mut(&mut c) {
+                            x.args.slice_mut().iter_mut().for_each(|x| self.done(take(x)));
+                            keep(&mut self.empty.closures, c)
                         }
                         return;
                     }
@@ -451,6 +456,37 @@ impl Rt {
     /// refers to it, they don't have to be counted.
     #[inline(never)]
     pub fn open_some(&mut self, mut v: Val, fields: &[usize], out: &mut [Val]) {
+        if v.count() > 1 {
+            v = match v.object() {
+                Ok(o) => {
+                    if !fields.iter().zip(out).all(|(i, v)| o.fields.get(*i).map(|f| *v = f.clone()).is_some()) {
+                        self.stop(Trap::fieldOutOfRange)
+                    }
+                    return;
+                }
+                Err(v) => v,
+            }
+        }
+        macro_rules! open {
+            ($($c:ident $list:ident),*) => {
+                match v {
+                    $(Val::$c(mut o) if fields.iter().all(|i| *i < o.fields.len()) => match Rc::get_mut(&mut o) {
+                        Some(x) => {
+                            fields.iter().zip(out).for_each(|(i, v)| *v = take(&mut x.fields[*i]));
+                            for f in x.fields.iter_mut() {
+                                if !f.is_flat() {
+                                    self.free(take(f))
+                                }
+                            }
+                            return keep(&mut self.empty.$list, o);
+                        }
+                        None => Val::$c(o),
+                    })*
+                    v => v,
+                }
+            };
+        }
+        v = open!(C1 c1, C2 c2, C3 c3, C4 c4, C5 c5, C6 c6, C7 c7, C8 c8);
         if !v.take_fields(fields, out) {
             self.stop(v.no_field())
         }
@@ -516,12 +552,45 @@ impl Rt {
             v => self.out_(v, out),
         }
     }
+    /// What a closure holds. If this was the only use of it, that is not shared any more.
+    #[inline(always)]
+    fn held_by(&mut self, mut c: Rc<Clo>, to: &mut [Val]) {
+        if Rc::strong_count(&c) == 1 {
+            if let Some(x) = Rc::get_mut(&mut c) {
+                to.iter_mut().zip(x.args.slice_mut()).for_each(|(to, x)| *to = take(x));
+                return keep(&mut self.empty.closures, c);
+            }
+        }
+        to.iter_mut().zip(c.args.iter()).for_each(|(to, x)| *to = x.clone());
+    }
+    #[inline(always)]
+    fn closure(&mut self, f: u32, n: usize, mut arg: impl FnMut(&mut Rt, usize) -> Val) -> Val {
+        let mut c = self.empty.closures.pop().unwrap_or_default();
+        match Rc::get_mut(&mut c) {
+            Some(x) => {
+                x.f = f;
+                x.args.set(n, |i| arg(self, i))
+            }
+            None => self.stop(Trap::notClosure),
+        }
+        Val::Clo(c)
+    }
+    /// A new closure.
+    #[inline(always)]
+    pub fn pap<const N: usize>(&mut self, f: u32, args: [Val; N]) -> Val {
+        self.pap_(f, &mut *ManuallyDrop::new(args))
+    }
+    #[inline(never)]
+    fn pap_(&mut self, f: u32, args: &mut [Val]) -> Val {
+        self.closure(f, args.len(), |_, i| take(&mut args[i]))
+    }
     /// The result may be a `Val::Held`.
     fn call(&mut self, f: Val, args: &mut [Val]) -> Val {
         let Val::Clo(c) = f else { self.stop(Trap::notClosure) };
         let Some(&(arity, entry)) = self.shared.fns.get(c.f as usize) else { self.stop(Trap::unknownFn) };
         let (arity, have) = (arity as usize, c.args.len());
         if have == 0 && args.len() == arity {
+            self.done(Val::Clo(c));
             return entry(self, args);
         }
         if have > arity {
@@ -529,26 +598,22 @@ impl Rt {
         }
         let total = have + args.len();
         let f = c.f;
-        // If this was the only use of the closure, what it holds is not shared any more.
-        let mut held = Rc::try_unwrap(c).map(|c| c.args.into_iter());
-        // This is called once for each, in order.
-        let mut held = |i: usize| match &mut held {
-            Ok(args) => args.next().unwrap_or_default(),
-            Err(c) => c.args[i].clone(),
-        };
         if total < arity {
-            let args = (0..total).map(|i| if i < have { held(i) } else { take(&mut args[i - have]) });
-            return Val::Clo(Rc::new(Clo { f, args: args.collect() }));
+            return self.closure(f, total, |_, i| if i < have { c.args[i].clone() } else { take(&mut args[i - have]) });
         }
         let (now, later) = args.split_at_mut(arity - have);
         let v = if arity <= 8 {
             let mut all: ManuallyDrop<[Val; 8]> = Default::default();
-            for (i, x) in all[..arity].iter_mut().enumerate() {
-                *x = if i < have { held(i) } else { take(&mut now[i - have]) };
+            self.held_by(c, &mut all[..have]);
+            for (x, y) in all[have..arity].iter_mut().zip(now) {
+                // There was nothing.
+                std::mem::forget(std::mem::replace(x, take(y)));
             }
             entry(self, &mut all[..arity])
         } else {
-            let mut all: Vec<Val> = (0..have).map(held).chain(now.iter_mut().map(take)).collect();
+            let mut all = vec![Val::ERASED; have];
+            self.held_by(c, &mut all);
+            all.extend(now.iter_mut().map(take));
             entry(self, &mut all)
         };
         if later.is_empty() {

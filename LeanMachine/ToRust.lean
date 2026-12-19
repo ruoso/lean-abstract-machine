@@ -634,7 +634,7 @@ def expr (env : Env) (e : Core.Expr) (rep : Rep) : Gen Env := do
     let (args, env, drops) ← operands env (xs.zip (sig.params.map .ofParam))
     result env drops (call ctx f args) sig.ret
   | .pap f xs =>
-    simple xs .own .val fun a => s!"Val::Clo(Rc::new(Clo \{ f: {f}, args: vec![{list a}] }))"
+    simple xs .own .val fun a => s!"m.pap({f}, [{list a}])"
   | .ap x ys =>
     let (args, env, drops) ← operands env ((ys.push x).map (·, .own))
     result env drops (apply rep args) rep
