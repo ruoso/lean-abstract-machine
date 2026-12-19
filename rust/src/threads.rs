@@ -443,12 +443,12 @@ impl Rt {
             (Sys::NewCell, 0) => {
                 let cell = shared.cell(None);
                 let guard = Val::Guard(Rc::new(Guard { cell: cell.clone(), shared }));
-                self.ctor(PROMISE, 0, [Val::Cell(cell), guard])
+                self.ctor2(PROMISE, 0, [Val::Cell(cell), guard])
             }
             (Sys::ResolveCell, 2) => {
                 let Val::C2(o) = &y else { return Err(Trap::notPromise) };
                 let (PROMISE, Val::Cell(cell)) = (o.head.tag(), &o.fields[0]) else { return Err(Trap::notPromise) };
-                let v = self.ctor(1, 0, [x]);
+                let v = self.ctor1(1, 0, [x]);
                 shared.finish(cell, v);
                 Val::UNIT
             }

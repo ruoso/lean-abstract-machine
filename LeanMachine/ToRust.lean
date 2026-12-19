@@ -385,7 +385,7 @@ def operands (env : Env) (xs : Array (Var × Mode)) : Gen (Array String × Env �
       env' := env'.set! x.i { l with live := false }
   return (out, env', drops)
 
-def dropAll (xs : Array Nat) : Gen Unit := xs.forM fun x => line s!"v{x}.done();"
+def dropAll (xs : Array Nat) : Gen Unit := xs.forM fun x => line s!"m.done(v{x});"
 
 def ownedIn (env : Env) (keep : Vars := 0) : Array Nat :=
   (Array.range env.size).filter fun i => env[i]!.owned && !keep.has i
@@ -453,7 +453,8 @@ def expr (env : Env) (e : Core.Expr) : Gen Env := do
       bindTo k s!"m.lits[{i}].clone()"
     | .error e => throw e
     return env.push {}
-  | .ctor tag xs scalars => simple xs .own none fun a => s!"m.ctor({tag}, {scalars}, [{list a}])"
+  | .ctor tag xs scalars => simple xs .own none fun a =>
+    if a.size ≤ 8 then s!"m.ctor{a.size}({tag}, {scalars}, [{list a}])" else s!"m.ctor_many({tag}, {scalars}, vec![{list a}])"
   | .proj i x => simple #[x] .ref none fun a => s!"m.ok(Val::field({a[0]!}, {i}))"
   | .getScalar t w o x =>
     simple #[x] .ref (some t) fun a => s!"m.ok(Val::scalar({a[0]!}, {w}, {o}, {t.bytes}))"
@@ -582,7 +583,12 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
         ((opens x.i (.bind e b) k).filter fun ps => ps.any (!·.2.2)).getD #[] else #[]
       let fields := parts.map (·.2.1)
       if !parts.isEmpty && (List.range fields.size).all (fun i => !(fields.extract 0 i).contains fields[i]!) then
-        line s!"let [{list (parts.map (s!"mut o{·.1}"))}] = m.ok(v{x.i}.open([{list (fields.map toString)}]));"
+        let outs := list (parts.map (s!"mut o{·.1}"))
+        if fields.size ≤ 8 then line s!"let [{outs}] = m.open{fields.size}(v{x.i}, [{list (fields.map toString)}]);"
+        else
+          line s!"let mut o = [const \{ Val::ERASED }; {fields.size}];"
+          line s!"m.open_some(v{x.i}, &[{list (fields.map toString)}], &mut o);"
+          line s!"let [{outs}] = o;"
         line s!"let mut v{k} = o{k};"
         return ← body ((env.set! x.i { l with live := false, opened := true }).push {}) joins b
       if l.live && l.rep.isNone && (l.borrowed || !x.move) && borrows root k b (k + 1) then
@@ -593,7 +599,7 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
     | _, _ => do body (← expr env e) joins b
   | .drop x b => do
     let some l := env[x]? | throw "unbound variable"
-    if l.owned then line s!"v{x}.done();"
+    if l.owned then line s!"m.done(v{x});"
     body (env.set! x { l with live := false }) joins b
   | .setField x i y b => do
     let ((y, env), x) := (← value env x y, x)
@@ -680,9 +686,9 @@ def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State :
     | none => if borrowed then s!", a{i}" else s!", take(a{i})"
   let numbers := sig.params.mapIdx fun i (rep, _) =>
     match rep with
-    | some t => s!"let a{i} = \{ let n = m.ok(a{i}.uint({tyName t})); take(a{i}).done(); n };\n"
+    | some t => s!"let a{i} = \{ let n = m.ok(a{i}.uint({tyName t})); m.done(take(a{i})); n };\n"
     | none => ""
-  let frees := sig.params.mapIdx fun i (_, borrowed) => if borrowed then s!"take(a{i}).done();\n" else ""
+  let frees := sig.params.mapIdx fun i (_, borrowed) => if borrowed then s!"m.done(take(a{i}));\n" else ""
   let call := s!"f{ctx.self}(m{String.join args.toList})"
   let result := match sig.ret with
     | some t => s!"Val::num({tyName t}, {call})"

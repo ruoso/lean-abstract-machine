@@ -36,6 +36,84 @@ fn no_entry(m: &mut Rt, _: &mut [Val]) -> Val {
     m.stop(Trap::unknownFn)
 }
 
+/// How many objects of each size a thread keeps to use again.
+const KEEP: usize = 1024;
+
+/// Objects that nothing refers to, with nothing in their fields. New ones are made from these, which
+/// takes less time than to give their memory back and ask for it again.
+#[derive(Default)]
+struct Empty {
+    c0: Vec<Rc<Obj<[Val; 0]>>>,
+    c1: Vec<Rc<Obj<[Val; 1]>>>,
+    c2: Vec<Rc<Obj<[Val; 2]>>>,
+    c3: Vec<Rc<Obj<[Val; 3]>>>,
+    c4: Vec<Rc<Obj<[Val; 4]>>>,
+    c5: Vec<Rc<Obj<[Val; 5]>>>,
+    c6: Vec<Rc<Obj<[Val; 6]>>>,
+    c7: Vec<Rc<Obj<[Val; 7]>>>,
+    c8: Vec<Rc<Obj<[Val; 8]>>>,
+}
+
+#[inline(always)]
+fn keep<T>(list: &mut Vec<Rc<T>>, o: Rc<T>) {
+    if list.len() < KEEP {
+        list.push(o)
+    }
+}
+
+// One function for each number of fields. If these were generic, every crate of a program would have
+// its own, and the processor would have to load them all.
+macro_rules! sizes {
+    ($($n:literal $c:ident $list:ident $ctor:ident $open:ident),*) => {
+        impl Rt {
+            $(
+            /// A new constructor.
+            #[inline(never)]
+            pub fn $ctor(&mut self, tag: u32, scalars: usize, fields: [Val; $n]) -> Val {
+                let head = self.head(tag, scalars);
+                if let Some(mut o) = self.empty.$list.pop() {
+                    if let Some(to) = Rc::get_mut(&mut o) {
+                        to.head = head;
+                        // There was nothing in the fields.
+                        std::mem::forget(std::mem::replace(&mut to.fields, fields));
+                        return Val::$c(o);
+                    }
+                }
+                Val::$c(Rc::new(Obj { head, fields }))
+            }
+            /// Like `open_some`. Mostly these are all the fields, and then there is nothing else to free.
+            #[inline(never)]
+            #[allow(unused_comparisons)]
+            pub fn $open(&mut self, v: Val, fields: [usize; $n]) -> [Val; $n] {
+                match v {
+                    Val::$c(mut o) if fields.iter().all(|i| *i < $n) => {
+                        if Rc::strong_count(&o) == 1 {
+                            if let Some(x) = Rc::get_mut(&mut o) {
+                                let out = std::array::from_fn(|k| take(&mut x.fields[fields[k]]));
+                                keep(&mut self.empty.$list, o);
+                                return out;
+                            }
+                        }
+                        let out = std::array::from_fn(|k| o.fields[fields[k]].clone());
+                        self.done(Val::$c(o));
+                        out
+                    }
+                    v => {
+                        let mut out = [const { Val::ERASED }; $n];
+                        self.open_some(v, &fields, &mut out);
+                        out
+                    }
+                }
+            }
+            )*
+        }
+    };
+}
+sizes!(
+    0 C0 c0 ctor0 open0, 1 C1 c1 ctor1 open1, 2 C2 c2 ctor2 open2, 3 C3 c3 ctor3 open3, 4 C4 c4 ctor4 open4,
+    5 C5 c5 ctor5 open5, 6 C6 c6 ctor6 open6, 7 C7 c7 ctor7 open7, 8 C8 c8 ctor8 open8
+);
+
 /// What one system thread has for itself, and where to find the rest.
 pub struct Rt {
     /// The last allocation number used.
@@ -49,6 +127,7 @@ pub struct Rt {
     pub(crate) shared: &'static Shared,
     /// Which of Lean's threads is running: 0 for the main one.
     pub(crate) current: u64,
+    empty: Empty,
 }
 
 const USAGE: &str = "usage: PROGRAM [--threads=N] [--args=IMAGE] [FILE [MODULE]]";
@@ -147,7 +226,7 @@ pub fn uint(ty: Ty, r: Res<Val>) -> Res<u64> {
 
 impl Rt {
     pub(crate) fn new(shared: &'static Shared) -> Rt {
-        Rt { ids: 0, last: 0, counted: 0, lits: &shared.lits, shared, current: 0 }
+        Rt { ids: 0, last: 0, counted: 0, lits: &shared.lits, shared, current: 0, empty: Empty::default() }
     }
     #[cold]
     #[inline(never)]
@@ -176,13 +255,87 @@ impl Rt {
         &mut self.ids
     }
 
+    /// The next allocation number is for this object.
     #[inline(always)]
-    pub fn ctor<const N: usize>(&mut self, tag: u32, scalars: usize, fields: [Val; N]) -> Val {
-        // All fields are taken, so there is nothing to free.
-        let mut fields = ManuallyDrop::new(fields);
+    fn head(&mut self, tag: u32, scalars: usize) -> Head {
         let id = self.ids();
         *id += 1;
-        Val::ctor(Head::new(tag, *id, Scalars::zeros(scalars)), N, |i| take(&mut fields[i]))
+        Head::new(tag, *id, Scalars::zeros(scalars))
+    }
+
+    /// A constructor with more fields than those below.
+    #[inline(never)]
+    pub fn ctor_many(&mut self, tag: u32, scalars: usize, fields: Vec<Val>) -> Val {
+        Val::CN(Rc::new(Obj { head: self.head(tag, scalars), fields }))
+    }
+
+    /// Forget a value.
+    #[inline(always)]
+    pub fn done(&mut self, v: Val) {
+        if v.is_flat() {
+            std::mem::forget(v)
+        } else {
+            self.free(v)
+        }
+    }
+    /// The same as dropping it, but keeps the objects that nothing refers to any more. The last field
+    /// of each is next in the loop, so a long list doesn't need a deep stack.
+    #[inline(never)]
+    fn free(&mut self, mut v: Val) {
+        macro_rules! free {
+            ($($c:ident $list:ident),*) => {
+                match v {
+                    $(Val::$c(mut o) => {
+                        // Mostly this says already that there are others, and takes less time.
+                        if Rc::strong_count(&o) > 1 {
+                            return;
+                        }
+                        let Some(x) = Rc::get_mut(&mut o) else { return };
+                        let mut next = Val::ERASED;
+                        for f in x.fields.iter_mut() {
+                            if !f.is_flat() {
+                                let before = std::mem::replace(&mut next, take(f));
+                                self.done(before)
+                            }
+                        }
+                        keep(&mut self.empty.$list, o);
+                        next
+                    })*
+                    Val::CN(o) => {
+                        if let Ok(o) = Rc::try_unwrap(o) {
+                            o.fields.into_iter().for_each(|x| self.done(x))
+                        }
+                        return;
+                    }
+                    Val::Array(xs) => {
+                        if let Ok(xs) = Rc::try_unwrap(xs) {
+                            xs.into_iter().for_each(|x| self.done(x))
+                        }
+                        return;
+                    }
+                    Val::Clo(c) => {
+                        if let Ok(c) = Rc::try_unwrap(c) {
+                            c.args.into_iter().for_each(|x| self.done(x))
+                        }
+                        return;
+                    }
+                    _ => return,
+                }
+            };
+        }
+        while !v.is_flat() {
+            v = free!(C0 c0, C1 c1, C2 c2, C3 c3, C4 c4, C5 c5, C6 c6, C7 c7, C8 c8);
+        }
+    }
+
+    /// Forget a constructor, except for the given fields, which are all different. If nothing else
+    /// refers to it, they don't have to be counted.
+    #[inline(never)]
+    pub fn open_some(&mut self, mut v: Val, fields: &[usize], out: &mut [Val]) {
+        if !v.take_fields(fields, out) {
+            self.stop(v.no_field())
+        }
+        self.done(v)
     }
 
     /// The value of a function without parameters, computed when it is first needed.
@@ -322,7 +475,7 @@ impl Rt {
         // What was there is dropped after the lock.
         let old = lock(self.slot(x)).replace(y);
         if let Some(v) = old {
-            v.done()
+            self.done(v)
         }
         Val::UNIT
     }

@@ -476,46 +476,13 @@ impl Val {
         if let Val::CN(o) = self { o.fields.get(i) } else { None }
     }
     #[cold]
-    fn no_field(&self) -> Trap {
+    pub(crate) fn no_field(&self) -> Trap {
         if matches!(self, Val::Enum(_)) || self.head().is_some() { Trap::fieldOutOfRange } else { Trap::notCtor }
     }
-    /// Forget this constructor, except for the given fields, which are all different. If nothing else
-    /// refers to it, they don't have to be counted.
-    #[inline]
-    pub fn open<const N: usize>(self, fields: [usize; N]) -> Res<[Val; N]> {
-        // Mostly these are all the fields, and then there is nothing else to free.
-        macro_rules! all {
-            ($($c:ident $n:literal),*) => {
-                match self {
-                    $(Val::$c(o) if $n == N && fields.iter().all(|i| *i < $n) => match Rc::try_unwrap(o) {
-                        Ok(o) => {
-                            let mut fs = std::mem::ManuallyDrop::new(o.fields);
-                            Ok(std::array::from_fn(|k| std::mem::take(&mut fs[fields[k]])))
-                        }
-                        Err(o) => {
-                            let out = std::array::from_fn(|k| o.fields[fields[k]].clone());
-                            Val::$c(o).done();
-                            Ok(out)
-                        }
-                    },)*
-                    v => v.open_some(fields),
-                }
-            };
-        }
-        all!(C1 1, C2 2, C3 3, C4 4, C5 5, C6 6, C7 7, C8 8)
-    }
+    /// Move the given fields out of this constructor, or copy them if something else refers to it.
+    #[cfg(feature = "threads")]
     #[inline(never)]
-    fn open_some<const N: usize>(mut self, fields: [usize; N]) -> Res<[Val; N]> {
-        let mut out = [const { Val::ERASED }; N];
-        if self.take_fields(&fields, &mut out) {
-            self.done();
-            Ok(out)
-        } else {
-            Err(self.no_field())
-        }
-    }
-    #[inline(never)]
-    fn take_fields(&mut self, fields: &[usize], out: &mut [Val]) -> bool {
+    pub(crate) fn take_fields(&mut self, fields: &[usize], out: &mut [Val]) -> bool {
         if let Some(fs) = object!(self, o => Rc::get_mut(o).map(|o| &mut o.fields[..]), None) {
             return fields.iter().zip(out).all(|(i, v)| fs.get_mut(*i).map(|f| std::mem::swap(v, f)).is_some());
         }
