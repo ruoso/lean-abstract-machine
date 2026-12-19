@@ -8,7 +8,6 @@
 use crate::prim::{self, Prim};
 use crate::val::*;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 /// A use of a binding: its number within the function times two, plus one for the last use.
 pub type Use = u32;

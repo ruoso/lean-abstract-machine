@@ -107,11 +107,52 @@ def closures (input : String) : String :=
   let f (x : Nat) : StateM Nat Nat := do modify (· + x % 3); return x + 1
   toString ((steps f (number input 3000000) 0).run 0)
 
-/-- Uses a thread, which compiled programs cannot do yet. -/
-def task (input : String) : String := toString (Task.spawn fun _ => number input 3 + 1).get
+/-- Tasks that wait for each other and for promises. Says in which order things happen, which is
+the same on all machines, but not with Lean itself. So only the result is printed. -/
+unsafe def tasksImpl (input : String) : String := unsafeBaseIO do
+  let n := number input 50
+  let late ← IO.Promise.new (α := Nat)
+  let dropped ← do
+    let p ← IO.Promise.new (α := Nat)
+    pure p.result?
+  -- Each waits for the one before it, from inside, so all are waiting at the same time.
+  let gate ← IO.Promise.new (α := Nat)
+  let mut last := gate.result!
+  let mut all := #[]
+  for i in [0:n] do
+    let before := last
+    last := Task.spawn fun _ => before.get + i
+    all := all.push last
+  let sum := (Task.spawn fun _ => all.foldl (fun s t => s + t.get) 0).map (· * 2)
+  let more := sum.bind fun s => Task.spawn fun _ => s + (Task.spawn fun _ => fibNat 12).get
+  let io ← BaseIO.mapTask (t := more) fun s => do
+    late.resolve (s + 1)
+    late.resolve 0
+    return s + late.result!.get
+  let nested ← BaseIO.bindTask io fun x => BaseIO.asTask (return x + 5)
+  gate.resolve 1
+  let none? := dropped.map (sync := true) (·.isNone)
+  return s!"{last.get} {sum.get} {more.get} {io.get} {nested.get} {late.result?.get} {none?.get}"
+
+@[implemented_by tasksImpl] opaque tasksAux (input : String) : String
+
+def tasks (input : String) : String := tasksAux input
+
+/-- A task that waits for a promise that only it can resolve. -/
+unsafe def stuckImpl (input : String) : String := unsafeBaseIO do
+  let p ← IO.Promise.new (α := Nat)
+  let t ← BaseIO.asTask do
+    let n := p.result!.get
+    p.resolve n
+    return n
+  return s!"{input}{t.get}"
+
+@[implemented_by stuckImpl] opaque stuckAux (input : String) : String
+
+def stuck (input : String) : String := stuckAux input
 
 def all : List (String × (String → String)) :=
   [("fib", fib), ("mix", mix), ("sieve", sieve), ("sort", sort), ("strings", strings),
-    ("trees", trees), ("table", table), ("closures", closures), ("task", task)]
+    ("trees", trees), ("table", table), ("closures", closures), ("tasks", tasks), ("stuck", stuck)]
 
 end LeanMachine.Bench

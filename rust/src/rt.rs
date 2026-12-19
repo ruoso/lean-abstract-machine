@@ -1,15 +1,15 @@
 //! What programs compiled to Rust need while they run. `LeanMachine/ToRust.lean` writes them.
 //!
 //! A compiled program has the same values, operations and allocation numbers as an interpreted
-//! one. It doesn't count steps. It has tasks and promises, but can't start a thread yet, or wait
-//! for a result that isn't there. A trap ends the process.
+//! one. It doesn't count steps. `threads.rs` has Lean's tasks. A trap ends the process.
 
 pub use crate::image::Sys;
 pub use crate::prim::{consume, look, look1, look2, look3, Bin, Cmp, IntOp, Prim};
 pub use crate::val::*;
+use crate::threads::{Cell, Waiter, Worker};
+use std::collections::VecDeque;
 use std::io::Write;
 use std::mem::take;
-use std::rc::Rc;
 
 /// A function as closures call it: takes its arguments out of a list of the right length.
 pub type Entry = fn(&mut Rt, &mut [Val]) -> Val;
@@ -46,51 +46,66 @@ pub struct Rt {
     consts: Vec<Option<Val>>,
     refs: Vec<Val>,
     thunks: Vec<Thunk>,
-    /// Tasks and promises, with their results if they have one.
-    cells: Vec<Option<Val>>,
+    /// The results of tasks and promises.
+    pub(crate) cells: Vec<Cell>,
+    /// What can go on, with the value that it gets, in this order.
+    pub(crate) ready: VecDeque<(Val, Waiter)>,
+    /// System threads that have nothing to do.
+    pub(crate) idle: Vec<Worker>,
+    /// Which of Lean's threads is running: 0 for the main one.
+    pub(crate) current: u64,
+    /// The result of the program, kept while other threads finish.
+    pub(crate) result: Option<Val>,
     initialized: bool,
     out: std::io::BufWriter<std::io::Stdout>,
 }
 
-/// Run a program of `n` functions, starting with `start`, on the contents of the file named on the
-/// command line. The literals of all parts are numbered in order.
+const USAGE: &str = "usage: PROGRAM [--args=IMAGE] [FILE [MODULE]]";
+
+/// Run a program of `n` functions, starting with `start`. The literals of all parts are numbered in
+/// order. The image on the command line has no code, only arguments.
 pub fn main_(n: usize, parts: &'static [&'static Part], start: Entry) -> ! {
     crate::with_stack(move || {
-        let input = match std::env::args().nth(1).map(std::fs::read_to_string) {
-            Some(Ok(s)) => s,
-            Some(Err(e)) => {
+        let (mut args, ids) = match arguments() {
+            Ok(x) => x,
+            Err(e) => {
                 eprintln!("{e}");
                 return 2;
             }
-            None => String::new(),
         };
-        let mut fns: Vec<(u32, Entry)> = vec![(0, no_entry); n];
-        let mut lits = vec![];
+        let mut m = Rt::empty();
+        m.ids = ids;
+        m.consts = vec![None; n];
+        m.fns = vec![(0, no_entry); n];
+        m.out = std::io::BufWriter::with_capacity(1 << 16, std::io::stdout());
         for p in parts {
             for &(i, arity, f) in p.fns {
-                fns[i as usize] = (arity, f);
+                m.fns[i as usize] = (arity, f);
             }
-            lits.extend(p.lits.iter().map(|l| match l {
+            m.lits.extend(p.lits.iter().map(|l| match l {
                 Lit::Str(s) => Val::str(s.to_string()),
                 Lit::Nat(n) => Val::big_nat(n.to_vec()),
             }));
         }
-        let mut m = Rt {
-            ids: 0,
-            lits,
-            fns,
-            consts: vec![None; n],
-            refs: vec![],
-            thunks: vec![],
-            cells: vec![],
-            initialized: false,
-            out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()),
-        };
-        let v = start(&mut m, &mut [Val::str(input)]);
-        let _ = m.out.flush();
-        eprintln!("finished, {} allocations", m.ids);
-        (v.branch() != Ok(0)) as i32
+        let v = start(&mut m, &mut args);
+        m.result = Some(v);
+        m.go_on()
     })
+}
+
+fn arguments() -> Result<(Vec<Val>, u64), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (options, names): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.starts_with("--"));
+    let input = crate::input(&names)?.ok_or(USAGE)?;
+    match options[..] {
+        [] => Ok((vec![Val::str(input)], 0)),
+        [a] => {
+            let path = a.strip_prefix("--args=").ok_or(USAGE)?;
+            let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            crate::arguments(&crate::image::Reader::new(&bytes).image()?, input)
+        }
+        _ => Err(USAGE.into()),
+    }
 }
 
 /// A number as an operand, which doesn't have to be freed.
@@ -109,6 +124,30 @@ pub fn uint(ty: Ty, r: Res<Val>) -> Res<u64> {
 }
 
 impl Rt {
+    /// Without a program. This takes the place of the real one while another thread has that.
+    pub(crate) fn empty() -> Rt {
+        Rt {
+            ids: 0,
+            lits: vec![],
+            fns: vec![],
+            consts: vec![],
+            refs: vec![],
+            thunks: vec![],
+            cells: vec![],
+            ready: VecDeque::new(),
+            idle: vec![],
+            current: 0,
+            result: None,
+            initialized: false,
+            out: std::io::BufWriter::with_capacity(0, std::io::stdout()),
+        }
+    }
+    /// The end of the program, with its result.
+    pub(crate) fn exit(&mut self, v: Val) -> ! {
+        let _ = self.out.flush();
+        eprintln!("finished, {} allocations", self.ids);
+        std::process::exit((v.branch() != Ok(0)) as i32)
+    }
     #[cold]
     #[inline(never)]
     pub fn stop(&mut self, t: Trap) -> ! {
@@ -204,25 +243,6 @@ impl Rt {
         v
     }
 
-    /// The result of a task or promise.
-    pub fn wait(&mut self, x: Val) -> Val {
-        match self.cell(&x) {
-            Ok(Some(v)) => v.clone(),
-            Ok(None) => self.missing("waiting in compiled code"),
-            Err(t) => self.stop(t),
-        }
-    }
-    fn cell(&mut self, x: &Val) -> Res<&mut Option<Val>> {
-        match x {
-            Val::Cell(i) => self.cells.get_mut(*i as usize).ok_or(Trap::danglingRef),
-            _ => Err(Trap::notRef),
-        }
-    }
-    fn new_cell(&mut self, v: Option<Val>) -> Val {
-        self.cells.push(v);
-        Val::Cell(self.cells.len() as u64 - 1)
-    }
-
     fn slot(&mut self, x: &Val) -> Res<&mut Val> {
         match x {
             Val::Ref(i) => self.refs.get_mut(*i as usize).ok_or(Trap::danglingRef),
@@ -273,26 +293,8 @@ impl Rt {
                 self.initialized = true;
                 Val::UNIT
             }
-            (Sys::ThreadPure, 1) => self.new_cell(Some(x)),
-            (Sys::ThreadState, 1) => Val::num(Ty::U8, if self.cell(&x)?.is_some() { 2 } else { 0 }),
-            (Sys::NewCell, 0) => {
-                let c = self.new_cell(None);
-                self.ctor(PROMISE, 0, [c])
-            }
-            (Sys::ResolveCell, 2) => {
-                let c = match &y {
-                    Val::C1(o) if o.head.tag() == PROMISE => &o.fields[0],
-                    _ => return Err(Trap::notPromise),
-                };
-                let v = self.ctor(1, 0, [x]);
-                let c = self.cell(c)?;
-                if c.is_none() {
-                    *c = Some(v);
-                }
-                Val::UNIT
-            }
             (Sys::MkCtor, 3) => Val::make(&x, &y, &z, &mut self.ids)?,
-            _ => return Err(Trap::missing(Rc::from(format!("{op:?} in compiled code")))),
+            _ => return self.thread_op(op, n, [x, y]),
         })
     }
 }

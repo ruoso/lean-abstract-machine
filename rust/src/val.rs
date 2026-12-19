@@ -1,7 +1,14 @@
 //! Values, as in `LeanMachine/Value.lean`. Every reader checks what it is given.
 
 use crate::big::{self, Big};
-use std::rc::Rc;
+
+/// Compiled programs run each of Lean's threads on one of the system's, though only one at a time.
+/// Values move between them, so their reference counts have to be atomic. The interpreter doesn't
+/// need that, and is faster without.
+#[cfg(not(feature = "threads"))]
+pub use std::rc::{Rc, Weak};
+#[cfg(feature = "threads")]
+pub use std::sync::{Arc as Rc, Weak};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ty {

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+# For compiled programs: see `Rc` in src/val.rs.
+threads = []
+
 [profile.release]
 opt-level = 3
 lto = "fat"

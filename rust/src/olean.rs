@@ -3,7 +3,6 @@
 
 use crate::big;
 use crate::val::*;
-use std::rc::Rc;
 
 pub struct Region {
     base: u64,

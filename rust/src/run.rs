@@ -11,7 +11,6 @@ use crate::val::*;
 use std::collections::{HashSet, VecDeque};
 use std::io::Write;
 use std::mem::take;
-use std::rc::Rc;
 
 pub enum Frame {
     /// Bind the returned value and continue.

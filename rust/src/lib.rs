@@ -6,13 +6,47 @@ pub mod big;
 pub mod image;
 pub mod olean;
 pub mod prim;
+#[cfg(feature = "threads")]
 pub mod rt;
+#[cfg(feature = "threads")]
+mod threads;
 pub mod run;
 pub mod val;
+
+use val::Val;
 
 /// Enough for the recursion that frees a list of tens of millions of elements. Only what is
 /// used takes memory.
 const STACK: usize = 4 << 30;
+
+/// The arguments that a program gets: the text `input`, and what the image has, if anything. Also
+/// the last allocation number in them.
+pub fn arguments(image: &image::Image, input: String) -> Result<(Vec<Val>, u64), String> {
+    let mut ids = 0;
+    let files = olean::files(&image.files, &mut ids)?;
+    let mut args = vec![Val::str(input)];
+    let mut reader = image::Reader::new(&image.args);
+    reader.ids = ids;
+    let n = reader.u64()?;
+    if !files.is_empty() || n > 0 {
+        args.push(Val::array(files));
+    }
+    for _ in 0..n {
+        args.push(reader.val()?);
+    }
+    Ok((args, ids + image.ids))
+}
+
+/// The text for a program to work on: a file, after a line with the name of its module if given.
+pub fn input(names: &[&String]) -> Result<Option<String>, String> {
+    let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
+    Ok(match names {
+        [] => Some(String::new()),
+        [f] => Some(read(f)?),
+        [f, m] => Some(format!("{m}\n{}", read(f)?)),
+        _ => None,
+    })
+}
 
 /// How glibc should allocate. By default, a thread other than the first gets a heap that grows by
 /// one page at a time, with a system call for each.

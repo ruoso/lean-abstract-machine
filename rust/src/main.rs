@@ -8,7 +8,7 @@
 use lean_machine::image::{self, Reader};
 use lean_machine::run::{Cell, Machine, Stop};
 use lean_machine::val::{Trap, Val};
-use lean_machine::{olean, prim, with_stack};
+use lean_machine::{arguments, input, prim, with_stack};
 use std::time::Instant;
 
 const USAGE: &str = "usage: lean-machine IMAGE [FILE [MODULE]] [--trace] [--at=N]
@@ -42,12 +42,8 @@ fn command(args: &[String]) -> Result<i32, String> {
     }
     stops.sort();
     let names: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
-    let (path, input) = match names[..] {
-        [p] => (p, String::new()),
-        [p, f] => (p, text(read(f)?)?),
-        [p, f, m] => (p, format!("{m}\n{}", text(read(f)?)?)),
-        _ => return Err(USAGE.into()),
-    };
+    let (path, rest) = names.split_first().ok_or(USAGE)?;
+    let input = input(rest)?.ok_or(USAGE)?;
 
     let t = Instant::now();
     let bytes = read(path)?;
@@ -55,20 +51,7 @@ fn command(args: &[String]) -> Result<i32, String> {
     let prog = std::mem::take(&mut image.program);
     eprintln!("{} functions, {} instructions in {} ms", prog.fns.len(), prog.code.len(), t.elapsed().as_millis());
     let t = Instant::now();
-    let mut ids = 0;
-    let files = olean::files(&image.files, &mut ids)?;
-    let mut args = vec![Val::str(input)];
-    let mut reader = Reader::new(&image.args);
-    reader.ids = ids;
-    let n = reader.u64()?;
-    if !files.is_empty() || n > 0 {
-        args.push(Val::array(files));
-    }
-    for _ in 0..n {
-        args.push(reader.val()?);
-    }
-    drop(reader);
-    ids += image.ids;
+    let (args, ids) = arguments(&image, input)?;
     eprintln!("{ids} objects loaded in {} ms", t.elapsed().as_millis());
 
     let t = Instant::now();
@@ -116,10 +99,6 @@ fn command(args: &[String]) -> Result<i32, String> {
         }
         Stop::Limit => Err("too many steps".into()),
     }
-}
-
-fn text(b: Vec<u8>) -> Result<String, String> {
-    String::from_utf8(b).map_err(|e| e.to_string())
 }
 
 /// Whether two results are the same, including their allocation numbers.

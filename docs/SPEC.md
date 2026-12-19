@@ -199,9 +199,11 @@ It differs from the machine in these ways:
 - Steps aren't counted, so a limit on them needs something else, such as counting calls.
 - Fixed-width numbers are checked when they are passed to a function. So a value of the wrong type can trap earlier.
 - A chain of calls at the end of functions may use stack, unless a function calls itself.
-- Starting a thread is a trap, and so is waiting for a result that isn't there yet. Suspending a thread needs a way to leave compiled code and come back to it. Finished tasks, and promises that nobody waits for, work.
+- Compiled code can't leave a function in the middle and come back to it, so each of Lean's threads runs on one of the system's. Only one runs at a time: the one that owns the state of the machine. When it has to wait or is finished, it passes that state to the next through a channel. So there are no races, and the order is the interpreter's. Rust checks that nothing is shared without it, which needs atomic reference counts. Those cost up to 30% in a small program, and mostly under 10%.
 
-A large program becomes many crates, because Rust compiles one crate mostly on one processor, and all of it in memory. Crates can't refer to each other in circles, so functions that call each other stay together: in all of Lean, 70 at most. `tests/compiler.sh` translates the whole compiler, builds it, and runs Lean's initialization.
+A large program becomes many crates, because Rust compiles one crate mostly on one processor, and all of it in memory. Crates can't refer to each other in circles, so functions that call each other stay together: in all of Lean, 70 at most. `tests/compiler.sh` translates the whole compiler, builds it, and compiles files with it.
+
+The translated compiler has all of Lean's functions, so that it can compile any file. Its table of functions to call has only those that the file imports, because a file can declare the names of other modules itself.
 
 ### Code compiled during the run
 

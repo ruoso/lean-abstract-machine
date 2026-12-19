@@ -1,26 +1,54 @@
 #!/bin/bash
-# Translates all of Lean's compiler to Rust, builds it, and runs Lean's initialization, which
-# must print the same and allocate as much as on the machine. Takes about ten minutes with 16
-# threads, 9 GB of memory and 2 GB of disk space in rust/target. JOBS sets how many to use.
+# Translates all of Lean's compiler to Rust, builds it, and compiles files with it. It must write
+# the same as the machine, which tests/run.sh compares with Lean, and allocate as much.
+# The build takes 15 minutes with 16 threads, 11 GB of memory, and 4 GB of disk space in rust/target.
+# BUILD_JOBS sets how many crates to build at a time, and JOBS how many files to compile.
 set -u
 cd "$(dirname "$0")/.."
 lake build leanmachine LeanMachine || exit 1
-(cd rust && cargo build --release -j "${JOBS:-$(nproc)}") || exit 1
+(cd rust && cargo build --release -j "${BUILD_JOBS:-$(nproc)}") || exit 1
 exe=.lake/build/bin/leanmachine
+rust=rust/target/release/lean-machine
 dir=$PWD/rust/target/compiler
+compiled=$dir/target/release/program
+prelude="$(lake env lean --print-prefix)/src/lean/Init/Prelude.lean"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 mkdir -p "$dir"
-lean() { (ulimit -s unlimited; "$exe" "$@") 2> "$out/err" || { cat "$out/err"; exit 1; }; }
-lean hello --rust="$dir"
+lean() { (ulimit -s unlimited; "$exe" "$@"); }
+
+lean compile tests/Imports.lean Imports --rust="$dir" 2> "$out/err" || { cat "$out/err"; exit 1; }
 grep -E "crates|written" "$out/err"
-lean hello --image="$out/hello.img"
 start=$SECONDS
-(cd "$dir" && cargo build --release --offline -q -j "${JOBS:-$(nproc)}") || { echo "FAILED: build"; exit 1; }
-echo "built in $((SECONDS - start)) s, $(du -h "$dir/target/release/program" | cut -f1)"
-"$dir/target/release/program" > "$out/compiled" 2> "$out/compiled.err" || { echo "FAILED:"; tail -3 "$out/compiled.err"; exit 1; }
-rust/target/release/lean-machine "$out/hello.img" > "$out/interpreted" 2> "$out/interpreted.err" || exit 1
-cmp "$out/compiled" "$out/interpreted" || { echo "FAILED: prints something else"; exit 1; }
-a=$(tail -1 "$out/compiled.err"); b=$(tail -1 "$out/interpreted.err")
-[ "$a" = "$b" ] || { echo "FAILED: $a, but on the machine: $b"; exit 1; }
-echo "ok: the same, $a"
+(cd "$dir" && cargo build --release --offline -q -j "${BUILD_JOBS:-$(nproc)}") || { echo "FAILED: build"; exit 1; }
+echo "built in $((SECONDS - start)) s, $(du -h "$compiled" | cut -f1)"
+
+"$(lake env lean --print-prefix)/bin/lean" -o "$out/Lib.olean" tests/Lib.lean || exit 1
+export LEAN_PATH="$out"
+
+try() { # FILE MODULE EXITCODE
+  local n=$2 a b code
+  bad() { echo "FAILED: $n: $1"; return 1; }
+  lean compile "$1" "$2" --args="$out/$n.args" 2> "$out/$n.err" || { bad "no arguments"; cat "$out/$n.err"; return 1; }
+  timeout 1800 "$compiled" --args="$out/$n.args" "$1" "$2" > "$out/$n.compiled" 2> "$out/$n.compiled.err"; code=$?
+  [ $code = "$3" ] || { bad "exit code $code"; tail -3 "$out/$n.compiled.err"; return 1; }
+  lean compile "$1" "$2" --image="$out/$n.img" 2> "$out/$n.err" || { bad "no image"; return 1; }
+  timeout 1800 "$rust" "$out/$n.img" "$1" "$2" > "$out/$n.machine" 2> "$out/$n.machine.err"; code=$?
+  rm "$out/$n.img"
+  [ $code = "$3" ] || { bad "exit code $code on the machine"; return 1; }
+  [ -s "$out/$n.machine" ] && cmp "$out/$n.machine" "$out/$n.compiled" || { bad "writes something else"; return 1; }
+  a=$(tail -1 "$out/$n.compiled.err"); b=$(tail -1 "$out/$n.machine.err")
+  [ "$a" = "$b" ] || { bad "$a, but on the machine: $b"; return 1; }
+  echo "ok: $n: the same compiled, $(wc -l < "$out/$n.compiled") lines, $a"
+}
+run() {
+  while [ "$(jobs -rp | wc -l)" -ge "${JOBS:-3}" ]; do wait -n; done
+  { try "$@" || echo "$*" >> "$out/failures"; } &
+}
+run "$prelude" Init.Prelude 0
+run tests/Imports.lean Imports 0
+run tests/UsesLib.lean UsesLib 0
+run tests/Wrong.lean Wrong 1
+run tests/Wrong2.lean Wrong2 1
+wait
+test ! -e "$out/failures"

@@ -405,8 +405,7 @@ def expr (env : Env) (e : Core.Expr) : Gen Env := do
       line s!"let mut v{k} = m.ok(v{k}.uint({tyName t}));"
       return env.set! k { rep := some t }
   | .force x => simple #[x] .own none fun a => s!"m.force({a[0]!})"
-  -- There are no threads yet, so this is the main one.
-  | .thread => bindTo k "0u64"; return env.push { rep := some .u64 }
+  | .thread => bindTo k "m.thread()"; return env.push { rep := some .u64 }
   | .wait x => simple #[x] .own none fun a => s!"m.wait({a[0]!})"
   | .spawn _ | .newPromise | .resolve .. | .await _ | .memo _ => throw "machine tasks in compiled code"
 
@@ -549,7 +548,6 @@ def header : String := "// Written by LeanMachine/ToRust.lean.
 #![allow(unused, unreachable_code, non_snake_case)]
 use lean_machine::rt::*;
 use std::mem::take;
-use std::rc::Rc;
 
 "
 
@@ -724,14 +722,14 @@ def Plan.path (p : Plan) : Nat := Id.run do
   return ends.foldl max 0
 
 /-- Writes a program as a Cargo package, with one more package for each crate of the plan. `runtime`
-is the path of the runtime's package. -/
+is the path of the runtime's package. Closures of the functions in `table` are part of the input. -/
 def writeCrates (dir : System.FilePath) (runtime : String) (prog : Program) (names : Array Name)
-    (decl? : Name → Option Lean.IR.Decl) (start : FnId) (p : Plan) : IO Unit := do
+    (decl? : Name → Option Lean.IR.Decl) (start : FnId) (table : Array FnId) (p : Plan) : IO Unit := do
   let sigs := signatures prog names decl?
-  let closures := prog.foldl (fun s f => closed f.body s) {start}
+  let closures := prog.foldl (fun s f => closed f.body s) (.ofArray (table.push start))
   let manifest (name : String) (uses : Array Nat) (up : String) : String :=
     s!"[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n" ++
-    s!"lean-machine = \{ path = \"{runtime}\" }\n" ++
+    s!"lean-machine = \{ path = \"{runtime}\", features = [\"threads\"] }\n" ++
     String.join (uses.toList.map fun k => s!"c{k} = \{ path = \"{up}c{k}\" }\n")
   let mut lits := 0
   for fs in p.crates, k in [0:p.crates.size] do

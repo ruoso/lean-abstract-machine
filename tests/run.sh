@@ -42,7 +42,7 @@ name = "gen"
 version = "0.1.0"
 edition = "2021"
 [dependencies]
-lean-machine = { path = "$PWD/rust" }
+lean-machine = { path = "$PWD/rust", features = ["threads"] }
 [profile.release]
 panic = "abort"
 T
@@ -55,18 +55,19 @@ T
     { bad "translated programs do not build"; return 1; }
   local failed=0
   for n in "${names[@]}"; do
+    if [ "$n" = stuck ]; then
+      # Lean itself would wait for ever.
+      timeout 60 "$rust" "$out/$n.img" "$out/$n.in" > /dev/null 2> "$out/$n.rust.err"; local code=$?
+      timeout 60 "$out/gen/target/release/$n" "$out/$n.in" > "$out/$n.compiled" 2> "$out/$n.compiled.err"
+      [ $? = 1 ] && [ $code = 1 ] && [ ! -s "$out/$n.compiled" ] && grep -q '^trap after .*deadlock' "$out/$n.rust.err" &&
+        grep -q '^trap: deadlock' "$out/$n.compiled.err" && ok "$n: trapped, also compiled" || { bad "$n: no deadlock"; failed=1; }
+      continue
+    fi
     "$exe" "$n" "$out/$n.in" --native > "$out/$n.native" 2>/dev/null
     machine "$n" "$out/$n.in" > "$out/$n.machine" 2> "$out/$n.err" || { bad "$n: the machine fails"; failed=1; }
     "$rust" "$out/$n.img" "$out/$n.in" > "$out/$n.rust" 2> "$out/$n.rust.err" || { bad "$n: Rust fails"; failed=1; }
     "$out/gen/target/release/$n" "$out/$n.in" > "$out/$n.compiled" 2> "$out/$n.compiled.err"
-    local code=$?
     cmp "$out/$n.native" "$out/$n.machine" && cmp "$out/$n.native" "$out/$n.rust" || { bad "$n: the machines differ from Lean"; failed=1; }
-    if [ "$n" = task ]; then
-      # It has to stop, and not go on with something else.
-      [ $code = 1 ] && [ ! -s "$out/$n.compiled" ] && grep -q 'trap: missing.*in compiled code' "$out/$n.compiled.err" &&
-        ok "$n: refused in compiled code" || { bad "$n: not refused"; failed=1; }
-      continue
-    fi
     cmp "$out/$n.native" "$out/$n.compiled" || { bad "$n: compiled code differs"; tail -1 "$out/$n.compiled.err"; failed=1; continue; }
     [ "$(tail -1 "$out/$n.rust.err")" = "$(tail -1 "$out/$n.compiled.err")" ] || { bad "$n: other allocations"; failed=1; continue; }
     ok "$n: the same compiled, $(cat "$out/$n.compiled"), $(tail -1 "$out/$n.compiled.err")"
@@ -126,7 +127,7 @@ run() {
   while [ "$(jobs -rp | wc -l)" -ge "${JOBS:-3}" ]; do wait -n; done
   { "$@" || echo "$*" >> "$out/failures"; } &
 }
-run translated fib=20 mix=20000 sieve=20000 sort=3000 strings=20000 trees=8 table=5000 closures=3000 task=5
+run translated fib=20 mix=20000 sieve=20000 sort=3000 strings=20000 trees=8 table=5000 closures=3000 tasks=50 stuck=0
 run compare prelude "$prelude" Init.Prelude
 run compare terms "$out/Terms.lean" Terms
 run compare imports tests/Imports.lean Imports Init

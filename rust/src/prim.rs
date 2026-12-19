@@ -4,7 +4,6 @@
 use crate::big;
 use crate::val::*;
 use std::cmp::Ordering;
-use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Bin {

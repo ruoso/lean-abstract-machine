@@ -19,8 +19,11 @@ after a line with the name `MODULE` if there is one.
   file that imports these modules.
 * `--image=PATH` writes the program to a file instead of running it, for the implementation in
   `rust`. `FILE` then only says what to import.
-* `--rust=PATH` writes a Rust program instead. This works for the functions in `LeanMachine.Bench`,
-  which are `MAIN` too.
+* `--rust=PATH` writes a Rust program instead, for the functions in `LeanMachine.Bench`, which are
+  `MAIN` too.
+* For other programs, `--rust=DIR` writes a Rust package, and `--args=PATH` what it needs besides a
+  file to compile: which files to import, and a table of functions. `--size=N` sets how large its
+  crates are.
 * `leanmachine prims PATH` writes the results of many primitive operations, for the same purpose.
 * `leanmachine missing` lists the functions that cannot be translated.
 -/
@@ -161,7 +164,12 @@ unsafe def main (args : List String) : IO UInt32 := do
     | "missing" => `hello
     | "compile" => `compileWith
     | s => s.toName
-  let inProgram := modules.filter fun m => [`Init, `Std, `Lean].contains m.getRoot
+  let isLean : Name → Bool := fun m => [`Init, `Std, `Lean].contains m.getRoot
+  let inProgram := modules.filter isLean
+  let args? := options.findSome? fun a => (a.dropPrefix? "--args=").map (·.toString)
+  -- A program in Rust takes long to build, so it has what any file can import.
+  let forAll := compiling && (rust?.isSome || args?.isSome)
+  if forAll && image?.isSome then throw (.userError "--image is for another program than --rust and --args")
   let built ← if bench?.isSome then
       let (built, src) := Load.buildPure env (`LeanMachine.Bench ++ mainName.toName)
       if let some path := rust? then
@@ -170,9 +178,7 @@ unsafe def main (args : List String) : IO UInt32 := do
       pure built
     else
       pure <| Load.build env (`LeanMachine.Compile ++ main) `LeanMachine.Support
-        (args := if compiling then 3 else 1) (table := Load.codeOf env inProgram ++
-          -- A program in Rust has the compiler too, to see how that goes.
-          if rust?.isSome then #[`LeanMachine.Compile.compileWith] else #[])
+        (args := if compiling then 3 else 1) (table := Load.codeOf env (if forAll then env.header.moduleNames.filter isLean else inProgram))
   if let (some path, true) := (rust?, bench?.isNone) then
     let modules := Load.modulesOf env
     let size := (options.findSome? fun a => (a.dropPrefix? "--size=").bind (·.toNat?)).getD 30000
@@ -182,9 +188,14 @@ unsafe def main (args : List String) : IO UInt32 := do
     let t1 ← IO.monoMsNow
     IO.eprintln s!"planned in {t1 - t0} ms"
     ToRust.writeCrates path ((← IO.FS.realPath "rust").toString) built.program built.names
-      (Load.sourceOf env).decl? built.start plan
+      (Load.sourceOf env).decl? built.start (built.table.map (·.2.2)) plan
     IO.eprintln s!"written in {(← IO.monoMsNow) - t1} ms"
-  if rust?.isSome && image?.isNone then return 0
+  if let some path := args? then
+    -- Only what the file imports: it can declare the names of other modules itself.
+    let entries : Std.HashMap Name (Nat × FnId) := built.table.foldl (fun s (n, e) => s.insert n e) {}
+    let (table, ids) := Load.tableVal ((Load.codeOf env inProgram).filterMap fun n => (entries[n]?).map (n, ·)) 0
+    IO.FS.writeBinFile path (Image.image #[] #[] built.start (← Olean.paths modules) #[table] ids)
+  if (rust?.isSome || args?.isSome) && image?.isNone then return 0
   let prog := built.program
   IO.eprintln s!"{prog.size} functions, {built.missing.size} untranslated"
   if mainName == "missing" then
