@@ -143,4 +143,17 @@ def files (modules : Array Name) (ids : Nat) : IO (Array Val × Nat) := do
           out := out.push (.ctor 0 #[.str (modToFilePath "lib" m ext).toString, .nat r.size, r.root])
   return (out, ids)
 
+/-- The same files, unread: for each group where they are, and what the program calls them. -/
+def paths (modules : Array Name) : IO (Array (Array (System.FilePath × String))) := do
+  let mut out := #[]
+  for m in modules do
+    let path ← findOLean m
+    for group in groups do
+      let mut files := #[]
+      for ext in group do
+        let f := path.withExtension ext
+        if ← f.pathExists then files := files.push (f, (modToFilePath "lib" m ext).toString)
+      out := out.push files
+  return out
+
 end LeanMachine.Olean

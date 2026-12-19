@@ -1,10 +1,13 @@
 #!/bin/bash
-# Runs the Lean compiler on the machine, and compares it with Lean itself.
+# Runs the Lean compiler on the machine, and compares it with Lean itself. Runs the same
+# programs on the machine written in Rust, which must do the same in as many steps.
 # Takes a few minutes. Up to three runs at a time, of up to 3 GB of memory each.
 set -u
 cd "$(dirname "$0")/.."
 lake build leanmachine LeanMachine || exit 1
+(cd rust && cargo build --release -j "$(nproc)") || exit 1
 exe=.lake/build/bin/leanmachine
+rust=rust/target/release/lean-machine
 prelude="$(lake env lean --print-prefix)/src/lean/Init/Prelude.lean"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
@@ -14,6 +17,19 @@ bad() { echo "FAILED: $1"; failed=1; }
 
 # A run on the machine. The stack is unlimited because reading deep terms recurses.
 machine() { (ulimit -s unlimited -v "${LIMIT_KB:-12000000}"; timeout 1800 "$exe" "$@"); }
+
+# The Rust machine must print the same as the one in Lean, and end in the same way after the
+# same number of steps.
+same() { # NAME PROGRAM [FILE MODULE]: the run in Lean wrote NAME.machine and NAME.err
+  "$exe" "${@:2}" --image="$out/$1.img" 2> "$out/$1.img.err" || { bad "$1: no image"; return 1; }
+  ${KEEP:+cp "$out/$1.img" "$KEEP"}; timeout 1800 "$rust" "$out/$1.img" "${@:3}" > "$out/$1.rust" 2> "$out/$1.rust.err"
+  rm "$out/$1.img"
+  cmp "$out/$1.machine" "$out/$1.rust" || { bad "$1: Rust prints something else"; return 1; }
+  local a b
+  a=$(grep -oE '(finished|trap) after [0-9]+ steps' "$out/$1.err"); b=$(grep -oE '(finished|trap) after [0-9]+ steps' "$out/$1.rust.err")
+  test -n "$a" && test "$a" = "$b" || { bad "$1: $a, but in Rust: $(tail -1 "$out/$1.rust.err")"; return 1; }
+  ok "$1: the same in Rust, $(tail -1 "$out/$1.rust.err")"
+}
 
 # Both compilers must write the same bytes, and Lean's kernel must accept them.
 compare() { # NAME FILE MODULE [IMPORTS...]
@@ -25,6 +41,7 @@ compare() { # NAME FILE MODULE [IMPORTS...]
   ok "$1: same result as Lean, $(wc -l < "$out/$1.machine") lines, $(tail -1 "$out/$1.err")"
   "$exe" check "$out/$1.machine" "${@:4}" > "$out/$1.check" 2>&1 || { bad "$1: rejected"; cat "$out/$1.check"; return 1; }
   ok "$1: $(cat "$out/$1.check")"
+  same "$1" compile "$2" "$3"
 }
 
 rejected() { # FILE MODULE POSITION: the compiler must report the error there, as Lean does.
@@ -33,16 +50,19 @@ rejected() { # FILE MODULE POSITION: the compiler must report the error there, a
   grep -q "$2.lean:$3: error" "$out/$2.machine" || { bad "$2: no error message"; cat "$out/$2.err"; return 1; }
   cmp "$out/$2.native" "$out/$2.machine" || { bad "$2: other messages than Lean"; return 1; }
   ok "$2: the error is reported, as Lean does"
+  same "$2" compile "$1" "$2"
 }
 
 prints() { # PROGRAM OUTPUT
-  local got; got=$(machine "$1" 2> "$out/$1.err")
+  local got; machine "$1" > "$out/$1.machine" 2> "$out/$1.err"; got=$(cat "$out/$1.machine")
   [ "$got" = "$2" ] && ok "$1: $got" || { bad "$1: printed '$got'"; cat "$out/$1.err"; return 1; }
+  same "$1" "$1"
 }
 
 deadlocks() { # A real deadlock must not be taken for a dropped promise.
-  if machine deadlock > "$out/deadlock" 2> "$out/deadlock.err"; then bad "deadlock: finished"; return 1; fi
+  if machine deadlock > "$out/deadlock.machine" 2> "$out/deadlock.err"; then bad "deadlock: finished"; return 1; fi
   grep -q 'trap .*deadlock' "$out/deadlock.err" && ok "deadlock: trapped" || { bad "deadlock: no trap"; return 1; }
+  same deadlock deadlock
 }
 
 # The first part of the prelude, up to an empty line after the order of numbers.
@@ -53,6 +73,10 @@ n=$(awk 'seen && /^$/ {print NR; exit} /^instance Nat.decLe /{seen=1}' "$prelude
 lean="$(lake env lean --print-prefix)/bin/lean"
 "$lean" -o "$out/Lib.olean" tests/Lib.lean || exit 1
 export LEAN_PATH="$out"
+
+# Each operation on its own, on many arguments.
+"$exe" prims "$out/prims" > /dev/null && prims=$("$rust" --prims "$out/prims") && ok "operations: $prims" ||
+  bad "operations: $prims"
 
 # Each job runs in a process of its own, so failures are collected in a file.
 run() {

@@ -1,6 +1,7 @@
 import LeanMachine.Load
 import LeanMachine.Check
 import LeanMachine.Olean
+import LeanMachine.Image
 
 /-!
 # The runner
@@ -14,6 +15,9 @@ after a line with the name `MODULE` if there is one.
 * `--at=N` says where it is after `N` steps, for any number of such options.
 * `leanmachine check FILE [MODULE...]` has Lean's kernel check what `compile` wrote for a
   file that imports these modules.
+* `--image=PATH` writes the program to a file instead of running it, for the implementation in
+  `rust`. `FILE` then only says what to import.
+* `leanmachine prims PATH` writes the results of many primitive operations, for the same purpose.
 * `leanmachine missing` lists the functions that cannot be translated.
 -/
 
@@ -110,16 +114,23 @@ unsafe def main (args : List String) : IO UInt32 := do
   let debug := args.contains "--trace"
   let native := args.contains "--native"
   let stops := args.filterMap fun a => (a.dropPrefix? "--at=").bind (·.toNat?)
+  let image? := args.findSome? fun a => (a.dropPrefix? "--image=").map (·.toString)
   let args := args.filter (!·.startsWith "--")
   let mainName :: rest := args | throw (.userError "usage: leanmachine MAIN [FILE [MODULE]]")
   let input ← match rest with
-    | [f] => IO.FS.readFile f
+    | [f] => if mainName == "prims" then pure "" else IO.FS.readFile f
     | f :: m :: _ => if mainName == "check" then IO.FS.readFile f else pure (m ++ "\n" ++ (← IO.FS.readFile f))
     | [] => pure ""
   if mainName == "check" then
     initSearchPath (← findSysroot)
     let s ← Check.check input (rest.drop 1 |>.map (·.toName)).toArray
     IO.println s!"{s.checked} declarations checked, {s.skipped} unsafe or partial ones skipped, axioms: {s.axioms}"
+    return 0
+  if mainName == "prims" then
+    let some path := rest.head? | throw (.userError "usage: leanmachine prims PATH")
+    let (bytes, n) := Image.primCases ()
+    IO.FS.writeBinFile path bytes
+    IO.println s!"{n} cases"
     return 0
   initSearchPath (← findSysroot) [".lake/build/lib/lean"]
   let t0 ← IO.monoMsNow
@@ -149,6 +160,11 @@ unsafe def main (args : List String) : IO UInt32 := do
     return 0
   let t1 ← IO.monoMsNow
   IO.eprintln s!"built in {t1 - t0} ms"
+  if let some path := image? then
+    let (table, ids) := Load.tableVal built.table 0
+    IO.FS.writeBinFile path <|
+      Image.image prog built.names built.start (← Olean.paths modules) (if compiling then #[table] else #[]) ids
+    return 0
   let (files, ids) ← Olean.files modules 0
   let (table, ids) := Load.tableVal built.table ids
   let t2 ← IO.monoMsNow

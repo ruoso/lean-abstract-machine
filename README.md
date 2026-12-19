@@ -49,6 +49,7 @@ The [specification](docs/SPEC.md) is a draft. The translation from Lean's compil
 | [`Check.lean`](LeanMachine/Check.lean) | Has Lean's kernel check an export, outside the machine |
 | [`IRTest.lean`](LeanMachine/IRTest.lean), [`KernelTest.lean`](LeanMachine/KernelTest.lean), [`MVarTest.lean`](LeanMachine/MVarTest.lean), [`LinkTest.lean`](LeanMachine/LinkTest.lean) | Comparisons with Lean: compiled functions, all its inductive types, metavariables, types of replaced functions |
 | [`Test.lean`](LeanMachine/Test.lean) | Tests, checked during the build |
+| [`rust/`](rust/src/main.rs), [`Image.lean`](LeanMachine/Image.lean) | A faster implementation of the machine, and how it gets its programs |
 
 The main proved result is `schedule_independence`: if any schedule runs a program to success, or to a deadlock, then every schedule can only end in that same state, after the same number of steps, and none of them can trap.
 
