@@ -138,6 +138,33 @@ unsafe def tasksImpl (input : String) : String := unsafeBaseIO do
 
 def tasks (input : String) : String := tasksAux input
 
+/-- Tasks that work at the same time, and all change the same references. -/
+unsafe def refsImpl (input : String) : String := unsafeBaseIO do
+  let n := number input 300
+  let count ← IO.mkRef 0
+  let seen ← IO.mkRef (∅ : Std.HashMap Nat Nat)
+  let shared := Thunk.mk fun _ => fibNat 15
+  let mut all := #[]
+  for i in [0:n] do
+    all := all.push (← BaseIO.asTask do
+      let x := fibNat (15 + i % 10) + shared.get
+      for j in [0:100] do
+        count.modify (· + j)
+        seen.modify fun m => m.insert (j % 10) (m.getD (j % 10) 0 + x)
+      let p ← IO.Promise.new (α := Nat)
+      let t ← BaseIO.mapTask (t := p.result?) fun r => return r.getD 1
+      if i % 3 = 0 then p.resolve x
+      return t)
+  let mut sum := 0
+  for t in all do sum := sum + t.get.get
+  let mut total := 0
+  for (k, v) in ← seen.get do total := total + (k + 1) * v
+  return s!"{← count.get} {total} {sum}"
+
+@[implemented_by refsImpl] opaque refsAux (input : String) : String
+
+def refs (input : String) : String := refsAux input
+
 /-- A task that waits for a promise that only it can resolve. -/
 unsafe def stuckImpl (input : String) : String := unsafeBaseIO do
   let p ← IO.Promise.new (α := Nat)
@@ -153,6 +180,6 @@ def stuck (input : String) : String := stuckAux input
 
 def all : List (String × (String → String)) :=
   [("fib", fib), ("mix", mix), ("sieve", sieve), ("sort", sort), ("strings", strings),
-    ("trees", trees), ("table", table), ("closures", closures), ("tasks", tasks), ("stuck", stuck)]
+    ("trees", trees), ("table", table), ("closures", closures), ("tasks", tasks), ("refs", refs), ("stuck", stuck)]
 
 end LeanMachine.Bench

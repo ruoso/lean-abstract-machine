@@ -15,7 +15,7 @@ const USAGE: &str = "usage: lean-machine IMAGE [FILE [MODULE]] [--trace] [--at=N
        lean-machine --prims PATH";
 
 fn main() {
-    with_stack(false, || {
+    with_stack(None, || {
         let args: Vec<String> = std::env::args().skip(1).collect();
         command(&args).unwrap_or_else(|e| {
             eprintln!("{e}");

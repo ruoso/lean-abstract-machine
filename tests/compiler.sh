@@ -1,6 +1,8 @@
 #!/bin/bash
 # Translates all of Lean's compiler to Rust, builds it, and compiles files with it. It must write
-# the same as the machine, which tests/run.sh compares with Lean, and allocate as much.
+# the same as the machine, which tests/run.sh compares with Lean. With one thread at a time, it must
+# also allocate as much. With many, the order changes from run to run, so it compiles each file
+# REPEAT times.
 # The build takes 15 minutes with 16 threads, 11 GB of memory, and 4 GB of disk space in rust/target.
 # BUILD_JOBS sets how many crates to build at a time, and JOBS how many files to compile.
 set -u
@@ -30,7 +32,7 @@ try() { # FILE MODULE EXITCODE
   local n=$2 a b code
   bad() { echo "FAILED: $n: $1"; return 1; }
   lean compile "$1" "$2" --args="$out/$n.args" 2> "$out/$n.err" || { bad "no arguments"; cat "$out/$n.err"; return 1; }
-  timeout 1800 "$compiled" --args="$out/$n.args" "$1" "$2" > "$out/$n.compiled" 2> "$out/$n.compiled.err"; code=$?
+  timeout 1800 "$compiled" --threads=1 --args="$out/$n.args" "$1" "$2" > "$out/$n.compiled" 2> "$out/$n.compiled.err"; code=$?
   [ $code = "$3" ] || { bad "exit code $code"; tail -3 "$out/$n.compiled.err"; return 1; }
   lean compile "$1" "$2" --image="$out/$n.img" 2> "$out/$n.err" || { bad "no image"; return 1; }
   timeout 1800 "$rust" "$out/$n.img" "$1" "$2" > "$out/$n.machine" 2> "$out/$n.machine.err"; code=$?
@@ -39,6 +41,12 @@ try() { # FILE MODULE EXITCODE
   [ -s "$out/$n.machine" ] && cmp "$out/$n.machine" "$out/$n.compiled" || { bad "writes something else"; return 1; }
   a=$(tail -1 "$out/$n.compiled.err"); b=$(tail -1 "$out/$n.machine.err")
   [ "$a" = "$b" ] || { bad "$a, but on the machine: $b"; return 1; }
+  local i
+  for ((i = 1; i <= ${REPEAT:-5}; i++)); do
+    timeout 1800 "$compiled" --args="$out/$n.args" "$1" "$2" > "$out/$n.parallel" 2> "$out/$n.parallel.err"; code=$?
+    [ $code = "$3" ] || { bad "exit code $code with many threads, run $i"; tail -3 "$out/$n.parallel.err"; return 1; }
+    cmp "$out/$n.compiled" "$out/$n.parallel" || { bad "writes something else with many threads, run $i"; return 1; }
+  done
   echo "ok: $n: the same compiled, $(wc -l < "$out/$n.compiled") lines, $a"
 }
 run() {

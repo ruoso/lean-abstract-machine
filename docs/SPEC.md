@@ -79,7 +79,7 @@ Tasks and promises are named by their creator and a counter, or by a memo key, s
 
 ### Lean's own tasks and promises
 
-Lean's `Task` and `IO.Promise` share references freely, so making each a machine task would trap. Instead, all of them run as **cooperative threads inside one machine task**. A thread runs until it waits for something unfinished; then the next one that is ready continues, in the order in which they became ready. There is one fixed schedule, so shared references are harmless. The cost is that nothing runs in parallel.
+Lean's `Task` and `IO.Promise` share references freely, so making each a machine task would trap. Instead, all of them run as **cooperative threads inside one machine task**. A thread runs until it waits for something unfinished; then the next one that is ready continues, in the order in which they became ready. There is one fixed schedule, so shared references are harmless. The cost is that nothing runs in parallel. Compiled programs can do without the fixed schedule: see [threads in compiled programs](#threads-in-compiled-programs).
 
 Within these threads Lean's rules hold where they are deterministic: a second resolution of a promise is ignored, and `IO.getTaskState` answers for the fixed schedule. `waitAny` takes the first finished task in the list, or waits for the first. Each thread has its own standard streams. 
 
@@ -199,7 +199,7 @@ It differs from the machine in these ways:
 - Steps aren't counted, so a limit on them needs something else, such as counting calls.
 - Fixed-width numbers are checked when they are passed to a function. So a value of the wrong type can trap earlier.
 - A chain of calls at the end of functions may use stack, unless a function calls itself.
-- Compiled code can't leave a function in the middle and come back to it, so each of Lean's threads runs on one of the system's. Only one runs at a time: the one that owns the state of the machine. When it has to wait or is finished, it passes that state to the next through a channel. So there are no races, and the order is the interpreter's. Rust checks that nothing is shared without it, which needs atomic reference counts. Those cost up to 30% in a small program, and mostly under 10%.
+- Lean's threads run in parallel, unless `--threads=1` asks for the order of the interpreter.
 
 Much of the time of a compiled program can go to counting references, and to jumps that the processor guesses wrong. So the translation avoids both:
 
@@ -211,7 +211,26 @@ Much of the time of a compiled program can go to counting references, and to jum
 
 None of this has to be trusted to be safe. If a reference could outlive what it refers to, the program doesn't compile.
 
-All threads of a program run on one processor, through `taskset` if there is one. Only one runs at a time anyway, and starting the next one on another processor takes longer.
+#### Threads in compiled programs
+
+Compiled code can't leave a function in the middle and come back to it, so each of Lean's threads runs on one of the system's. `--threads=N` says how many run at the same time.
+
+Values never change while two threads can see them, so sharing them needs nothing but atomic reference counts. What does change is of two kinds:
+
+| | How threads share it |
+|---|---|
+| Constants, thunks, results of tasks and promises | They get a value once. If two threads compute the same constant or thunk, the first to finish decides |
+| References | Each has a lock. After `take` it is empty until a value is put back, and others wait for that. So `modify` is one step for them, as in Lean |
+| Allocation numbers | Each thread takes a million at a time |
+| Output, the queue of threads | A lock |
+
+Rust checks that nothing else is shared.
+
+A promise that nothing refers to any more gets the result `none` at once, as in Lean. There is a deadlock when no thread can run.
+
+The order in which threads run can differ from run to run. So can what depends on it: which of two threads fills a table first, allocation numbers, and `IO.getTaskState`. Lean has the same freedom, and what it writes doesn't depend on it. The tests run files many times to see that this holds here too.
+
+With `--threads=1` the order is the interpreter's, and so is the number of allocations. The tests use this to compare them. All threads then run on one processor, through `taskset` if there is one, because starting the next one on another takes longer.
 
 A large program becomes many crates, because Rust compiles one crate mostly on one processor, and all of it in memory. Crates can't refer to each other in circles, so functions that call each other stay together: in all of Lean, 70 at most. `tests/compiler.sh` translates the whole compiler, builds it, and compiles files with it.
 

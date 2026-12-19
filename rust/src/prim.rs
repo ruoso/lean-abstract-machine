@@ -746,6 +746,8 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
         },
         PromiseResult => match x {
             Val::C1(o) if o.head.tag() == PROMISE => o.fields[0].clone(),
+            // In compiled programs there is something else in it.
+            Val::C2(o) if o.head.tag() == PROMISE => o.fields[0].clone(),
             _ => return Err(Trap::notPromise),
         },
         FirstScalar => Val::num(Ty::U64, read_bytes(ctor_of(x)?.0, 0, 8)?),

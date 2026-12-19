@@ -32,7 +32,8 @@ same() { # NAME PROGRAM [FILE MODULE]: the run in Lean wrote NAME.machine and NA
 }
 
 # Small programs, translated to Rust. They must print the same as with Lean's own compiler and on
-# both machines, and allocate as many objects as on the one in Rust.
+# both machines. With one thread at a time they allocate as many objects as on the one in Rust. With
+# many at once, the order changes from run to run, so those that have tasks run often.
 translated() { # NAME INPUT...
   local names=() pair n
   mkdir -p "$out/gen/src/bin"
@@ -58,7 +59,9 @@ T
     if [ "$n" = stuck ]; then
       # Lean itself would wait for ever.
       timeout 60 "$rust" "$out/$n.img" "$out/$n.in" > /dev/null 2> "$out/$n.rust.err"; local code=$?
-      timeout 60 "$out/gen/target/release/$n" "$out/$n.in" > "$out/$n.compiled" 2> "$out/$n.compiled.err"
+      timeout 60 "$out/gen/target/release/$n" --threads=8 "$out/$n.in" > /dev/null 2> "$out/$n.parallel.err"
+      [ $? = 1 ] && grep -q '^trap: deadlock' "$out/$n.parallel.err" || { bad "$n: no deadlock with many threads"; failed=1; }
+      timeout 60 "$out/gen/target/release/$n" --threads=1 "$out/$n.in" > "$out/$n.compiled" 2> "$out/$n.compiled.err"
       [ $? = 1 ] && [ $code = 1 ] && [ ! -s "$out/$n.compiled" ] && grep -q '^trap after .*deadlock' "$out/$n.rust.err" &&
         grep -q '^trap: deadlock' "$out/$n.compiled.err" && ok "$n: trapped, also compiled" || { bad "$n: no deadlock"; failed=1; }
       continue
@@ -66,10 +69,16 @@ T
     "$exe" "$n" "$out/$n.in" --native > "$out/$n.native" 2>/dev/null
     machine "$n" "$out/$n.in" > "$out/$n.machine" 2> "$out/$n.err" || { bad "$n: the machine fails"; failed=1; }
     "$rust" "$out/$n.img" "$out/$n.in" > "$out/$n.rust" 2> "$out/$n.rust.err" || { bad "$n: Rust fails"; failed=1; }
-    "$out/gen/target/release/$n" "$out/$n.in" > "$out/$n.compiled" 2> "$out/$n.compiled.err"
+    "$out/gen/target/release/$n" --threads=1 "$out/$n.in" > "$out/$n.compiled" 2> "$out/$n.compiled.err"
     cmp "$out/$n.native" "$out/$n.machine" && cmp "$out/$n.native" "$out/$n.rust" || { bad "$n: the machines differ from Lean"; failed=1; }
     cmp "$out/$n.native" "$out/$n.compiled" || { bad "$n: compiled code differs"; tail -1 "$out/$n.compiled.err"; failed=1; continue; }
     [ "$(tail -1 "$out/$n.rust.err")" = "$(tail -1 "$out/$n.compiled.err")" ] || { bad "$n: other allocations"; failed=1; continue; }
+    local times=2 i; case $n in tasks|refs) times=50 ;; esac
+    for ((i = 0; i < times; i++)); do
+      timeout 60 "$out/gen/target/release/$n" --threads=8 "$out/$n.in" > "$out/$n.parallel" 2> "$out/$n.parallel.err" &&
+        cmp "$out/$n.native" "$out/$n.parallel" ||
+        { bad "$n: differs with many threads"; tail -1 "$out/$n.parallel.err"; failed=1; continue 2; }
+    done
     ok "$n: the same compiled, $(cat "$out/$n.compiled"), $(tail -1 "$out/$n.compiled.err")"
   done
   return $failed
@@ -127,7 +136,7 @@ run() {
   while [ "$(jobs -rp | wc -l)" -ge "${JOBS:-3}" ]; do wait -n; done
   { "$@" || echo "$*" >> "$out/failures"; } &
 }
-run translated fib=20 mix=20000 sieve=20000 sort=3000 strings=20000 trees=8 table=5000 closures=3000 tasks=50 stuck=0
+run translated fib=20 mix=20000 sieve=20000 sort=3000 strings=20000 trees=8 table=5000 closures=3000 tasks=50 refs=100 stuck=0
 run compare prelude "$prelude" Init.Prelude
 run compare terms "$out/Terms.lean" Terms
 run compare imports tests/Imports.lean Imports Init

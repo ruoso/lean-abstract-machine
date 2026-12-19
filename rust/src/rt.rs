@@ -1,25 +1,22 @@
 //! What programs compiled to Rust need while they run. `LeanMachine/ToRust.lean` writes them.
 //!
 //! A compiled program has the same values, operations and allocation numbers as an interpreted
-//! one. It doesn't count steps. `threads.rs` has Lean's tasks. A trap ends the process.
+//! one, if it runs one thread at a time. It doesn't count steps. `threads.rs` has Lean's tasks. A
+//! trap ends the process.
 
 pub use crate::image::Sys;
 pub use crate::prim::{look, look1, look2, look3, Bin, Cmp, IntOp, Prim};
 pub use crate::val::*;
-use crate::threads::{Cell, Waiter, Worker};
-use std::collections::VecDeque;
+use crate::threads::{lock, Lazy, Shared, Slot};
 use std::io::Write;
 pub use std::mem::ManuallyDrop;
 use std::mem::take;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Mutex, OnceLock};
 
 /// A function as closures call it. Takes its arguments out of a list of the right length, and
 /// leaves nothing there that has to be freed.
 pub type Entry = fn(&mut Rt, &mut [Val]) -> Val;
-
-enum Thunk {
-    Done(Val),
-    Suspended(Val),
-}
 
 /// A literal that needs memory.
 pub enum Lit {
@@ -39,74 +36,86 @@ fn no_entry(m: &mut Rt, _: &mut [Val]) -> Val {
     m.stop(Trap::unknownFn)
 }
 
+/// What one system thread has for itself, and where to find the rest.
 pub struct Rt {
     /// The last allocation number used.
     pub ids: u64,
+    /// The last one that this thread may use.
+    pub(crate) last: u64,
+    /// Up to which one they are counted.
+    pub(crate) counted: u64,
     /// Literals that need memory.
-    pub lits: Vec<Val>,
-    fns: Vec<(u32, Entry)>,
-    consts: Vec<Option<Val>>,
-    refs: Vec<Val>,
-    thunks: Vec<Thunk>,
-    /// The results of tasks and promises.
-    pub(crate) cells: Vec<Cell>,
-    /// What can go on, with the value that it gets, in this order.
-    pub(crate) ready: VecDeque<(Val, Waiter)>,
-    /// System threads that have nothing to do.
-    pub(crate) idle: Vec<Worker>,
+    pub lits: &'static [Val],
+    pub(crate) shared: &'static Shared,
     /// Which of Lean's threads is running: 0 for the main one.
     pub(crate) current: u64,
-    /// The result of the program, kept while other threads finish.
-    pub(crate) result: Option<Val>,
-    initialized: bool,
-    out: std::io::BufWriter<std::io::Stdout>,
 }
 
-const USAGE: &str = "usage: PROGRAM [--args=IMAGE] [FILE [MODULE]]";
+const USAGE: &str = "usage: PROGRAM [--threads=N] [--args=IMAGE] [FILE [MODULE]]";
 
 /// Run a program of `n` functions, starting with `start`. The literals of all parts are numbered in
 /// order. The image on the command line has no code, only arguments.
 pub fn main_(n: usize, parts: &'static [&'static Part], start: Entry) -> ! {
-    crate::with_stack(true, move || {
-        let (mut args, ids) = match arguments() {
+    let (args, image, threads) = match options() {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2)
+        }
+    };
+    crate::with_stack(Some(threads), move || {
+        let (mut args, ids) = match arguments(&args, image) {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("{e}");
                 return 2;
             }
         };
-        let mut m = Rt::empty();
-        m.ids = ids;
-        m.consts = vec![None; n];
-        m.fns = vec![(0, no_entry); n];
-        m.out = std::io::BufWriter::with_capacity(1 << 16, std::io::stdout());
+        let (mut fns, mut lits): (Vec<(u32, Entry)>, _) = (vec![(0, no_entry); n], vec![]);
         for p in parts {
             for &(i, arity, f) in p.fns {
-                m.fns[i as usize] = (arity, f);
+                fns[i as usize] = (arity, f);
             }
-            m.lits.extend(p.lits.iter().map(|l| match l {
+            lits.extend(p.lits.iter().map(|l| match l {
                 Lit::Str(s) => Val::str(s.to_string()),
                 Lit::Nat(n) => Val::big_nat(n.to_vec()),
             }));
         }
+        // It is there until the program ends.
+        let mut m = Rt::new(Box::leak(Box::new(Shared::new(threads, ids, fns, lits))));
+        m.enter();
         let v = start(&mut m, &mut args);
-        m.result = Some(v);
-        m.go_on()
+        m.finished(v)
     })
 }
 
-fn arguments() -> Result<(Vec<Val>, u64), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (options, names): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.starts_with("--"));
-    let input = crate::input(&names)?.ok_or(USAGE)?;
-    match options[..] {
-        [] => Ok((vec![Val::str(input)], 0)),
-        [a] => {
-            let path = a.strip_prefix("--args=").ok_or(USAGE)?;
-            let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+/// The names on the command line, the path of the image, and how many threads may run at the same
+/// time: without the option, as many as there are processors.
+fn options() -> Result<(Vec<String>, Option<String>, usize), String> {
+    let (mut names, mut image, mut threads) = (vec![], None, None);
+    for a in std::env::args().skip(1) {
+        if let Some(path) = a.strip_prefix("--args=") {
+            image = Some(path.to_string());
+        } else if let Some(n) = a.strip_prefix("--threads=") {
+            threads = Some(n.parse().ok().filter(|n| *n > 0).ok_or(USAGE)?);
+        } else if a.starts_with("--") {
+            return Err(USAGE.into());
+        } else {
+            names.push(a);
+        }
+    }
+    let threads = threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    Ok((names, image, threads))
+}
+
+fn arguments(names: &[String], image: Option<String>) -> Result<(Vec<Val>, u64), String> {
+    let input = crate::input(&names.iter().collect::<Vec<_>>())?.ok_or(USAGE)?;
+    match image {
+        None => Ok((vec![Val::str(input)], 0)),
+        Some(path) => {
+            let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
             crate::arguments(&crate::image::Reader::new(&bytes).image()?, input)
         }
-        _ => Err(USAGE.into()),
     }
 }
 
@@ -137,36 +146,13 @@ pub fn uint(ty: Ty, r: Res<Val>) -> Res<u64> {
 }
 
 impl Rt {
-    /// Without a program. This takes the place of the real one while another thread has that.
-    pub(crate) fn empty() -> Rt {
-        Rt {
-            ids: 0,
-            lits: vec![],
-            fns: vec![],
-            consts: vec![],
-            refs: vec![],
-            thunks: vec![],
-            cells: vec![],
-            ready: VecDeque::new(),
-            idle: vec![],
-            current: 0,
-            result: None,
-            initialized: false,
-            out: std::io::BufWriter::with_capacity(0, std::io::stdout()),
-        }
-    }
-    /// The end of the program, with its result.
-    pub(crate) fn exit(&mut self, v: Val) -> ! {
-        let _ = self.out.flush();
-        eprintln!("finished, {} allocations", self.ids);
-        std::process::exit((v.branch() != Ok(0)) as i32)
+    pub(crate) fn new(shared: &'static Shared) -> Rt {
+        Rt { ids: 0, last: 0, counted: 0, lits: &shared.lits, shared, current: 0 }
     }
     #[cold]
     #[inline(never)]
     pub fn stop(&mut self, t: Trap) -> ! {
-        let _ = self.out.flush();
-        eprintln!("trap: {t:?}");
-        std::process::exit(1)
+        self.shared.stop(t)
     }
     #[cold]
     #[inline(never)]
@@ -181,35 +167,53 @@ impl Rt {
         }
     }
 
+    /// Where to take the next allocation number from.
+    #[inline(always)]
+    fn ids(&mut self) -> &mut u64 {
+        if self.ids == self.last {
+            self.more_ids()
+        }
+        &mut self.ids
+    }
+
     #[inline(always)]
     pub fn ctor<const N: usize>(&mut self, tag: u32, scalars: usize, fields: [Val; N]) -> Val {
         // All fields are taken, so there is nothing to free.
         let mut fields = ManuallyDrop::new(fields);
-        self.ids += 1;
-        Val::ctor(Head::new(tag, self.ids, Scalars::zeros(scalars)), N, |i| take(&mut fields[i]))
+        let id = self.ids();
+        *id += 1;
+        Val::ctor(Head::new(tag, *id, Scalars::zeros(scalars)), N, |i| take(&mut fields[i]))
     }
 
     /// The value of a function without parameters, computed when it is first needed.
     #[inline]
     pub fn constant(&mut self, i: usize, f: fn(&mut Rt) -> Val) -> Val {
-        match &self.consts[i] {
+        match self.shared.consts[i].get() {
             Some(v) => v.clone(),
-            None => {
-                let v = f(self);
-                self.consts[i] = Some(v.clone());
-                v
-            }
+            None => self.compute(i, f),
+        }
+    }
+    /// If another thread does the same and is finished first, its value counts.
+    #[inline(never)]
+    fn compute(&mut self, i: usize, f: fn(&mut Rt) -> Val) -> Val {
+        let v = f(self);
+        let place = &self.shared.consts[i];
+        match place.set(v.clone()) {
+            Ok(()) => v,
+            Err(_) => place.get().cloned().unwrap_or(v),
         }
     }
     pub fn set_constant(&mut self, i: usize, v: Val) -> Val {
-        self.consts[i] = Some(v);
+        if self.shared.consts[i].set(v).is_err() {
+            self.missing("a second value for a constant")
+        }
         Val::UNIT
     }
 
     /// Apply a closure. Like `Entry`, this leaves nothing in `args` that has to be freed.
     pub fn apply(&mut self, f: Val, args: &mut [Val]) -> Val {
         let Val::Clo(c) = f else { self.stop(Trap::notClosure) };
-        let Some(&(arity, entry)) = self.fns.get(c.f as usize) else { self.stop(Trap::unknownFn) };
+        let Some(&(arity, entry)) = self.shared.fns.get(c.f as usize) else { self.stop(Trap::unknownFn) };
         let (arity, have) = (arity as usize, c.args.len());
         if have == 0 && args.len() == arity {
             return entry(self, args);
@@ -249,53 +253,77 @@ impl Rt {
     }
 
     pub fn force(&mut self, x: Val) -> Val {
-        let Val::Thunk(i) = x else { self.stop(Trap::notThunk) };
-        let f = match self.thunks.get(i as usize) {
-            Some(Thunk::Done(v)) => return v.clone(),
-            Some(Thunk::Suspended(f)) => f.clone(),
-            None => self.stop(Trap::danglingRef),
-        };
+        let Val::Thunk(t) = x else { self.stop(Trap::notThunk) };
+        if let Some(v) = t.value.get() {
+            return v.clone();
+        }
+        let f = lock(&t.f).clone();
+        // The function is only removed after there is a value.
+        if let Some(v) = t.value.get() {
+            return v.clone();
+        }
         let v = self.apply(f, &mut [Val::UNIT]);
-        self.thunks[i as usize] = Thunk::Done(v.clone());
-        v
+        match t.value.set(v.clone()) {
+            Ok(()) => {
+                let f = take(&mut *lock(&t.f));
+                f.done();
+                v
+            }
+            Err(_) => t.value.get().cloned().unwrap_or(v),
+        }
     }
 
     #[inline(always)]
-    fn slot(&mut self, x: &Val) -> Res<&mut Val> {
+    fn slot<'a>(&mut self, x: &'a Val) -> &'a Mutex<Option<Val>> {
         match x {
-            Val::Ref(i) => self.refs.get_mut(*i as usize).ok_or(Trap::danglingRef),
-            _ => Err(Trap::notRef),
+            Val::Ref(r) => &r.0,
+            _ => self.stop(Trap::notRef),
         }
-    }
-    fn thunk(&mut self, t: Thunk) -> Val {
-        self.thunks.push(t);
-        Val::Thunk(self.thunks.len() as u64 - 1)
     }
 
     #[inline(always)]
     pub fn addr(&mut self, x: &Val) -> u64 {
-        x.addr(&mut self.ids)
+        x.addr(self.ids())
     }
     #[inline]
     pub fn get_ref(&mut self, x: &Val) -> Val {
-        let r = self.slot(x).map(|v| v.clone());
-        self.ok(r)
+        let (slot, mut tries) = (self.slot(x), 0);
+        loop {
+            let v = lock(slot).clone();
+            match v {
+                Some(v) => return v,
+                None => self.taken(&mut tries),
+            }
+        }
     }
     #[inline]
     pub fn take_ref(&mut self, x: &Val) -> Val {
-        let r = self.slot(x).map(take);
-        self.ok(r)
+        let (slot, mut tries) = (self.slot(x), 0);
+        loop {
+            let v = lock(slot).take();
+            match v {
+                Some(v) => return v,
+                None => self.taken(&mut tries),
+            }
+        }
     }
     #[inline]
     pub fn swap_ref(&mut self, x: &Val, y: Val) -> Val {
-        match self.slot(x) {
-            Ok(v) => std::mem::replace(v, y),
-            Err(t) => self.stop(t),
+        let (slot, mut tries) = (self.slot(x), 0);
+        loop {
+            if let Some(v) = lock(slot).as_mut() {
+                return std::mem::replace(v, y);
+            }
+            self.taken(&mut tries)
         }
     }
     #[inline]
     pub fn set_ref(&mut self, x: &Val, y: Val) -> Val {
-        self.swap_ref(x, y).done();
+        // What was there is dropped after the lock.
+        let old = lock(self.slot(x)).replace(y);
+        if let Some(v) = old {
+            v.done()
+        }
         Val::UNIT
     }
 
@@ -311,26 +339,23 @@ impl Rt {
     }
     fn sys_(&mut self, op: Sys, n: usize, [x, y, z]: [Val; 3]) -> Res<Val> {
         Ok(match (op, n) {
-            (Sys::MkRef, 1) => {
-                self.refs.push(x);
-                Val::Ref(self.refs.len() as u64 - 1)
-            }
-            (Sys::MkThunk, 1) => self.thunk(Thunk::Suspended(x)),
-            (Sys::ThunkPure, 1) => self.thunk(Thunk::Done(x)),
+            (Sys::MkRef, 1) => Val::Ref(Rc::new(Slot(Mutex::new(Some(x))))),
+            (Sys::MkThunk, 1) => Val::Thunk(Rc::new(Lazy { value: OnceLock::new(), f: Mutex::new(x) })),
+            (Sys::ThunkPure, 1) => Val::Thunk(Rc::new(Lazy { value: OnceLock::from(x), f: Mutex::default() })),
             (Sys::Output, 1) => {
-                let _ = self.out.write_all(x.as_str()?.as_bytes());
+                let _ = lock(&self.shared.out).write_all(x.as_str()?.as_bytes());
                 Val::UNIT
             }
             (Sys::Panic, 2) => {
-                let _ = self.out.write_all(y.as_str()?.as_bytes());
+                let _ = lock(&self.shared.out).write_all(y.as_str()?.as_bytes());
                 x
             }
-            (Sys::Initializing, 0) => Val::bool(!self.initialized),
+            (Sys::Initializing, 0) => Val::bool(!self.shared.initialized.load(Relaxed)),
             (Sys::EndInit, 0) => {
-                self.initialized = true;
+                self.shared.initialized.store(true, Relaxed);
                 Val::UNIT
             }
-            (Sys::MkCtor, 3) => Val::make(&x, &y, &z, &mut self.ids)?,
+            (Sys::MkCtor, 3) => Val::make(&x, &y, &z, self.ids())?,
             _ => return self.thread_op(op, n, [x, y]),
         })
     }

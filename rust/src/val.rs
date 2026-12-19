@@ -2,13 +2,24 @@
 
 use crate::big::{self, Big};
 
-/// Compiled programs run each of Lean's threads on one of the system's, though only one at a time.
-/// Values move between them, so their reference counts have to be atomic. The interpreter doesn't
-/// need that, and is faster without.
+/// Compiled programs run Lean's threads at the same time, and they share values. So the reference
+/// counts have to be atomic, and what can change has a lock: see `threads.rs`. The interpreter
+/// runs one thread at a time. It is faster without all that, and keeps what can change in tables.
 #[cfg(not(feature = "threads"))]
-pub use std::rc::{Rc, Weak};
+mod kinds {
+    pub use std::rc::Rc;
+    pub type Ref = u64;
+    pub type Cell = u64;
+    pub type Thunk = u64;
+}
 #[cfg(feature = "threads")]
-pub use std::sync::{Arc as Rc, Weak};
+mod kinds {
+    pub use std::sync::Arc as Rc;
+    pub type Ref = Rc<crate::threads::Slot>;
+    pub type Cell = Rc<crate::threads::Cell>;
+    pub type Thunk = Rc<crate::threads::Lazy>;
+}
+pub use kinds::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ty {
@@ -181,9 +192,12 @@ pub enum Val {
     Int(i64),
     Float(u64),
     Float32(u64),
-    Ref(u64),
-    Cell(u64),
-    Thunk(u64),
+    Ref(kinds::Ref),
+    Cell(kinds::Cell),
+    Thunk(kinds::Thunk),
+    /// Part of a promise.
+    #[cfg(feature = "threads")]
+    Guard(Rc<crate::threads::Guard>),
     /// At least 2^64.
     BigNat(Rc<Big>),
     /// Whether it is negative, and the size, for a number outside the range of `Int`.
@@ -250,9 +264,11 @@ impl Val {
             Val::Int(x) => Val::Int(*x),
             Val::Float(x) => Val::Float(*x),
             Val::Float32(x) => Val::Float32(*x),
-            Val::Ref(x) => Val::Ref(*x),
-            Val::Cell(x) => Val::Cell(*x),
-            Val::Thunk(x) => Val::Thunk(*x),
+            Val::Ref(x) => Val::Ref(x.clone()),
+            Val::Cell(x) => Val::Cell(x.clone()),
+            Val::Thunk(x) => Val::Thunk(x.clone()),
+            #[cfg(feature = "threads")]
+            Val::Guard(x) => Val::Guard(x.clone()),
             Val::BigNat(x) => Val::BigNat(x.clone()),
             Val::BigInt(x) => Val::BigInt(x.clone()),
             Val::Clo(x) => Val::Clo(x.clone()),
@@ -294,8 +310,7 @@ impl Val {
         matches!(
             self,
             Erased(_) | Nat(_) | Enum(_) | U8(_) | U16(_) | U32(_) | U64(_) | Usize(_) | Int(_) | Float(_) | Float32(_)
-                | Ref(_) | Cell(_) | Thunk(_)
-        )
+        ) || cfg!(not(feature = "threads")) && matches!(self, Ref(_) | Cell(_) | Thunk(_))
     }
 }
 

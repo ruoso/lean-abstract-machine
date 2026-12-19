@@ -10,6 +10,7 @@ pub mod prim;
 pub mod rt;
 #[cfg(feature = "threads")]
 mod threads;
+#[cfg(not(feature = "threads"))]
 pub mod run;
 pub mod val;
 
@@ -48,9 +49,12 @@ pub fn input(names: &[&String]) -> Result<Option<String>, String> {
     })
 }
 
-/// How glibc should allocate. By default, a thread other than the first gets a heap that grows by
-/// one page at a time, with a system call for each.
-const MALLOC: [(&str, &str); 2] = [("MALLOC_ARENA_MAX", "1"), ("MALLOC_TOP_PAD_", "67108864")];
+/// How glibc should allocate, for a program that runs this many threads at the same time.
+fn malloc(threads: usize) -> [(&'static str, String); 2] {
+    // With as many heaps as threads, these still wait for each other sometimes.
+    let heaps = if threads == 1 { 1 } else { 8 * threads };
+    [("MALLOC_ARENA_MAX", heaps.to_string()), ("MALLOC_TOP_PAD_", "67108864".into())]
+}
 
 /// The processor that this program runs on.
 #[cfg(target_os = "linux")]
@@ -60,31 +64,35 @@ fn processor() -> Option<String> {
     stat.rsplit_once(')')?.1.split_whitespace().nth(36).map(String::from)
 }
 
-/// Start this program again with the settings in `MALLOC`, which are only read at the start.
+/// Start this program again with the settings in `malloc`, which are only read at the start.
 /// If that fails, go on without.
 ///
-/// A compiled program has many threads, but only one runs at a time. With `one_processor`, they all
-/// run on the same one. Otherwise the next one often starts on another, which takes longer to wake
-/// up and has nothing in its cache.
+/// A compiled program has many system threads, even if only one runs at a time. Then they all
+/// run on the same processor. Otherwise the next one often starts on another, which takes longer
+/// to wake up and has nothing in its cache.
 #[cfg(target_os = "linux")]
-fn restart(one_processor: bool) {
+fn restart(threads: Option<usize>) {
     use std::os::unix::process::CommandExt;
-    if MALLOC.iter().any(|(k, _)| std::env::var_os(k).is_none()) {
+    let mut settings = malloc(threads.unwrap_or(1)).to_vec();
+    settings.retain(|(k, _)| std::env::var_os(k).is_none());
+    if !settings.is_empty() {
         if let Ok(exe) = std::env::current_exe() {
-            if let (true, Some(p)) = (one_processor, processor()) {
+            let settings = || settings.iter().map(|(k, v)| (k, v));
+            if let (Some(1), Some(p)) = (threads, processor()) {
                 let mut taskset = std::process::Command::new("taskset");
-                let _ = taskset.args(["-c", &p]).arg(&exe).args(std::env::args_os().skip(1)).envs(MALLOC).exec();
+                let _ = taskset.args(["-c", &p]).arg(&exe).args(std::env::args_os().skip(1)).envs(settings()).exec();
             }
-            let _ = std::process::Command::new(exe).args(std::env::args_os().skip(1)).envs(MALLOC).exec();
+            let _ = std::process::Command::new(exe).args(std::env::args_os().skip(1)).envs(settings()).exec();
         }
     }
 }
 #[cfg(not(target_os = "linux"))]
-fn restart(_: bool) {}
+fn restart(_: Option<usize>) {}
 
-/// Run `f` with a very large stack, and exit with the code it gives.
-pub fn with_stack(one_processor: bool, f: impl FnOnce() -> i32 + Send + 'static) -> ! {
-    restart(one_processor);
+/// Run `f` with a very large stack, and exit with the code it gives. A compiled program says how
+/// many threads it runs at the same time.
+pub fn with_stack(threads: Option<usize>, f: impl FnOnce() -> i32 + Send + 'static) -> ! {
+    restart(threads);
     // Exit at once, without freeing what the program left.
     match std::thread::Builder::new().stack_size(STACK).spawn(move || std::process::exit(f())) {
         Ok(t) => drop(t.join()),

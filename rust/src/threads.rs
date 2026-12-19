@@ -1,24 +1,78 @@
 //! Lean's tasks and promises in compiled programs.
 //!
 //! Compiled code can't leave a function in the middle and come back later. So while one of Lean's
-//! threads waits, the system thread that runs it waits too, and others go on with the rest. But
-//! only one runs at a time: the one that has the `Rt`, with the whole state of the machine. It
-//! gives that to another one through a channel when it has to wait, or is finished. So there are
-//! no races, and the order is always the same. It is the order of the interpreter in `run.rs`.
+//! threads waits, the system thread that runs it waits too, and another one goes on with the rest.
+//! At most `limit` run at the same time.
+//!
+//! Values never change while two threads can see them, so threads share them freely. What does
+//! change is here and in `rt.rs`, and is of two kinds. Constants, thunks and the results of tasks
+//! get a value once. References and the queue of threads have a lock.
+//!
+//! With a limit of one, the order is always the same: that of the interpreter in `run.rs`.
+//!
+//! No value is dropped while a lock is held, because dropping a promise takes locks.
 
-use crate::rt::Rt;
 use crate::image::Sys;
+use crate::rt::{Entry, Rt};
 use crate::val::*;
-use std::mem::{replace, take};
+use std::collections::VecDeque;
+use std::io::Write;
+use std::mem::take;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Sender};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
-/// What a system thread gets when it is its turn.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic ends the program, so no lock is ever left behind by one.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The place that an `IO.Ref` refers to. It is empty after `take`, until a value is put back.
+/// Meanwhile others wait, so that `modify` is one step for them.
+pub struct Slot(pub(crate) Mutex<Option<Val>>);
+
+/// A value computed when it is first needed. Two threads may both compute it. The first one
+/// that is finished decides.
+pub struct Lazy {
+    pub(crate) value: OnceLock<Val>,
+    pub(crate) f: Mutex<Val>,
+}
+
+/// The result of a task or promise.
+pub struct Cell {
+    value: OnceLock<Val>,
+    /// What goes on with the result, in this order.
+    waiting: Mutex<Vec<Waiter>>,
+    number: u64,
+}
+
+/// Part of the object that can resolve a promise. When nothing refers to that any more, the
+/// result is `none`.
+pub struct Guard {
+    cell: Rc<Cell>,
+    shared: &'static Shared,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if self.cell.value.get().is_some() {
+            return;
+        }
+        if self.shared.limit == 1 {
+            // The interpreter only finds this out when nothing else can run.
+            lock(&self.shared.pool).dropped.push(self.cell.clone());
+        } else {
+            self.shared.finish(&self.cell, Val::Enum(0));
+        }
+    }
+}
+
+/// What a system thread gets when it may go on.
 pub(crate) enum Turn {
     /// The result that it has waited for.
-    Value(Rt, Val),
-    Job(Rt, Job),
+    Value(Val),
+    Job(Job),
 }
-pub(crate) type Worker = Sender<Turn>;
 
 /// A thread of Lean that hasn't started: apply `f` to a value that will be there by then.
 pub(crate) struct Job {
@@ -29,58 +83,265 @@ pub(crate) struct Job {
     /// The result is a task, whose result is wanted.
     bind: bool,
     /// Where the result goes.
-    cell: u64,
+    cell: Rc<Cell>,
 }
 
 pub(crate) enum Waiter {
-    Thread(Worker),
+    Thread(Sender<Turn>),
     Job(Job),
 }
 
-pub(crate) enum Cell {
-    Done(Val),
-    /// What goes on with the result, in this order. If this is a promise, a reference to the
-    /// object that can resolve it, to see whether that still exists.
-    Pending(Vec<Waiter>, Option<Weak<Obj<[Val; 1]>>>),
+#[derive(Default)]
+pub(crate) struct Pool {
+    /// What can go on, with the value that it gets, in this order.
+    ready: VecDeque<(Val, Waiter)>,
+    /// System threads that have nothing to do.
+    idle: Vec<Sender<Turn>>,
+    /// How many threads are running.
+    running: usize,
+    /// Promises that nothing can resolve any more, if there is a fixed order.
+    dropped: Vec<Rc<Cell>>,
+    /// The result of the program, kept while other threads finish.
+    result: Option<Val>,
+}
+
+/// What all threads of a program share.
+pub(crate) struct Shared {
+    pub fns: Vec<(u32, Entry)>,
+    pub lits: Vec<Val>,
+    pub consts: Vec<OnceLock<Val>>,
+    pub initialized: AtomicBool,
+    pub out: Mutex<std::io::BufWriter<std::io::Stdout>>,
+    /// How many threads may run at the same time.
+    limit: usize,
+    pool: Mutex<Pool>,
+    /// The last allocation number that was used, or given to a thread to use.
+    ids: AtomicU64,
+    /// How many of those given to threads were used.
+    used: AtomicU64,
+    cells: AtomicU64,
 }
 
 /// The stack of every thread but the first. Only what is used takes memory.
 const STACK: usize = 1 << 30;
 
+/// How many allocation numbers a thread gets at a time.
+const BLOCK: u64 = 1 << 20;
+
+/// A system thread that can go on now. It counts as running already.
+enum Start {
+    Send(Sender<Turn>, Turn),
+    New(Job),
+}
+
+impl Pool {
+    /// Let as many threads run as may.
+    fn fill(&mut self, limit: usize) -> Vec<Start> {
+        let mut out = vec![];
+        while self.running < limit {
+            let Some((v, next)) = self.ready.pop_front() else { break };
+            self.running += 1;
+            out.push(match next {
+                Waiter::Thread(t) => Start::Send(t, Turn::Value(v)),
+                Waiter::Job(job) => {
+                    let job = Job { arg: v, ..job };
+                    match self.idle.pop() {
+                        Some(t) => Start::Send(t, Turn::Job(job)),
+                        None => Start::New(job),
+                    }
+                }
+            });
+        }
+        out
+    }
+}
+
+impl Shared {
+    pub fn new(limit: usize, ids: u64, fns: Vec<(u32, Entry)>, lits: Vec<Val>) -> Shared {
+        Shared {
+            consts: (0..fns.len()).map(|_| OnceLock::new()).collect(),
+            fns,
+            lits,
+            initialized: AtomicBool::new(false),
+            out: Mutex::new(std::io::BufWriter::with_capacity(1 << 16, std::io::stdout())),
+            limit,
+            pool: Mutex::new(Pool { running: 1, ..Pool::default() }),
+            ids: AtomicU64::new(ids),
+            used: AtomicU64::new(ids),
+            cells: AtomicU64::new(0),
+        }
+    }
+
+    fn cell(&self, v: Option<Val>) -> Rc<Cell> {
+        let value = OnceLock::new();
+        if let Some(v) = v {
+            let _ = value.set(v);
+        }
+        Rc::new(Cell { value, waiting: Mutex::new(vec![]), number: self.cells.fetch_add(1, Relaxed) })
+    }
+
+    /// Give a cell its value, unless it has one.
+    fn finish(&'static self, cell: &Cell, v: Val) {
+        let waiters = {
+            let mut waiting = lock(&cell.waiting);
+            if cell.value.get().is_some() {
+                return;
+            }
+            let _ = cell.value.set(v.clone());
+            take(&mut *waiting)
+        };
+        if !waiters.is_empty() {
+            self.add(waiters.into_iter().map(|w| (v.clone(), w)).collect())
+        }
+    }
+
+    fn add(&'static self, ready: Vec<(Val, Waiter)>) {
+        let start = {
+            let mut pool = lock(&self.pool);
+            pool.ready.extend(ready);
+            pool.fill(self.limit)
+        };
+        self.start(start)
+    }
+
+    fn start(&'static self, threads: Vec<Start>) {
+        for t in threads {
+            match t {
+                Start::Send(t, turn) => {
+                    let _ = t.send(turn);
+                }
+                Start::New(job) => {
+                    let run = move || {
+                        let mut m = Rt::new(self);
+                        m.enter();
+                        m.run_job(job);
+                        m.go_on()
+                    };
+                    if let Err(e) = std::thread::Builder::new().stack_size(STACK).spawn(run) {
+                        eprintln!("cannot start a thread: {e}");
+                        std::process::exit(2)
+                    }
+                }
+            }
+        }
+    }
+
+    /// A thread stops running. Others may go on instead.
+    fn release(&'static self, mut pool: MutexGuard<Pool>) {
+        pool.running -= 1;
+        let mut start = pool.fill(self.limit);
+        if pool.running == 0 {
+            // Nothing can run. Either this is the end of the program, or a promise was dropped.
+            if let Some(v) = pool.result.take() {
+                drop(pool);
+                self.exit(v)
+            }
+            let mut dropped = take(&mut pool.dropped);
+            dropped.sort_by_key(|c| c.number);
+            for c in dropped {
+                let waiters = take(&mut *lock(&c.waiting));
+                if waiters.is_empty() {
+                    pool.dropped.push(c);
+                } else {
+                    let _ = c.value.set(Val::Enum(0));
+                    pool.ready.extend(waiters.into_iter().map(|w| (Val::Enum(0), w)));
+                }
+            }
+            start = pool.fill(self.limit);
+            if start.is_empty() {
+                drop(pool);
+                self.stop(Trap::deadlock)
+            }
+        }
+        drop(pool);
+        self.start(start)
+    }
+
+    /// The end of the program, with its result.
+    fn exit(&self, v: Val) -> ! {
+        let _ = lock(&self.out).flush();
+        let n = if self.limit == 1 { &self.ids } else { &self.used };
+        eprintln!("finished, {} allocations", n.load(Relaxed));
+        std::process::exit((v.branch() != Ok(0)) as i32)
+    }
+    pub fn stop(&self, t: Trap) -> ! {
+        let _ = lock(&self.out).flush();
+        eprintln!("trap: {t:?}");
+        std::process::exit(1)
+    }
+}
+
 impl Rt {
+    /// Before other threads run instead of this one, or the program ends.
+    fn leave(&mut self) {
+        if self.shared.limit == 1 {
+            self.shared.ids.store(self.ids, Relaxed);
+        } else {
+            self.shared.used.fetch_add(self.ids - self.counted, Relaxed);
+            self.counted = self.ids;
+        }
+    }
+    /// Before this thread runs. If there is only one at a time, they all continue the same
+    /// numbers. Otherwise each takes some for itself when it needs them.
+    pub(crate) fn enter(&mut self) {
+        if self.shared.limit == 1 {
+            self.ids = self.shared.ids.load(Relaxed);
+            self.last = u64::MAX;
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn more_ids(&mut self) {
+        self.shared.used.fetch_add(self.ids - self.counted, Relaxed);
+        self.ids = self.shared.ids.fetch_add(BLOCK, Relaxed);
+        self.counted = self.ids;
+        self.last = self.ids + BLOCK;
+        if self.last >= 1 << 48 {
+            self.stop(Trap::tooLarge)
+        }
+    }
+
     /// Which of Lean's threads is running.
     pub fn thread(&self) -> u64 {
         self.current
     }
 
-    fn cell(&mut self, i: u64) -> Res<&mut Cell> {
-        self.cells.get_mut(i as usize).ok_or(Trap::danglingRef)
-    }
-    fn new_cell(&mut self, c: Cell) -> u64 {
-        self.cells.push(c);
-        self.cells.len() as u64 - 1
+    /// Someone has taken the value of a reference. Wait a little for it to come back.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn taken(&mut self, tries: &mut u32) {
+        if self.shared.limit == 1 {
+            // Whoever took it waits for something else, so it won't.
+            self.stop(Trap::deadlock)
+        }
+        *tries += 1;
+        if *tries < 100 {
+            std::thread::yield_now()
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(50))
+        }
     }
 
     /// The result of a task or promise.
     pub fn wait(&mut self, x: Val) -> Val {
-        let Val::Cell(i) = x else { self.stop(Trap::notRef) };
-        let turn = match self.cell(i) {
-            Err(t) => self.stop(t),
-            Ok(Cell::Done(v)) => return v.clone(),
-            Ok(Cell::Pending(waiters, _)) => {
-                let (me, turn) = channel();
-                waiters.push(Waiter::Thread(me));
-                turn
+        let Val::Cell(c) = &x else { self.stop(Trap::notRef) };
+        if let Some(v) = c.value.get() {
+            return v.clone();
+        }
+        let turn = {
+            let mut waiting = lock(&c.waiting);
+            if let Some(v) = c.value.get() {
+                return v.clone();
             }
+            let (me, turn) = channel();
+            waiting.push(Waiter::Thread(me));
+            turn
         };
-        let current = self.current;
-        let (v, next) = self.next();
-        // Maybe it is this thread's own turn again. Then this sends to itself.
-        next.start(replace(self, Rt::empty()), v);
+        self.leave();
+        self.shared.release(lock(&self.shared.pool));
         match turn.recv() {
-            Ok(Turn::Value(m, v)) => {
-                *self = m;
-                self.current = current;
+            Ok(Turn::Value(v)) => {
+                self.enter();
                 v
             }
             // Cannot happen: the sender is kept until it is used, and only for a value.
@@ -88,69 +349,46 @@ impl Rt {
         }
     }
 
-    /// Give a cell its value, unless it has one.
-    fn finish(&mut self, i: u64, v: Val) -> Res<()> {
-        let cell = self.cell(i)?;
-        if let Cell::Pending(waiters, _) = cell {
-            let waiters = take(waiters);
-            *cell = Cell::Done(v.clone());
-            self.ready.extend(waiters.into_iter().map(|w| (v.clone(), w)));
-        }
-        Ok(())
-    }
-
-    /// What to go on with. If that is nothing, this is the end of the program.
-    fn next(&mut self) -> (Val, Waiter) {
-        if self.ready.is_empty() {
-            if let Some(v) = self.result.take() {
-                self.exit(v)
-            }
-            self.drop_promises();
-        }
-        match self.ready.pop_front() {
-            Some(x) => x,
-            None => self.stop(Trap::deadlock),
-        }
-    }
-
-    /// Nothing can run. A promise that nothing refers to any more has the result `none`.
-    fn drop_promises(&mut self) {
-        for i in 0..self.cells.len() {
-            if let Cell::Pending(waiters, Some(promise)) = &self.cells[i] {
-                if !waiters.is_empty() && promise.strong_count() == 0 {
-                    let r = self.finish(i as u64, Val::Enum(0));
-                    self.ok(r)
-                }
-            }
-        }
+    /// The program is finished, except for other threads.
+    pub(crate) fn finished(self, v: Val) -> ! {
+        lock(&self.shared.pool).result = Some(v);
+        self.go_on()
     }
 
     /// The running thread is finished. Go on with others, for as long as there are any.
-    pub(crate) fn go_on(mut self) -> ! {
+    fn go_on(mut self) -> ! {
+        let (me, turn) = channel();
         loop {
-            let (v, next) = self.next();
-            let job = match next {
-                Waiter::Job(job) => Job { arg: v, ..job },
-                Waiter::Thread(_) => {
-                    let (me, turn) = channel();
-                    self.idle.push(me);
-                    next.start(self, v);
-                    match turn.recv() {
-                        Ok(Turn::Job(m, job)) => {
-                            self = m;
-                            job
+            self.leave();
+            let mut pool = lock(&self.shared.pool);
+            let job = match pool.ready.pop_front() {
+                Some((v, Waiter::Job(job))) => {
+                    drop(pool);
+                    Job { arg: v, ..job }
+                }
+                next => {
+                    pool.idle.push(me.clone());
+                    match next {
+                        Some((v, Waiter::Thread(t))) => {
+                            drop(pool);
+                            let _ = t.send(Turn::Value(v));
                         }
+                        _ => self.shared.release(pool),
+                    }
+                    match turn.recv() {
+                        Ok(Turn::Job(job)) => job,
                         // Cannot happen, as in `wait`.
-                        _ => Rt::empty().stop(Trap::deadlock),
+                        _ => self.stop(Trap::deadlock),
                     }
                 }
             };
+            self.enter();
             self.run_job(job)
         }
     }
 
     fn run_job(&mut self, job: Job) {
-        self.current = job.cell + 1;
+        self.current = job.cell.number + 1;
         let mut v = if job.io {
             self.apply(job.f, &mut [job.arg, Val::UNIT])
         } else {
@@ -159,88 +397,62 @@ impl Rt {
         if job.bind {
             v = self.wait(v);
         }
-        let r = self.finish(job.cell, v);
-        self.ok(r)
+        self.shared.finish(&job.cell, v)
     }
 
     /// The operations on tasks and promises.
     pub(crate) fn thread_op(&mut self, op: Sys, n: usize, [x, y]: [Val; 2]) -> Res<Val> {
-        let of = |v: &Val| if let Val::Cell(i) = v { Ok(*i) } else { Err(Trap::notRef) };
+        let shared = self.shared;
         Ok(match (op, n) {
-            (Sys::ThreadPure, 1) => Val::Cell(self.new_cell(Cell::Done(x))),
+            (Sys::ThreadPure, 1) => Val::Cell(shared.cell(Some(x))),
             (Sys::ThreadSpawn, 1) => {
-                let cell = self.new_cell(Cell::Pending(vec![], None));
-                let job = Job { f: x, arg: Val::ERASED, io: false, bind: false, cell };
-                self.ready.push_back((Val::UNIT, Waiter::Job(job)));
+                let cell = shared.cell(None);
+                let job = Job { f: x, arg: Val::ERASED, io: false, bind: false, cell: cell.clone() };
+                shared.add(vec![(Val::UNIT, Waiter::Job(job))]);
                 Val::Cell(cell)
             }
             (Sys::ThreadMap | Sys::ThreadBind | Sys::ThreadMapIO | Sys::ThreadBindIO, 2) => {
-                let source = of(&y)?;
-                let cell = self.new_cell(Cell::Pending(vec![], None));
+                let Val::Cell(source) = &y else { return Err(Trap::notRef) };
+                let cell = shared.cell(None);
                 let job = Waiter::Job(Job {
                     f: x,
                     arg: Val::ERASED,
                     io: matches!(op, Sys::ThreadMapIO | Sys::ThreadBindIO),
                     bind: matches!(op, Sys::ThreadBind | Sys::ThreadBindIO),
-                    cell,
+                    cell: cell.clone(),
                 });
-                match self.cell(source)? {
-                    Cell::Done(v) => {
-                        let v = v.clone();
-                        self.ready.push_back((v, job))
+                let now = {
+                    let mut waiting = lock(&source.waiting);
+                    match source.value.get() {
+                        Some(v) => Some((v.clone(), job)),
+                        None => {
+                            waiting.push(job);
+                            None
+                        }
                     }
-                    Cell::Pending(waiters, _) => waiters.push(job),
+                };
+                if let Some(x) = now {
+                    shared.add(vec![x])
                 }
                 Val::Cell(cell)
             }
-            (Sys::ThreadState, 1) => match self.cell(of(&x)?)? {
-                Cell::Done(_) => Val::num(Ty::U8, 2),
-                Cell::Pending(..) => Val::num(Ty::U8, 0),
+            (Sys::ThreadState, 1) => match &x {
+                Val::Cell(c) => Val::num(Ty::U8, if c.value.get().is_some() { 2 } else { 0 }),
+                _ => return Err(Trap::notRef),
             },
             (Sys::NewCell, 0) => {
-                let i = self.new_cell(Cell::Pending(vec![], None));
-                let p = self.ctor(PROMISE, 0, [Val::Cell(i)]);
-                if let (Val::C1(o), Cell::Pending(_, promise)) = (&p, self.cell(i)?) {
-                    *promise = Some(Rc::downgrade(o));
-                }
-                p
+                let cell = shared.cell(None);
+                let guard = Val::Guard(Rc::new(Guard { cell: cell.clone(), shared }));
+                self.ctor(PROMISE, 0, [Val::Cell(cell), guard])
             }
             (Sys::ResolveCell, 2) => {
-                let i = match &y {
-                    Val::C1(o) if o.head.tag() == PROMISE => of(&o.fields[0])?,
-                    _ => return Err(Trap::notPromise),
-                };
+                let Val::C2(o) = &y else { return Err(Trap::notPromise) };
+                let (PROMISE, Val::Cell(cell)) = (o.head.tag(), &o.fields[0]) else { return Err(Trap::notPromise) };
                 let v = self.ctor(1, 0, [x]);
-                self.finish(i, v)?;
+                shared.finish(cell, v);
                 Val::UNIT
             }
             _ => return Err(Trap::primArity),
         })
-    }
-}
-
-impl Waiter {
-    /// Let this go on with the value `v`, while the thread that calls this one stops.
-    fn start(self, mut m: Rt, v: Val) {
-        match self {
-            Waiter::Thread(t) => {
-                let _ = t.send(Turn::Value(m, v));
-            }
-            Waiter::Job(job) => {
-                let job = Job { arg: v, ..job };
-                if let Some(t) = m.idle.pop() {
-                    let _ = t.send(Turn::Job(m, job));
-                    return;
-                }
-                let run = move || {
-                    m.run_job(job);
-                    m.go_on()
-                };
-                if let Err(e) = std::thread::Builder::new().stack_size(STACK).spawn(run) {
-                    eprintln!("cannot start a thread: {e}");
-                    std::process::exit(2)
-                }
-            }
-        }
     }
 }

@@ -95,10 +95,11 @@ where
     | [] => match tasks, _h with | t :: _, _ => IO.wait t
     | t :: ts => do if (← IO.getTaskState t) matches .finished then IO.wait t else go ts
 
-/-- A lock can only be held here while its holder waits for something else. -/
+/-- A lock is a reference whose value the holder has taken, so others wait for it. If only one
+thread runs at a time, its holder waits for something else, and taking it again traps. -/
 def mutexNew : BaseIO (IO.Ref Bool) := IO.mkRef false
-def mutexLock (m : @& IO.Ref Bool) : BaseIO Unit := do
-  if ← m.get then panic! "a lock is held by a thread that is waiting" else m.set true
+unsafe def mutexLock (m : @& IO.Ref Bool) : BaseIO Unit := do
+  if ← m.take then panic! "not a lock"
 def mutexUnlock (m : @& IO.Ref Bool) : BaseIO Unit := m.set false
 
 unsafe def getOrBlock {α : Type} [Nonempty α] (o : Option α) : α :=
