@@ -29,6 +29,14 @@ def sourceOf (env : Environment) : FromIR.Source := Id.run do
         exported := exported.insert (c.toString (escape := false)) d.name
   return { decl? := (code[·]?), exported? := (exported[·]?) }
 
+/-- The position of the module that has the code of each function. -/
+def modulesOf (env : Environment) : Std.HashMap Name Nat := Id.run do
+  let mut out := {}
+  for i in [0:env.header.moduleNames.size] do
+    for d in (IR.declMapExt.getModuleEntries env i : Array IR.Decl) do out := out.insert d.name i
+    for d in (IR.declMapExt.getModuleIREntries env i : Array IR.Decl) do out := out.insert d.name i
+  return out
+
 /-- What to run before the program: an action, and the constant that its result defines. -/
 structure Init where
   action : Name
@@ -101,11 +109,18 @@ def build (env : Environment) (main : Name) (first : Name := .anonymous) (args :
     steps := steps.push program.size
     program := program.push ⟨0, body⟩
     names := names.push (`init ++ i.action)
+  -- In stages, because a compiler can take very long for a function of ten thousand steps.
+  let mut stages : Array FnId := #[]
+  for k in [0:(steps.size + 99) / 100] do
+    let these := steps.extract (100 * k) (100 * k + 100)
+    stages := stages.push program.size
+    program := program.push ⟨0, these.foldr (fun s b => .bind (.fap s #[]) b) (.bind (.lit .unit) (.ret ⟨these.size, true⟩))⟩
+    names := names.push (`stage ++ .num .anonymous k)
   let mut body : Body := .bind (.sys .endInit #[]) <|
     .bind (.lit .unit) <|
-      .bind (.fap ids[main]! ((Array.range args).map (⟨·, true⟩) |>.push ⟨args + steps.size + 1, false⟩)) <|
-      .ret ⟨args + steps.size + 2, true⟩
-  for s in steps.reverse do body := .bind (.fap s #[]) body
+      .bind (.fap ids[main]! ((Array.range args).map (⟨·, true⟩) |>.push ⟨args + stages.size + 1, false⟩)) <|
+      .ret ⟨args + stages.size + 2, true⟩
+  for s in stages.reverse do body := .bind (.fap s #[]) body
   let start := program.size
   program := program.push ⟨args, body⟩
   names := names.push `start

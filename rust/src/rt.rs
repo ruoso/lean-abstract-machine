@@ -1,7 +1,8 @@
 //! What programs compiled to Rust need while they run. `LeanMachine/ToRust.lean` writes them.
 //!
 //! A compiled program has the same values, operations and allocation numbers as an interpreted
-//! one. It doesn't count steps, and it has no threads yet. A trap ends the process.
+//! one. It doesn't count steps. It has tasks and promises, but can't start a thread yet, or wait
+//! for a result that isn't there. A trap ends the process.
 
 pub use crate::image::Sys;
 pub use crate::prim::{consume, look, look1, look2, look3, Bin, Cmp, IntOp, Prim};
@@ -18,21 +19,42 @@ enum Thunk {
     Suspended(Val),
 }
 
+/// A literal that needs memory.
+pub enum Lit {
+    Str(&'static str),
+    /// A number of at least 2^64.
+    Nat(&'static [u64]),
+}
+
+/// What one crate of a compiled program has.
+pub struct Part {
+    /// The functions that closures can refer to: number, arity and code.
+    pub fns: &'static [(u32, u32, Entry)],
+    pub lits: &'static [Lit],
+}
+
+fn no_entry(m: &mut Rt, _: &mut [Val]) -> Val {
+    m.stop(Trap::unknownFn)
+}
+
 pub struct Rt {
     /// The last allocation number used.
     pub ids: u64,
     /// Literals that need memory.
     pub lits: Vec<Val>,
-    fns: &'static [(u32, Entry)],
+    fns: Vec<(u32, Entry)>,
     consts: Vec<Option<Val>>,
     refs: Vec<Val>,
     thunks: Vec<Thunk>,
+    /// Tasks and promises, with their results if they have one.
+    cells: Vec<Option<Val>>,
     initialized: bool,
     out: std::io::BufWriter<std::io::Stdout>,
 }
 
-/// Run function `start` on the contents of the file named on the command line.
-pub fn main_(fns: &'static [(u32, Entry)], lits: fn() -> Vec<Val>, start: Entry) -> ! {
+/// Run a program of `n` functions, starting with `start`, on the contents of the file named on the
+/// command line. The literals of all parts are numbered in order.
+pub fn main_(n: usize, parts: &'static [&'static Part], start: Entry) -> ! {
     crate::with_stack(move || {
         let input = match std::env::args().nth(1).map(std::fs::read_to_string) {
             Some(Ok(s)) => s,
@@ -42,13 +64,25 @@ pub fn main_(fns: &'static [(u32, Entry)], lits: fn() -> Vec<Val>, start: Entry)
             }
             None => String::new(),
         };
+        let mut fns: Vec<(u32, Entry)> = vec![(0, no_entry); n];
+        let mut lits = vec![];
+        for p in parts {
+            for &(i, arity, f) in p.fns {
+                fns[i as usize] = (arity, f);
+            }
+            lits.extend(p.lits.iter().map(|l| match l {
+                Lit::Str(s) => Val::str(s.to_string()),
+                Lit::Nat(n) => Val::big_nat(n.to_vec()),
+            }));
+        }
         let mut m = Rt {
             ids: 0,
-            lits: lits(),
+            lits,
             fns,
-            consts: vec![None; fns.len()],
+            consts: vec![None; n],
             refs: vec![],
             thunks: vec![],
+            cells: vec![],
             initialized: false,
             out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()),
         };
@@ -170,6 +204,25 @@ impl Rt {
         v
     }
 
+    /// The result of a task or promise.
+    pub fn wait(&mut self, x: Val) -> Val {
+        match self.cell(&x) {
+            Ok(Some(v)) => v.clone(),
+            Ok(None) => self.missing("waiting in compiled code"),
+            Err(t) => self.stop(t),
+        }
+    }
+    fn cell(&mut self, x: &Val) -> Res<&mut Option<Val>> {
+        match x {
+            Val::Cell(i) => self.cells.get_mut(*i as usize).ok_or(Trap::danglingRef),
+            _ => Err(Trap::notRef),
+        }
+    }
+    fn new_cell(&mut self, v: Option<Val>) -> Val {
+        self.cells.push(v);
+        Val::Cell(self.cells.len() as u64 - 1)
+    }
+
     fn slot(&mut self, x: &Val) -> Res<&mut Val> {
         match x {
             Val::Ref(i) => self.refs.get_mut(*i as usize).ok_or(Trap::danglingRef),
@@ -218,6 +271,24 @@ impl Rt {
             (Sys::Initializing, 0) => Val::bool(!self.initialized),
             (Sys::EndInit, 0) => {
                 self.initialized = true;
+                Val::UNIT
+            }
+            (Sys::ThreadPure, 1) => self.new_cell(Some(x)),
+            (Sys::ThreadState, 1) => Val::num(Ty::U8, if self.cell(&x)?.is_some() { 2 } else { 0 }),
+            (Sys::NewCell, 0) => {
+                let c = self.new_cell(None);
+                self.ctor(PROMISE, 0, [c])
+            }
+            (Sys::ResolveCell, 2) => {
+                let c = match &y {
+                    Val::C1(o) if o.head.tag() == PROMISE => &o.fields[0],
+                    _ => return Err(Trap::notPromise),
+                };
+                let v = self.ctor(1, 0, [x]);
+                let c = self.cell(c)?;
+                if c.is_none() {
+                    *c = Some(v);
+                }
                 Val::UNIT
             }
             (Sys::MkCtor, 3) => Val::make(&x, &y, &z, &mut self.ids)?,

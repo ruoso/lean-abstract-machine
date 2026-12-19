@@ -31,7 +31,7 @@ There are two implementations of the machine. The one in Lean is the reference. 
 
 The times for Rust don't include writing the program's image, which takes about 5 seconds. An image can be used again for any file with the same imports.
 
-There is also a translation from Lean to Rust, so that nothing needs to be interpreted. It works for small programs so far, and not yet for the compiler. Times in milliseconds:
+There is also a translation from Lean to Rust, so that nothing needs to be interpreted. Times in milliseconds for small programs:
 
 | | Lean | Translated to Rust | Interpreted in Rust |
 |---|---|---|---|
@@ -44,9 +44,11 @@ There is also a translation from Lean to Rust, so that nothing needs to be inter
 | `table`: a hash table | 59 | 331 | 1710 |
 | `sieve`: a large array | 92 | 638 | 3522 |
 
+The whole compiler becomes 9 million lines of Rust, in 164 crates that Cargo can build side by side. The build takes 10 minutes on a processor with 8 cores and 16 threads, and makes a program of 340 MB. Its initialization of Lean takes 0.11 s.
+
 What does not work yet:
 
-- **Translating the compiler to Rust.** Translated programs can't use tasks or promises yet, and the compiler has about 190,000 functions, where these programs have up to 100.
+- **Running the translated compiler.** All of it builds, and runs Lean's initialization, with the same result as on the machine. But translated programs can't start threads or wait for them yet, which compiling a file needs.
 
 - **Size.** Only `Init` has been tried. Loading it takes 12 million objects, and 1.3 GB in Rust or 3.6 GB in Lean. `import Lean` would need several times that, and Mathlib far more.
 - **Compiled output.** The machine writes an export for proof checkers, but no `.olean` file, so imported modules still have to be compiled by Lean.
@@ -81,6 +83,7 @@ The main proved result is `schedule_independence`: if any schedule runs a progra
 ```
 lake build       # also checks the proofs and runs the quick tests
 tests/run.sh     # compiles files on the machine and compares; several minutes, up to 9 GB of memory
+tests/compiler.sh  # translates the whole compiler to Rust and builds it; ten minutes, 9 GB of memory
 ```
 
 There are no dependencies beyond the Lean version in `lean-toolchain`, and Cargo for the machine in Rust. To compile a file and check the result:

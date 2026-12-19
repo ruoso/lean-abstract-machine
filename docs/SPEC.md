@@ -199,7 +199,9 @@ It differs from the machine in these ways:
 - Steps aren't counted, so a limit on them needs something else, such as counting calls.
 - Fixed-width numbers are checked when they are passed to a function. So a value of the wrong type can trap earlier.
 - A chain of calls at the end of functions may use stack, unless a function calls itself.
-- Tasks, promises and waiting are traps. Suspending a thread needs a way to leave compiled code and come back to it.
+- Starting a thread is a trap, and so is waiting for a result that isn't there yet. Suspending a thread needs a way to leave compiled code and come back to it. Finished tasks, and promises that nobody waits for, work.
+
+A large program becomes many crates, because Rust compiles one crate mostly on one processor, and all of it in memory. Crates can't refer to each other in circles, so functions that call each other stay together: in all of Lean, 70 at most. `tests/compiler.sh` translates the whole compiler, builds it, and runs Lean's initialization.
 
 ### Code compiled during the run
 

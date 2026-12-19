@@ -120,6 +120,7 @@ unsafe def main (args : List String) : IO UInt32 := do
   let stops := args.filterMap fun a => (a.dropPrefix? "--at=").bind (·.toNat?)
   let rust? := args.findSome? fun a => (a.dropPrefix? "--rust=").map (·.toString)
   let image? := args.findSome? fun a => (a.dropPrefix? "--image=").map (·.toString)
+  let options := args
   let args := args.filter (!·.startsWith "--")
   let mainName :: rest := args | throw (.userError "usage: leanmachine MAIN [FILE [MODULE]]")
   let input ← match rest with
@@ -169,7 +170,20 @@ unsafe def main (args : List String) : IO UInt32 := do
       pure built
     else
       pure <| Load.build env (`LeanMachine.Compile ++ main) `LeanMachine.Support
-        (args := if compiling then 3 else 1) (table := Load.codeOf env inProgram)
+        (args := if compiling then 3 else 1) (table := Load.codeOf env inProgram ++
+          -- A program in Rust has the compiler too, to see how that goes.
+          if rust?.isSome then #[`LeanMachine.Compile.compileWith] else #[])
+  if let (some path, true) := (rust?, bench?.isNone) then
+    let modules := Load.modulesOf env
+    let size := (options.findSome? fun a => (a.dropPrefix? "--size=").bind (·.toNat?)).getD 30000
+    let plan := ToRust.plan built.program (fun f => (built.names[f]?.bind (modules[·]?)).getD env.header.moduleNames.size) size
+    let total := plan.sizes.foldl (· + ·) 0
+    IO.eprintln s!"{plan.crates.size} crates, {total} instructions, largest group {plan.largest}, largest crate {plan.sizes.foldl max 0}, {plan.level.foldl max 0 + 1} levels, longest path {plan.path}"
+    let t1 ← IO.monoMsNow
+    IO.eprintln s!"planned in {t1 - t0} ms"
+    ToRust.writeCrates path ((← IO.FS.realPath "rust").toString) built.program built.names
+      (Load.sourceOf env).decl? built.start plan
+    IO.eprintln s!"written in {(← IO.monoMsNow) - t1} ms"
   if rust?.isSome && image?.isNone then return 0
   let prog := built.program
   IO.eprintln s!"{prog.size} functions, {built.missing.size} untranslated"
