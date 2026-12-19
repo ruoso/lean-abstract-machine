@@ -22,7 +22,7 @@ machine() { (ulimit -s unlimited -v "${LIMIT_KB:-12000000}"; timeout 1800 "$exe"
 # same number of steps.
 same() { # NAME PROGRAM [FILE MODULE]: the run in Lean wrote NAME.machine and NAME.err
   "$exe" "${@:2}" --image="$out/$1.img" 2> "$out/$1.img.err" || { bad "$1: no image"; return 1; }
-  ${KEEP:+cp "$out/$1.img" "$KEEP"}; timeout 1800 "$rust" "$out/$1.img" "${@:3}" > "$out/$1.rust" 2> "$out/$1.rust.err"
+  timeout 1800 "$rust" "$out/$1.img" "${@:3}" > "$out/$1.rust" 2> "$out/$1.rust.err"
   rm "$out/$1.img"
   cmp "$out/$1.machine" "$out/$1.rust" || { bad "$1: Rust prints something else"; return 1; }
   local a b

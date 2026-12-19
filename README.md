@@ -22,11 +22,18 @@ Lean's own compiler runs on the machine. The tests compile these files and compa
 
 Lean's kernel then checks each result. Files with a mistake give the same error messages as Lean.
 
-It is slow. The Prelude takes 1.9 billion machine steps, three to four minutes against four seconds for Lean. A small file that imports `Init` takes 25 to 45 seconds, of which about 10 go to loading.
+There are two implementations of the machine. The one in Lean is the reference. The one in Rust is faster, and the tests check that it prints the same after the same number of steps. Both are interpreters, and still much slower than Lean itself:
+
+| | Steps | Machine in Lean | Machine in Rust | Lean |
+|---|---|---|---|---|
+| `Init/Prelude.lean` | 1.9 billion | 170 s | 36 s | 2.7 s |
+| A small file that imports `Init` | 250 million | 29 s | 7.5 s | 1.2 s |
+
+The times for Rust don't include writing the program's image, which takes about 5 seconds. An image can be used again for any file with the same imports.
 
 What does not work yet:
 
-- **Size.** Only `Init` has been tried. Loading it takes 12 million objects and over 2 GB. `import Lean` would need several times that, and Mathlib far more.
+- **Size.** Only `Init` has been tried. Loading it takes 12 million objects, and 1.3 GB in Rust or 3.6 GB in Lean. `import Lean` would need several times that, and Mathlib far more.
 - **Compiled output.** The machine writes an export for proof checkers, but no `.olean` file, so imported modules still have to be compiled by Lean.
 - **An independent checker.** The results have only been checked by Lean's own kernel, not by a separately written one.
 
@@ -60,13 +67,21 @@ lake build       # also checks the proofs and runs the quick tests
 tests/run.sh     # compiles files on the machine and compares; several minutes, up to 9 GB of memory
 ```
 
-There are no dependencies beyond the Lean version in `lean-toolchain`. To compile a file and check the result:
+There are no dependencies beyond the Lean version in `lean-toolchain`, and Cargo for the machine in Rust. To compile a file and check the result:
 
 ```
 ulimit -s unlimited
 leanmachine=.lake/build/bin/leanmachine
 $leanmachine compile FILE MODULE > out.ndjson   # on the machine; add --native to use Lean
 $leanmachine check out.ndjson IMPORT...         # with Lean's kernel; name the modules that FILE imports
+```
+
+To use the machine in Rust, write an image first:
+
+```
+(cd rust && cargo build --release)
+$leanmachine compile FILE MODULE --image=program.img
+rust/target/release/lean-machine program.img FILE MODULE > out.ndjson
 ```
 
 `check` lists the axioms that FILE itself declares. It doesn't list those that its proofs use from imported modules.

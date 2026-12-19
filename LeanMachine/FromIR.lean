@@ -221,6 +221,8 @@ structure Code where
   /-- Variables that will not be used again, but still hold a value. They are
   forgotten at their last use, or failing that by a `drop`. -/
   dead : Vars := 0
+  /-- Whether it may call something. -/
+  calls : Bool := false
 
 /-- What the translation of a body needs to know. -/
 structure Scope where
@@ -231,6 +233,9 @@ structure Scope where
   /-- How many bindings there are. -/
   depth : Nat := 0
   erased : Option Nat := none
+  /-- Fields taken from an object. The IR does not count these references, so it does not say
+  where they end either. -/
+  fields : Vars := 0
   /-- The join points in scope, most recent first, with the variables each uses. -/
   joins : List (Index × Vars) := []
 
@@ -348,9 +353,14 @@ def expr (s : Scope) (live : Vars) (ty : IRType) : Expr → Except Reason Core.E
   | .lit (.str s) => return .lit (.str s)
   | .isShared _ => return .lit (.uint .u8 1)
 
+def isCall : Expr → Bool
+  | .fap .. | .ap .. => true
+  | _ => false
+
 partial def body (s : Scope) : FnBody → Except Reason Code
   | .vdecl x ty e b => do
     let inner := s.push x
+    let inner := if e matches .proj .. then { inner with fields := inner.fields.add x } else inner
     let c ← body inner b
     -- A value that is never used is forgotten at once.
     let c := if c.dead.has x then
@@ -363,18 +373,19 @@ partial def body (s : Scope) : FnBody → Except Reason Code
       | .reset _ y => if live.has y then c.dead else c.dead.add y
       | _ => c.dead
     return { body := .bind (← expr s live ty e) c.body, live := live ||| used,
-             dead := dead ^^^ (dead &&& used) }
+             dead := dead ^^^ (dead &&& used), calls := isCall e || c.calls }
   | .jdecl j xs v b => do
     let inner := xs.foldl (fun s x => s.push x.x) s
     let v ← body inner v >>= inner.drops
     let live := xs.foldl (fun l x => l.remove x.x) v.live
     let c ← body { s with joins := (j.idx, live) :: s.joins } b
-    return { c with body := .join xs.size v.body c.body }
+    return { c with body := .join xs.size v.body c.body, calls := v.calls || c.calls }
   | .set x i y b => do
     let c ← body s b
     let live := c.live.add x
     let used := addArgs 0 #[y]
-    return { body := .setField (← s.lvl x) i (← s.arg live y) c.body, live := live ||| used,
+    return { c with
+             body := .setField (← s.lvl x) i (← s.arg live y) c.body, live := live ||| used,
              dead := (c.dead ^^^ (c.dead &&& used)).remove x }
   | .uset x n y b => scalar s x n 0 8 y b
   | .sset x n o y ty b => do
@@ -386,7 +397,7 @@ partial def body (s : Scope) : FnBody → Except Reason Code
     scalar s x n o width y b
   | .setTag x tag b => do
     let c ← body s b
-    return { body := .setTag (← s.lvl x) tag c.body, live := c.live.add x, dead := c.dead.remove x }
+    return { c with body := .setTag (← s.lvl x) tag c.body, live := c.live.add x, dead := c.dead.remove x }
   | .inc _ _ _ _ b => body s b
   | .dec x _ _ _ b | .del x b => do
     let c ← body s b
@@ -395,14 +406,18 @@ partial def body (s : Scope) : FnBody → Except Reason Code
     let i ← s.lvl x
     let mut branches := #[]
     let mut dflt := none
-    let mut live : Vars := 0
-    for alt in alts do
-      let c ← body s alt.body >>= s.drops
-      live := live ||| c.live
+    let codes ← alts.mapM (body s ·.body)
+    let live : Vars := codes.foldl (· ||| ·.live) 0
+    for alt in alts, c in codes do
+      -- A field that only other branches use would be shared during the calls of this one, and
+      -- so be copied when it is updated.
+      let unused := (live &&& s.fields) ^^^ (live &&& s.fields &&& c.live)
+      let c ← s.drops (if c.calls then { c with dead := c.dead ||| unused } else c)
       match alt with
       | .ctor i _ => branches := branches.push (i.cidx, c.body)
       | .default _ => dflt := some c.body
-    return { body := .case i branches.toList dflt, live := live.add x }
+    return { body := .case i branches.toList dflt, live := live.add x,
+             calls := codes.any (·.calls) }
   | .ret x => return { body := .ret (← s.arg 0 x), live := addArgs 0 #[x] }
   | .jmp j ys => do
     let rec find (k : Nat) : List (Index × Vars) → Except Reason (Nat × Vars)
@@ -415,7 +430,8 @@ where
   scalar (s : Scope) (x : VarId) (n o width : Nat) (y : VarId) (b : FnBody) : Except Reason Code := do
     let c ← body s b
     let live := c.live.add x
-    return { body := .setScalar (← s.lvl x) n o width (← s.var live y) c.body, live := live.add y,
+    return { c with
+             body := .setScalar (← s.lvl x) n o width (← s.var live y) c.body, live := live.add y,
              dead := (c.dead.remove x).remove y }
 
 /-- Translate one declaration, with the reason if it is not supported. -/

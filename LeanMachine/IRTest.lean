@@ -282,6 +282,47 @@ def thunks (n : Nat) : Nat :=
 
 #eval check ``thunks #[toVal 9] (thunks 9)
 
+structure Seen where
+  found : Array Nat
+  count : Nat
+
+@[noinline] def look (a : Array Nat) (i : Nat) : Option Nat := a[i]?
+
+/-- Looks in a table, and calls itself before it updates the table. -/
+def visit (n : Nat) (s : Seen) : Seen :=
+  match look s.found n with
+  | some _ => s
+  | none =>
+    match n with
+    | 0 => { s with found := s.found.push 0 }
+    | k + 1 =>
+      let s := visit k s
+      { s with found := s.found.push n, count := s.count + 1 }
+
+/-- Whether binding `x` may still hold a value at a call of function `f`. -/
+partial def heldAtCall (x : Nat) (f : FnId) : Body → Bool
+  | .bind (.fap g _) b => g == f || heldAtCall x f b
+  | .bind _ b | .setField _ _ _ b | .setScalar _ _ _ _ _ b | .setTag _ _ b => heldAtCall x f b
+  | .drop y b => y != x && heldAtCall x f b
+  | .join _ j b => heldAtCall x f j || heldAtCall x f b
+  | .case _ alts d => alts.any (heldAtCall x f ·.2) || d.any (heldAtCall x f)
+  | _ => false
+
+/-- If `visit` kept its reference to the table, the function it calls would have to copy it. -/
+def visited (n : Nat) : Array Nat × Nat := let s := visit n ⟨#[], 0⟩; (s.found, s.count)
+
+#eval check ``visited #[toVal 6] (visited 6)
+
+open Lean in
+#eval show CoreM Unit from do
+  let r ← ofExcept (FromIR.translate (← getEnv) ``visit)
+  -- The bindings are the two parameters, an erased value, and the two fields.
+  let some f := r.program[0]? | throwError "no program"
+  for field in [3, 4] do
+    if heldAtCall field 0 f.body then throwError "field {field} is shared during the call"
+  -- The state itself is moved, but it is not dropped, so this must be noticed.
+  unless heldAtCall 1 0 f.body do throwError "the call was not found"
+
 @[extern "a_c_function"]
 opaque unknown (n : Nat) : Nat
 

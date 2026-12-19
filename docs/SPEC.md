@@ -160,6 +160,8 @@ Specified. An implementation must limit steps and memory, including call depth, 
 
 References, thunks and finished tasks are never reclaimed in the current implementation.
 
+Two implementations exist: the runner in Lean, which is the reference, and one in Rust (`rust/`). The Rust one is safe code without dependencies, but nothing about it is proved. It reads its program from an image that Lean writes, and the imported files from disk before the program starts. Both number their allocations alike and count the same steps, so the tests compare step counts as well as output. They also compare each primitive operation on many arguments.
+
 Array and string updates must take constant (amortized) time when the old value is no longer used. Moving a value at its last use achieves this in the runner. Stating it precisely is open.
 
 ## 8. From Lean's IR
@@ -177,6 +179,8 @@ Implemented in `FromIR.lean`, and tested by comparing results with Lean's own in
 | An `@[extern]` function | The primitive for its C name, or a trap that names it |
 
 Giving a name to an updated copy is right only if nothing else still refers to the old value, which the IR guarantees.
+
+The IR doesn't count the references to a field that it only looks at. If one branch uses such a field and another doesn't, the translation adds a `drop` to the other one when it makes calls. Otherwise the function would still hold, say, a hash table while the function it calls updates it, and every such update would copy the table.
 
 C functions that Lean exports itself are linked by name. Anything else is a trap when it is called.
 
