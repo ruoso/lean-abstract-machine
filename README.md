@@ -26,21 +26,21 @@ There are two implementations of the machine. The one in Lean is the reference. 
 
 | | Steps | Machine in Lean | Machine in Rust | Translated to Rust | Lean |
 |---|---|---|---|---|---|
-| `Init/Prelude.lean` | 1.9 billion | 170 s | 36 s | 6.5 s | 2.6 s |
+| `Init/Prelude.lean` | 1.9 billion | 170 s | 36 s | 6.0 s | 2.6 s |
 | A small file that imports `Init` | 250 million | 29 s | 7.5 s | 2.1 s | 1.2 s |
 
 The times for Rust don't include writing the program's image, which takes about 5 seconds. An image can be used again for any file with the same imports.
 
-The translated compiler is 12 million lines of Rust, in 263 crates that Cargo can build side by side. The build takes 15 minutes on a processor with 8 cores and 16 threads, and makes a program of 350 MB that can compile any file.
+The translated compiler is 12 million lines of Rust, in 263 crates that Cargo can build side by side. A full build takes about 25 minutes with 12 jobs on a processor with 8 cores and 16 threads, and makes a program of 320 MB that can compile any file. After that, Cargo only builds the crates that have changed, and those that depend on them.
 
 It runs Lean's tasks in parallel, as Lean does. Seconds on the same processor, where Lean also writes the same output:
 
 | | `--threads=1` | 16 threads | Lean |
 |---|---|---|---|
-| `Init/Prelude.lean` | 9.0 | 6.5 | 2.6 |
-| `Init/Data/Nat/Lemmas.lean` | 13.3 | 6.4 | 2.5 |
-| `Init/Data/Array/Lemmas.lean` | 35 | 14.4 | 4.6 |
-| `Init/Data/BitVec/Lemmas.lean` | 64 | 22.3 | 9.9 |
+| `Init/Prelude.lean` | 8.8 | 6.0 | 2.6 |
+| `Init/Data/Nat/Lemmas.lean` | 12.8 | 6.2 | 2.5 |
+| `Init/Data/Array/Lemmas.lean` | 34 | 13.3 | 4.6 |
+| `Init/Data/BitVec/Lemmas.lean` | 61 | 21.4 | 9.9 |
 
 Times in milliseconds for small programs:
 

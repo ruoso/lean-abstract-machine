@@ -183,19 +183,26 @@ unsafe def main (args : List String) : IO UInt32 := do
   if let (some path, true) := (rust?, bench?.isNone) then
     let modules := Load.modulesOf env
     let size := (options.findSome? fun a => (a.dropPrefix? "--size=").bind (·.toNat?)).getD 30000
-    let plan := ToRust.plan built.program (fun f => (built.names[f]?.bind (modules[·]?)).getD env.header.moduleNames.size) size
+    let ids := ToRust.numbers built.names
+    -- What was written there before.
+    let old := (path : System.FilePath) / "plan.txt"
+    let earlier ← if ← old.pathExists then pure ((ToRust.Earlier.parse (← IO.FS.readFile old)).getD #[]) else pure #[]
+    let plan := ToRust.plan built.program (fun f => (built.names[f]?.bind (modules[·]?)).getD env.header.moduleNames.size) size ids earlier
     let total := plan.sizes.foldl (· + ·) 0
     IO.eprintln s!"{plan.crates.size} crates, {total} instructions, largest group {plan.largest}, largest crate {plan.sizes.foldl max 0}, {plan.level.foldl max 0 + 1} levels, longest path {plan.path}"
     let small ← Types.smallResults env ToRust.maxOut
     let t1 ← IO.monoMsNow
     IO.eprintln s!"planned in {t1 - t0} ms"
-    ToRust.writeCrates path ((← IO.FS.realPath "rust").toString) built.program built.names
-      (Load.sourceOf env).decl? (small[·]?) built.start (built.table.map (·.2.2)) plan
-    IO.eprintln s!"written in {(← IO.monoMsNow) - t1} ms"
+    let changed ← ToRust.writeCrates path ((← IO.FS.realPath "rust").toString) built.program built.names
+      (Load.sourceOf env).decl? (small[·]?) built.start (built.table.map (·.2.2)) plan ids
+    IO.eprintln s!"written in {(← IO.monoMsNow) - t1} ms, {changed} crates changed"
   if let some path := args? then
     -- Only what the file imports: it can declare the names of other modules itself.
     let entries : Std.HashMap Name (Nat × FnId) := built.table.foldl (fun s (n, e) => s.insert n e) {}
-    let (table, ids) := Load.tableVal ((Load.codeOf env inProgram).filterMap fun n => (entries[n]?).map (n, ·)) 0
+    -- Programs in Rust have their functions by other numbers.
+    let numbers := ToRust.numbers built.names
+    let (table, ids) := Load.tableVal ((Load.codeOf env inProgram).filterMap fun n =>
+      (entries[n]?).map fun (arity, f) => (n, arity, numbers[f]!)) 0
     IO.FS.writeBinFile path (Image.image #[] #[] built.start (← Olean.paths modules) #[table] ids)
   if (rust?.isSome || args?.isSome) && image?.isNone then return 0
   let prog := built.program

@@ -241,6 +241,16 @@ With `--threads=1` the order is the interpreter's, and so is the number of alloc
 
 A large program becomes many crates, because Rust compiles one crate mostly on one processor, and all of it in memory. Crates can't refer to each other in circles, so functions that call each other stay together: in all of Lean, 70 at most. `tests/compiler.sh` translates the whole compiler, builds it, and compiles files with it.
 
+After a small change to the program, most crates should stay as they are, so that Cargo doesn't compile them again. So nothing in the text of a crate depends on the rest of the program:
+
+- The number of a function comes from a hash of its name, not from its position.
+- Each crate has its own tables of literals, constants and functions that it makes closures of. When the program starts, the runtime finds the position of each of those functions.
+- The generator writes its plan to `plan.txt`. The next time, functions stay in the crates where they were, if the crates still don't refer to each other in circles.
+
+Cargo does compile again the crates that depend on a changed one, even if nothing they use has changed. A change to the runtime or to the generator can still change everything.
+
+The program is built for a fixed place in memory (`relocation-model=static`). Otherwise the code gets the address of everything in other crates from a table, which costs more than 4% of the instructions.
+
 The translated compiler has all of Lean's functions, so that it can compile any file. Its table of functions to call has only those that the file imports, because a file can declare the names of other modules itself.
 
 ### Code compiled during the run

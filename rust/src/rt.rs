@@ -7,12 +7,15 @@
 pub use crate::image::Sys;
 pub use crate::prim::{look, look1, look2, look3, Bin, Cmp, IntOp, Prim};
 pub use crate::val::*;
+use crate::image::Index;
 use crate::threads::{lock, Lazy, Shared, Slot};
 use std::io::Write;
 pub use std::mem::ManuallyDrop;
 use std::mem::take;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::AtomicU32;
+pub use std::sync::OnceLock;
+use std::sync::Mutex;
 
 /// A function as closures call it. Takes its arguments out of a list of the right length, and
 /// leaves nothing there that has to be freed.
@@ -25,11 +28,34 @@ pub enum Lit {
     Nat(&'static [u64]),
 }
 
-/// What one crate of a compiled program has.
+/// What one crate of a compiled program has. Nothing here depends on other crates, so one that has
+/// not changed doesn't have to be compiled again.
 pub struct Part {
-    /// The functions that closures can refer to: number, arity and code.
+    /// The functions that closures can refer to: number, arity and code. The number comes from the
+    /// name of the function.
     pub fns: &'static [(u32, u32, Entry)],
     pub lits: &'static [Lit],
+    /// The literals as values, once the program runs.
+    pub values: &'static [OnceLock<Val>],
+    /// The functions that this crate makes closures of.
+    pub uses: &'static [Fun],
+}
+
+/// A function that may be in any crate.
+pub struct Fun {
+    id: u32,
+    /// Where it is in the table of this program.
+    index: AtomicU32,
+}
+
+impl Fun {
+    pub const fn new(id: u32) -> Fun {
+        Fun { id, index: AtomicU32::new(0) }
+    }
+    #[inline(always)]
+    pub fn at(&self) -> u32 {
+        self.index.load(Relaxed)
+    }
 }
 
 fn no_entry(m: &mut Rt, _: &mut [Val]) -> Val {
@@ -142,8 +168,6 @@ pub struct Rt {
     pub(crate) last: u64,
     /// Up to which one they are counted.
     pub(crate) counted: u64,
-    /// Literals that need memory.
-    pub lits: &'static [Val],
     pub(crate) shared: &'static Shared,
     /// Which of Lean's threads is running: 0 for the main one.
     pub(crate) current: u64,
@@ -154,9 +178,8 @@ pub struct Rt {
 
 const USAGE: &str = "usage: PROGRAM [--threads=N] [--args=IMAGE] [FILE [MODULE]]";
 
-/// Run a program of `n` functions, starting with `start`. The literals of all parts are numbered in
-/// order. The image on the command line has no code, only arguments.
-pub fn main_(n: usize, parts: &'static [&'static Part], start: Entry) -> ! {
+/// Run a program, starting with `start`. The image on the command line has no code, only arguments.
+pub fn main_(parts: &'static [&'static Part], start: Entry) -> ! {
     let (args, image, threads) = match options() {
         Ok(x) => x,
         Err(e) => {
@@ -165,25 +188,37 @@ pub fn main_(n: usize, parts: &'static [&'static Part], start: Entry) -> ! {
         }
     };
     crate::with_stack(Some(threads), move || {
-        let (mut args, ids) = match arguments(&args, image) {
+        let n = parts.iter().map(|p| p.fns.len()).sum::<usize>();
+        let mut fns: Vec<(u32, Entry)> = Vec::with_capacity(n + 1);
+        let mut index = Index::with_capacity_and_hasher(n, Default::default());
+        fns.push((0, no_entry));
+        for p in parts {
+            for &(id, arity, f) in p.fns {
+                index.insert(id, fns.len() as u32);
+                fns.push((arity, f));
+            }
+        }
+        for p in parts {
+            for f in p.uses {
+                // If there is none, it is the one that traps.
+                f.index.store(index.get(&f.id).copied().unwrap_or(0), Relaxed)
+            }
+            for (l, v) in p.lits.iter().zip(p.values) {
+                let _ = v.set(match l {
+                    Lit::Str(s) => Val::str(s.to_string()),
+                    Lit::Nat(n) => Val::big_nat(n.to_vec()),
+                });
+            }
+        }
+        let (mut args, ids) = match arguments(&args, image, index) {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("{e}");
                 return 2;
             }
         };
-        let (mut fns, mut lits): (Vec<(u32, Entry)>, _) = (vec![(0, no_entry); n], vec![]);
-        for p in parts {
-            for &(i, arity, f) in p.fns {
-                fns[i as usize] = (arity, f);
-            }
-            lits.extend(p.lits.iter().map(|l| match l {
-                Lit::Str(s) => Val::str(s.to_string()),
-                Lit::Nat(n) => Val::big_nat(n.to_vec()),
-            }));
-        }
         // It is there until the program ends.
-        let mut m = Rt::new(Box::leak(Box::new(Shared::new(threads, ids, fns, lits))));
+        let mut m = Rt::new(Box::leak(Box::new(Shared::new(threads, ids, fns))));
         m.enter();
         let v = start(&mut m, &mut args);
         m.finished(v)
@@ -209,13 +244,13 @@ fn options() -> Result<(Vec<String>, Option<String>, usize), String> {
     Ok((names, image, threads))
 }
 
-fn arguments(names: &[String], image: Option<String>) -> Result<(Vec<Val>, u64), String> {
+fn arguments(names: &[String], image: Option<String>, fns: Index) -> Result<(Vec<Val>, u64), String> {
     let input = crate::input(&names.iter().collect::<Vec<_>>())?.ok_or(USAGE)?;
     match image {
         None => Ok((vec![Val::str(input)], 0)),
         Some(path) => {
             let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-            crate::arguments(&crate::image::Reader::new(&bytes).image()?, input)
+            crate::arguments(&crate::image::Reader::new(&bytes).image()?, input, Some(fns))
         }
     }
 }
@@ -248,7 +283,7 @@ pub fn uint(ty: Ty, r: Res<Val>) -> Res<u64> {
 
 impl Rt {
     pub(crate) fn new(shared: &'static Shared) -> Rt {
-        Rt { ids: 0, last: 0, counted: 0, lits: &shared.lits, shared, current: 0, empty: Empty::default(), held: Default::default() }
+        Rt { ids: 0, last: 0, counted: 0, shared, current: 0, empty: Empty::default(), held: Default::default() }
     }
     #[cold]
     #[inline(never)]
@@ -495,24 +530,31 @@ impl Rt {
 
     /// The value of a function without parameters, computed when it is first needed.
     #[inline]
-    pub fn constant(&mut self, i: usize, f: fn(&mut Rt) -> Val) -> Val {
-        match self.shared.consts[i].get() {
+    pub fn constant(&mut self, place: &'static OnceLock<Val>, f: fn(&mut Rt) -> Val) -> Val {
+        match place.get() {
             Some(v) => v.clone(),
-            None => self.compute(i, f),
+            None => self.compute(place, f),
         }
     }
     /// If another thread does the same and is finished first, its value counts.
     #[inline(never)]
-    fn compute(&mut self, i: usize, f: fn(&mut Rt) -> Val) -> Val {
+    fn compute(&mut self, place: &'static OnceLock<Val>, f: fn(&mut Rt) -> Val) -> Val {
         let v = f(self);
-        let place = &self.shared.consts[i];
         match place.set(v.clone()) {
             Ok(()) => v,
             Err(_) => place.get().cloned().unwrap_or(v),
         }
     }
-    pub fn set_constant(&mut self, i: usize, v: Val) -> Val {
-        if self.shared.consts[i].set(v).is_err() {
+    /// A literal that needs memory.
+    #[inline(always)]
+    pub fn lit(&mut self, place: &'static OnceLock<Val>) -> Val {
+        match place.get() {
+            Some(v) => v.clone(),
+            None => self.stop(Trap::unreachable),
+        }
+    }
+    pub fn set_constant(&mut self, place: &'static OnceLock<Val>, v: Val) -> Val {
+        if place.set(v).is_err() {
             self.missing("a second value for a constant")
         }
         Val::UNIT

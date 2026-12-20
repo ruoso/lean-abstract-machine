@@ -381,19 +381,36 @@ structure Ctx where
   closed : Bool := true
   /-- The crate that has each function. Empty if there is only one. -/
   home : Array Nat := #[]
+  /-- The number of each function in the program's text: see `numbers`. -/
+  ids : Array Nat := #[]
   deriving Inhabited
 
-/-- How this function refers to another one. -/
-def Ctx.path (c : Ctx) (f : FnId) : String :=
+/-- A number below `2 ^ 32` for each function, from its name. With its position, one new function would
+change the text of all crates, and Cargo would compile all of them again. -/
+def numbers (names : Array Name) : Array Nat := Id.run do
+  let mut seen : Std.HashSet UInt32 := {}
+  let mut out := .emptyWithCapacity names.size
+  for n in names do
+    let mut h := n.hash
+    -- Among half a million functions, about thirty have to try again.
+    while seen.contains h.toUInt32 do h := mixHash h 1
+    seen := seen.insert h.toUInt32
+    out := out.push h.toUInt32.toNat
+  return out
+
+def Ctx.id (c : Ctx) (f : FnId) : Nat := c.ids[f]?.getD 0
+
+/-- How this function refers to another one, or with the letter `K`, to the place for its value. -/
+def Ctx.path (c : Ctx) (f : FnId) (letter : String := "f") : String :=
   let there := c.home[f]?.getD 0
-  if there == c.home[c.self]?.getD 0 then s!"f{f}" else s!"c{there}::f{f}"
+  if there == c.home[c.self]?.getD 0 then s!"{letter}{c.id f}" else s!"c{there}::{letter}{c.id f}"
 
 structure State where
   out : String := ""
-  /-- How many literals other crates have, whose numbers come first. -/
-  before : Nat := 0
   /-- Code for the literals that need memory. -/
   lits : Array String := #[]
+  /-- The functions that closures are made of. -/
+  closures : Array FnId := #[]
   /-- The operations used, with their number of operands. -/
   prims : Array (Prim × Nat) := #[]
   /-- The last number used in a name. -/
@@ -593,9 +610,9 @@ def expr (env : Env) (e : Core.Expr) (rep : Rep) : Gen Env := do
     match literal v with
     | .ok (.inl s) => bindTo k s
     | .ok (.inr s) =>
-      let i := (← get).before + (← get).lits.size
+      let i := (← get).lits.size
       modify fun st => { st with lits := st.lits.push s }
-      bindTo k s!"m.lits[{i}].clone()"
+      bindTo k s!"m.lit(&L[{i}])"
     | .error e => throw e
     return env.push { enum := if let .ctor t #[] ⟨#[]⟩ 0 := v then some t else none }
   | .ctor tag xs scalars =>
@@ -634,12 +651,15 @@ def expr (env : Env) (e : Core.Expr) (rep : Rep) : Gen Env := do
     let (args, env, drops) ← operands env (xs.zip (sig.params.map .ofParam))
     result env drops (call ctx f args) sig.ret
   | .pap f xs =>
-    simple xs .own .val fun a => s!"m.pap({f}, [{list a}])"
+    let i ← match (← get).closures.findIdx? (· == f) with
+      | some i => pure i
+      | none => modifyGet fun st => (st.closures.size, { st with closures := st.closures.push f })
+    simple xs .own .val fun a => s!"m.pap(F[{i}].at(), [{list a}])"
   | .ap x ys =>
     let (args, env, drops) ← operands env ((ys.push x).map (·, .own))
     result env drops (apply rep args) rep
-  | .const f => bindTo k s!"m.constant({f}, {ctx.path f})"; return env.push {}
-  | .setConst f x => simple #[x] .own .val fun a => s!"m.set_constant({f}, {a[0]!})"
+  | .const f => bindTo k s!"m.constant(&{ctx.path f "K"}, {ctx.path f})"; return env.push {}
+  | .setConst f x => simple #[x] .own .val fun a => s!"m.set_constant(&{ctx.path f "K"}, {a[0]!})"
   | .sys op xs =>
     if let some f := sysFn op then
       let (args, env, drops) ← operands env (xs.mapIdx fun i x => (x, if i = 0 then .ref else .own))
@@ -843,7 +863,8 @@ def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State :
   let params := sig.params.mapIdx fun i (rep, borrowed) =>
     if rep == .unit then "" else s!", mut v{i}: {if borrowed then "&'a Val" else Rep.rust rep}"
   let lifetime := if sig.params.any (·.2) then "<'a>" else ""
-  let head := s!"/// {name}\npub fn f{ctx.self}{lifetime}(m: &mut Rt{String.join params.toList}) -> {Rep.rust sig.ret} \{\n"
+  let place := if f.arity = 0 then s!"pub static K{ctx.id ctx.self}: OnceLock<Val> = OnceLock::new();\n" else ""
+  let head := s!"{place}/// {name}\npub fn f{ctx.id ctx.self}{lifetime}(m: &mut Rt{String.join params.toList}) -> {Rep.rust sig.ret} \{\n"
   let env : Env := sig.params.map fun (rep, borrowed) => { rep, borrowed }
   let code := ((prune (.replicate f.arity none) [] f.body).run #[]).1
   let joins := ((joinReps ctx.sigs sig.ret (sig.params.map (·.1)) [] [] code).run #[]).2
@@ -863,13 +884,13 @@ def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State :
     | .unit => s!"m.done(take(a{i}));\n"
     | _ => ""
   let frees := sig.params.mapIdx fun i (_, borrowed) => if borrowed then s!"m.done(take(a{i}));\n" else ""
-  let call := s!"f{ctx.self}(m{String.join args.toList})"
+  let call := s!"f{ctx.id ctx.self}(m{String.join args.toList})"
   let result := match sig.ret with
     | .num t => s!"Val::num({tyName t}, {call})"
     | .out _ => s!"\{ let r = {call}; m.hold(r) }"
     | _ => call
   let slots := list ((Array.range sig.params.size).map (s!"a{·}"))
-  let entry := s!"pub fn e{ctx.self}(m: &mut Rt, a: &mut [Val]) -> Val \{
+  let entry := s!"pub fn e{ctx.id ctx.self}(m: &mut Rt, a: &mut [Val]) -> Val \{
 let [{slots}] = a else \{ m.stop(Trap::arityMismatch) };
 {String.join numbers.toList}let r = {result};
 {String.join frees.toList}r
@@ -957,34 +978,37 @@ partial def closed (b : Body) (acc : Std.HashSet FnId) : Std.HashSet FnId :=
     match d with | some b => closed b acc | none => acc
   | _ => acc
 
-/-- The given functions, and the tables that the runtime needs for them. `lits` is the number of
-literals before these. -/
-def part (prog : Program) (names : Array Name) (sigs : Array Sig) (closures : Std.HashSet FnId)
-    (home : Array Nat) (fs : Array FnId) (lits : Nat) : String × Nat := Id.run do
+/-- The given functions, and the tables that the runtime needs for them. -/
+def part (prog : Program) (names : Array Name) (ids : Array Nat) (sigs : Array Sig)
+    (closures : Std.HashSet FnId) (home : Array Nat) (fs : Array FnId) : String := Id.run do
   let mut out := ""
-  let mut st : State := { before := lits }
+  let mut st : State := {}
   for i in fs do
-    let ctx := { self := i, sigs, home, closed := closures.contains i }
+    let ctx := { self := i, sigs, home, ids, closed := closures.contains i }
     let (code, st') := function ctx (names[i]?.getD `unknown) prog[i]! st
     out := out ++ code
     st := st'
   for (p, n) in st.prims, i in [0:st.prims.size] do out := out ++ primFn i p n
-  out := out ++ "pub static PART: Part = Part {\nfns: &[\n"
+  let id (f : FnId) : Nat := ids[f]?.getD 0
+  out := out ++ s!"static L: [OnceLock<Val>; {st.lits.size}] = [const \{ OnceLock::new() }; {st.lits.size}];\n" ++
+    s!"static F: [Fun; {st.closures.size}] = [{list (st.closures.map (s!"Fun::new({id ·})"))}];\n" ++
+    "pub static PART: Part = Part {\nvalues: &L,\nuses: &F,\nfns: &[\n"
   for i in fs do
-    if closures.contains i then out := out ++ s!"({i}, {prog[i]!.arity}, e{i}),\n"
+    if closures.contains i then out := out ++ s!"({id i}, {prog[i]!.arity}, e{id i}),\n"
   out := out ++ "],\nlits: &[\n"
   for l in st.lits do out := out ++ l ++ ",\n"
-  return (out ++ "],\n};\n", lits + st.lits.size)
+  return out ++ "],\n};\n"
 
-def mainFn (n : Nat) (parts : Array String) (start : String) : String :=
-  s!"static PARTS: [&Part; {parts.size}] = [{list (parts.map ("&" ++ ·))}];\nfn main() \{\nmain_({n}, &PARTS, {start})\n}\n"
+def mainFn (parts : Array String) (start : String) : String :=
+  s!"static PARTS: [&Part; {parts.size}] = [{list (parts.map ("&" ++ ·))}];\nfn main() \{\nmain_(&PARTS, {start})\n}\n"
 
 /-- A whole program. It applies function `start` to its input. -/
 def program (prog : Program) (names : Array Name) (decl? : Name → Option Lean.IR.Decl)
     (small : Name → Option Types.Small) (start : FnId) : String :=
   let closures := prog.foldl (fun s f => closed f.body s) {start}
-  let (code, _) := part prog names (signatures prog names decl? small) closures #[] (Array.range prog.size) 0
-  header ++ code ++ mainFn prog.size #["PART"] s!"e{start}"
+  let ids := numbers names
+  let code := part prog names ids (signatures prog names decl? small) closures #[] (Array.range prog.size)
+  header ++ code ++ mainFn #["PART"] s!"e{ids[start]?.getD 0}"
 
 /-! ## Programs too large for one crate
 
@@ -997,7 +1021,7 @@ partial def calls (b : Body) (acc : Array FnId × Nat) : Array FnId × Nat :=
   let acc := (acc.1, acc.2 + 1)
   match b with
   | .bind e b => calls b <| match e with
-    | .fap f _ | .const f => (acc.1.push f, acc.2)
+    | .fap f _ | .const f | .setConst f _ => (acc.1.push f, acc.2)
     | _ => acc
   | .drop _ b | .setTag _ _ b | .setField _ _ _ b | .setScalar _ _ _ _ _ b => calls b acc
   | .join _ j b => calls b (calls j acc)
@@ -1055,20 +1079,60 @@ structure Plan where
   largest : Nat × Nat
   level : Array Nat
 
+/-- What an earlier plan says: for each crate its level, and the numbers of its functions. -/
+abbrev Earlier := Array (Nat × Array Nat)
+
+/-- The text of a plan, for the next time. -/
+def Plan.text (p : Plan) (ids : Array Nat) : String := Id.run do
+  let mut out := ""
+  for fs in p.crates, l in p.level do
+    out := out ++ " ".intercalate (toString l :: (fs.map fun f => toString ids[f]!).toList) ++ "\n"
+  return out
+
+def Earlier.parse (text : String) : Option Earlier := do
+  let mut out := #[]
+  for line in text.splitOn "\n" do
+    if line.isEmpty then continue
+    match ← (line.splitOn " ").mapM (·.toNat?) with
+    | l :: fs => out := out.push (l, fs.toArray)
+    | [] => none
+  return out
+
 /-- Crates of at most about `limit` instructions. Each has a level, and refers only to crates of
 lower levels, so that those of one level can be compiled at the same time. `module` is the position
-of the module that a function comes from: crates should have what belongs together. -/
-def plan (prog : Program) (module : FnId → Nat) (limit : Nat) : Plan := Id.run do
+of the module that a function comes from: crates should have what belongs together.
+
+Functions stay in the crate that they have in the `earlier` plan, if that is still possible. So after
+a small change most crates are the same, and Cargo doesn't compile them again. -/
+def plan (prog : Program) (module : FnId → Nat) (limit : Nat) (ids : Array Nat := #[]) (earlier : Earlier := #[]) :
+    Plan := Id.run do
   let found := prog.map fun f => calls f.body (#[], 0)
   let edges := found.map (·.1)
   let gs := groups edges
   let size (g : Array FnId) : Nat := g.foldl (fun s f => s + found[f]!.2 + 5) 0
   let mut crates : Array (Array FnId) := #[]
-  let mut sizes := #[]
-  let mut level := #[]
+  let mut sizes : Array Nat := #[]
+  let mut level : Array Nat := #[]
   let mut home : Array Nat := .replicate prog.size 0
   -- The crates of each level that have room, with the module of the last function in each.
   let mut room : Array (Array (Nat × Nat)) := #[]
+  -- Where the earlier plan has each function: the crate and the position in it.
+  let mut at_ : Std.HashMap Nat (Nat × Nat) := {}
+  for (_, fs) in earlier, k in [0:earlier.size] do
+    for f in fs, i in [0:fs.size] do at_ := at_.insert f (k, i)
+  let before (f : FnId) : Option (Nat × Nat) := ids[f]?.bind (at_[·]?)
+  if !earlier.isEmpty then
+    crates := .replicate earlier.size #[]
+    sizes := .replicate earlier.size 0
+    level := earlier.map (·.1)
+    let mut last : Array Nat := .replicate earlier.size 0
+    for f in [0:prog.size] do
+      if let some (k, _) := before f then
+        sizes := sizes.modify k (· + found[f]!.2 + 5)
+        last := last.modify k (max · (module f))
+    for k in [0:earlier.size] do
+      while room.size ≤ level[k]! do room := room.push #[]
+      room := room.modify level[k]! (·.push (k, last[k]!))
   for g in gs do
     let n := size g
     let m := g.foldl (fun p f => max p (module f)) 0
@@ -1082,26 +1146,41 @@ def plan (prog : Program) (module : FnId → Nat) (limit : Nat) : Plan := Id.run
         if below.isEmpty || level[k]! > top then top := level[k]!; below := #[k]
         else if level[k]! = top && !below.contains k then below := below.push k
     let mut k := crates.size
-    if below.size = 1 && sizes[below[0]!]! + n ≤ limit then k := below[0]!
+    let old : Option Nat := (before g[0]!).map Prod.fst
+    let stays := match old with
+      | some c => (below.isEmpty || top < level[c]! || (top = level[c]! && below == #[c])) &&
+          g.all fun f => (before f).map Prod.fst == old
+      | none => false
+    -- Their size counts already where they were.
+    for f in g do
+      if let some (c, _) := before f then sizes := sizes.modify c (· - (found[f]!.2 + 5))
+    if stays then k := old.getD 0
+    else if below.size = 1 && sizes[below[0]!]! + n ≤ limit then k := below[0]!
     else
       let l := if below.isEmpty then 0 else top + 1
       while room.size ≤ l do room := room.push #[]
       -- Prefer a crate with functions of a module nearby.
       let distance (x : Nat × Nat) : Nat := if x.2 ≤ m then m - x.2 else x.2 - m
-      let open_ := room[l]!.filter fun x => sizes[x.1]! + n ≤ limit
+      let open_ : Array (Nat × Nat) := room[l]!.filter fun (x : Nat × Nat) => sizes[x.1]! + n ≤ limit
       let best := open_.foldl (init := none) fun (b : Option (Nat × Nat)) x =>
         match b with | some y => if distance x < distance y then some x else b | none => some x
       let best := if open_.size < 4 then best.filter (distance · < 20) else best
       match best with
       | some (c, _) =>
         k := c
-        room := room.set! l (open_.map fun x => if x.1 = c then (c, m) else x)
+        room := room.set! l (open_.map fun (x : Nat × Nat) => if x.1 = c then (c, m) else x)
       | none =>
         crates := crates.push #[]; sizes := sizes.push 0; level := level.push l
         room := room.set! l (open_.push (k, m))
     crates := crates.modify k (· ++ g)
     sizes := sizes.modify k (· + n)
     for f in g do home := home.set! f k
+  -- What was there before comes first, in the same order.
+  if !earlier.isEmpty then
+    crates := crates.mapIdx fun k fs =>
+      let (old, new) := fs.partition fun f => (before f).any (·.1 == k)
+      let pos (f : FnId) : Nat := ((before f).map (·.2)).getD 0
+      old.qsort (pos · < pos ·) ++ new
   let uses := crates.mapIdx fun k fs =>
     let all : Std.TreeSet Nat := fs.foldl (fun s f => edges[f]!.foldl (fun s c => s.insert home[c]!) s) {}
     all.toArray.filter (· ≠ k)
@@ -1116,10 +1195,11 @@ def Plan.path (p : Plan) : Nat := Id.run do
     ends := ends.set! k (p.sizes[k]! + p.uses[k]!.foldl (fun m u => max m ends[u]!) 0)
   return ends.foldl max 0
 
-/-- Writes a program as a Cargo package, with one more package for each crate of the plan. `runtime`
-is the path of the runtime's package. Closures of the functions in `table` are part of the input. -/
+/-- Writes a program as a Cargo package, with one more package for each crate of the plan. Returns how
+many of those are not as they were. `runtime` is the path of the runtime's package. Closures of the functions in `table` are part of the input. -/
 def writeCrates (dir : System.FilePath) (runtime : String) (prog : Program) (names : Array Name)
-    (decl? : Name → Option Lean.IR.Decl) (small : Name → Option Types.Small) (start : FnId) (table : Array FnId) (p : Plan) : IO Unit := do
+    (decl? : Name → Option Lean.IR.Decl) (small : Name → Option Types.Small) (start : FnId) (table : Array FnId)
+    (p : Plan) (ids : Array Nat) : IO Nat := do
   let sigs := signatures prog names decl? small
   let closures := prog.foldl (fun s f => closed f.body s) (.ofArray (table.push start))
   let manifest (name : String) (uses : Array Nat) (up : String) : String :=
@@ -1127,25 +1207,31 @@ def writeCrates (dir : System.FilePath) (runtime : String) (prog : Program) (nam
     s!"lean-machine = \{ path = \"{runtime}\", features = [\"threads\"] }\n" ++
     String.join (uses.toList.map fun k => s!"c{k} = \{ path = \"{up}c{k}\" }\n")
   IO.eprintln s!"{(sigs.filter (·.ret matches .out _)).size} functions return constructors as Rust values"
-  let mut lits := 0
+  let changed ← IO.mkRef 0
   for fs in p.crates, k in [0:p.crates.size] do
     let at_ := dir / s!"c{k}"
     IO.FS.createDirAll (at_ / "src")
-    let (code, lits') := part prog names sigs closures p.home fs lits
-    lits := lits'
-    write (at_ / "src" / "lib.rs") (header ++ code)
-    write (at_ / "Cargo.toml") (manifest s!"c{k}" p.uses[k]! "../")
+    let a ← write (at_ / "src" / "lib.rs") (header ++ part prog names ids sigs closures p.home fs)
+    let b ← write (at_ / "Cargo.toml") (manifest s!"c{k}" p.uses[k]! "../")
+    if a || b then changed.modify (· + 1)
   let all := Array.range p.crates.size
   IO.FS.createDirAll (dir / "src")
-  write (dir / "Cargo.toml") <| manifest "program" all "" ++
+  let _ ← write (dir / "Cargo.toml") <| manifest "program" all "" ++
     "[workspace]\n[profile.release]\npanic = \"abort\"\n"
-  write (dir / "src" / "main.rs") <| header ++
-    mainFn prog.size (all.map fun k => s!"c{k}::PART") s!"c{p.home[start]!}::e{start}"
+  -- Otherwise the code gets the address of everything in other crates from a table in memory.
+  IO.FS.createDirAll (dir / ".cargo")
+  let _ ← write (dir / ".cargo" / "config.toml") "[build]\nrustflags = [\"-C\", \"relocation-model=static\"]\n"
+  let _ ← write (dir / "src" / "main.rs") <| header ++
+    mainFn (all.map fun k => s!"c{k}::PART") s!"c{p.home[start]!}::e{ids[start]!}"
+  let _ ← write (dir / "plan.txt") (p.text ids)
+  changed.get
 where
-  /-- Cargo compiles again what has been written, so leave a file that is right already. -/
-  write (path : System.FilePath) (text : String) : IO Unit := do
+  /-- Cargo compiles again what has been written, so leave a file that is right already. Says whether
+  it was not. -/
+  write (path : System.FilePath) (text : String) : IO Bool := do
     if ← path.pathExists then
-      if (← IO.FS.readFile path) == text then return
+      if (← IO.FS.readFile path) == text then return false
     IO.FS.writeFile path text
+    return true
 
 end LeanMachine.ToRust

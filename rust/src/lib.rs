@@ -21,13 +21,14 @@ use val::Val;
 const STACK: usize = 4 << 30;
 
 /// The arguments that a program gets: the text `input`, and what the image has, if anything. Also
-/// the last allocation number in them.
-pub fn arguments(image: &image::Image, input: String) -> Result<(Vec<Val>, u64), String> {
+/// the last allocation number in them. `fns` is for `Reader`.
+pub fn arguments(image: &image::Image, input: String, fns: Option<image::Index>) -> Result<(Vec<Val>, u64), String> {
     let mut ids = 0;
     let files = olean::files(&image.files, &mut ids)?;
     let mut args = vec![Val::str(input)];
     let mut reader = image::Reader::new(&image.args);
     reader.ids = ids;
+    reader.fns = fns;
     let n = reader.u64()?;
     if !files.is_empty() || n > 0 {
         args.push(Val::array(files));

@@ -3,7 +3,7 @@
 # the same as the machine, which tests/run.sh compares with Lean. With one thread at a time, it must
 # also allocate as much. With many, the order changes from run to run, so it compiles each file
 # REPEAT times.
-# The build takes 15 minutes with 16 threads, 11 GB of memory, and 4 GB of disk space in rust/target.
+# A full build takes about 25 minutes with 12 jobs, 12 GB of memory, and 4 GB of disk space in rust/target.
 # BUILD_JOBS sets how many crates to build at a time, and JOBS how many files to compile.
 set -u
 cd "$(dirname "$0")/.."

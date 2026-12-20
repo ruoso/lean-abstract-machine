@@ -116,6 +116,27 @@ pub struct Image {
     pub args: Vec<u8>,
 }
 
+/// The positions of functions by their numbers.
+pub type Index = HashMap<u32, u32, std::hash::BuildHasherDefault<Spread>>;
+
+/// The numbers come from hashes already, so this only has to fill the upper bits.
+#[derive(Default)]
+pub struct Spread(u64);
+
+impl std::hash::Hasher for Spread {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(b as u32)
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.0 = (self.0 ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+}
+
 pub struct Reader<'a> {
     pub b: &'a [u8],
     pub p: usize,
@@ -123,13 +144,15 @@ pub struct Reader<'a> {
     pub seen: HashMap<u64, Val>,
     /// Added to allocation numbers.
     pub ids: u64,
+    /// The position of each function, if the image has them by another number.
+    pub fns: Option<Index>,
 }
 
 pub type Read<T> = Result<T, String>;
 
 impl<'a> Reader<'a> {
     pub fn new(b: &'a [u8]) -> Reader<'a> {
-        Reader { b, p: 0, seen: HashMap::new(), ids: 0 }
+        Reader { b, p: 0, seen: HashMap::new(), ids: 0, fns: None }
     }
     pub fn byte(&mut self) -> Read<u8> {
         let b = *self.b.get(self.p).ok_or("the image ends too early")?;
@@ -224,7 +247,11 @@ impl<'a> Reader<'a> {
                 v
             }
             6 => {
-                let f = self.small()?;
+                let f: u32 = self.small()?;
+                let f = match &self.fns {
+                    Some(fns) => *fns.get(&f).ok_or("a closure of an unknown function")?,
+                    None => f,
+                };
                 Val::Clo(Rc::new(Clo { f, args: self.all(Self::val)?.into() }))
             }
             7 => Val::ERASED,

@@ -108,8 +108,6 @@ pub(crate) struct Pool {
 /// What all threads of a program share.
 pub(crate) struct Shared {
     pub fns: Vec<(u32, Entry)>,
-    pub lits: Vec<Val>,
-    pub consts: Vec<OnceLock<Val>>,
     pub initialized: AtomicBool,
     pub out: Mutex<std::io::BufWriter<std::io::Stdout>>,
     /// How many threads may run at the same time.
@@ -157,11 +155,9 @@ impl Pool {
 }
 
 impl Shared {
-    pub fn new(limit: usize, ids: u64, fns: Vec<(u32, Entry)>, lits: Vec<Val>) -> Shared {
+    pub fn new(limit: usize, ids: u64, fns: Vec<(u32, Entry)>) -> Shared {
         Shared {
-            consts: (0..fns.len()).map(|_| OnceLock::new()).collect(),
             fns,
-            lits,
             initialized: AtomicBool::new(false),
             out: Mutex::new(std::io::BufWriter::with_capacity(1 << 16, std::io::stdout())),
             limit,
