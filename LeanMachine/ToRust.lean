@@ -39,6 +39,9 @@ inductive Rep where
   | unit
   /-- As an `Out<n>`: a constructor without scalars, of which at most `n` fields are needed. -/
   | out (n : Nat)
+  /-- As a reference to a `Val` that the caller holds, or that stays until the program ends. Only
+  results and parameters of join points are like this: for other bindings see `Local.borrowed`. -/
+  | ref
   deriving BEq, Inhabited
 
 def Rep.ofInt : Option IntTy → Rep
@@ -49,6 +52,8 @@ structure Sig where
   /-- The parameters, and whether each is borrowed. -/
   params : Array (Rep × Bool)
   ret : Rep := .val
+  /-- If it returns a reference, the parameters that this can come from, by bit. -/
+  from_ : Nat := 0
   deriving Inhabited
 
 def Sig.ofDecl (d : Lean.IR.Decl) : Sig where
@@ -60,7 +65,7 @@ def Sig.ofDecl (d : Lean.IR.Decl) : Sig where
   ret := if d.params.isEmpty then .val else .ofInt (FromIR.intTy? d.resultType)
 
 def Rep.rust : Rep → String
-  | .val => "Val" | .num _ => "u64" | .unit => "()" | .out n => s!"Out<{n}>"
+  | .val => "Val" | .num _ => "u64" | .unit => "()" | .out n => s!"Out<{n}>" | .ref => "&Val"
 
 def tyName : IntTy → String
   | .u8 => "Ty::U8" | .u16 => "Ty::U16" | .u32 => "Ty::U32" | .u64 => "Ty::U64" | .usize => "Ty::Usize"
@@ -365,6 +370,61 @@ partial def prune (lits : Array (Option Nat)) (joins : List Nat) (b : Body) :
       return .case x alts (← d.mapM (prune lits joins))
   | .ret _ | .unreachable | .missing _ => return b
 
+/-- What is known of a binding, to find functions that can return references. -/
+structure Origin where
+  /-- If it is a reference to something that outlives the call, the parameters that it can come from.
+  This must hold only if `body` makes it `borrowed`, without a `root`. -/
+  lasts : Option Vars := none
+  /-- It is a constructor without fields. -/
+  enum : Bool := false
+  deriving Inhabited
+
+def orOrigin (a b : Option Vars) : Option Vars := do return (← a) ||| (← b)
+
+/-- Finds the origin of the parameters of all join points, in the order of `joinReps`, and of the
+result. -/
+partial def origins (sigs : Array Sig) (env : Array Origin) (joins : List Nat) (b : Body) :
+    StateM (Array (Array (Option Vars)) × Option Vars) Unit := do
+  let of (x : Var) : Option Vars := (env[x.i]?.getD {}).lasts
+  match b with
+  | .bind e b =>
+    let lasts : Option Vars := match e with
+      | .lit v => match literal v with | .ok (.inr _) => some 0 | _ => none
+      | .const _ => some 0
+      | .proj _ x | .prim (.arrGet _) #[x, _] => of x
+      | .arrGetD d x _ => if (env[d.i]?.getD {}).enum then of x else orOrigin (of d) (of x)
+      | .fap f xs =>
+        match sigs[f]? with
+        | some { ret := .ref, from_, .. } =>
+          (Array.range xs.size).foldl (init := some 0) fun o i => if from_.testBit i then orOrigin o (of xs[i]!) else o
+        | _ => none
+      | _ => none
+    let enum := match e with | .lit (.ctor _ #[] ⟨#[]⟩ 0) => true | _ => false
+    let k := env.size
+    origins sigs (env.push { lasts := if lasts.isSome && borrows none k b (k + 1) then lasts else none, enum }) joins b
+  | .drop _ b | .setField _ _ _ b | .setScalar _ _ _ _ _ b | .setTag _ _ b => origins sigs env joins b
+  | .join n jp b =>
+    let i ← modifyGet fun (s, r) => (s.size, s.push (.replicate n (some 0)), r)
+    origins sigs env (i :: joins) b
+    let k := env.size
+    modify fun (s, r) => (s.modify i (·.mapIdx fun j o => if o.isSome && borrows none (k + j) jp (k + n) then o else none), r)
+    origins sigs (env ++ (← get).1[i]!.map ({ lasts := · })) joins jp
+  | .jmp j ys =>
+    let some i := joins[j]? | return
+    modify fun (s, r) => (s.modify i (·.mapIdx fun k o => orOrigin o (ys[k]?.bind of)), r)
+  | .case _ alts d => do
+    let mut seen : List Nat := []
+    for (tag, b) in alts do
+      unless seen.contains tag do origins sigs env joins b
+      seen := tag :: seen
+    if let some b := d then origins sigs env joins b
+  | .ret x => modify fun (s, r) => (s, orOrigin r (of x))
+  | .unreachable | .missing _ => return
+
+def Sig.origins (sigs : Array Sig) (sig : Sig) (code : Body) : Array (Array (Option Vars)) × Option Vars :=
+  let env := sig.params.mapIdx fun i (_, borrowed) => { lasts := if borrowed then some (1 <<< i) else none }
+  ((ToRust.origins sigs env [] code).run (#[], some 0)).2
+
 structure Join where
   depth : Nat
   /-- How its parameters are held. -/
@@ -436,6 +496,7 @@ def Mode.ofParam : Rep × Bool → Mode
   | (.num t, _) => .uint t
   | (.unit, _) => .unit
   | (.out n, _) => .out n
+  | (.ref, _) => .ref
   | (.val, true) => .ref
   | (.val, false) => .own
 
@@ -445,7 +506,7 @@ def Rep.mode : Rep → Mode := fun r => .ofParam (r, false)
 def boxed (x : Nat) : Rep → String
   | .num t => s!"Val::num({tyName t}, v{x})"
   | .unit => "Val::ERASED"
-  | .val | .out _ => s!"v{x}"
+  | .val | .out _ | .ref => s!"v{x}"
 
 def list (xs : Array String) : String := ", ".intercalate xs.toList
 def tuple (xs : Array String) : String := "(" ++ String.join (xs.toList.map (· ++ ", ")) ++ ")"
@@ -517,13 +578,16 @@ def ownedIn (env : Env) (keep : Vars := 0) : Array Nat :=
 /-- From one representation to another. -/
 def convert (e : String) (src dst : Rep) : Gen String := do
   if src == dst then return e
+  if dst == .ref then throw "a reference to a value that does not stay"
   let k ← fresh
-  line s!"let t{k} = {e};"
+  -- A reference is copied in the same statement: it can be into a temporary of the call.
+  line s!"let t{k} = {e}{if src == .ref then ".clone()" else ""};"
   let boxed := match src with
     | .num s => s!"Val::num({tyName s}, t{k})"
     | .unit => "Val::ERASED"
     | .out _ => s!"m.close(t{k})"
     | .val => s!"t{k}"
+    | .ref => s!"t{k}"
   match src, dst with
   | _, .val => return boxed
   | .out n, .out k' => return s!"m.fit::<{n}, {k'}>(t{k})"
@@ -586,6 +650,7 @@ def bindRep (sigs : Array Sig) (ret : Rep) (joins : List Uses) (e : Core.Expr) (
   | .fap f _ =>
     match (sigs[f]?.map (·.ret)).getD .val with
     | .out n => if (use ()).any (fun u => u.fields ≤ n) then .out n else .val
+    | .ref => .val
     | r => r
   | .ap .. =>
     match use () with
@@ -599,6 +664,17 @@ def within (env : Env) (x : Var) (lasts : Option Nat → Bool) : Option (Option 
   let l ← env[x.i]?
   let root := if l.borrowed then l.root else some x.i
   guard (l.live && l.rep == .val && (l.borrowed || !x.move) && lasts root)
+  return root
+
+/-- What has to stay for the reference that a function returns, if there can be one after the call. -/
+def comesFrom (env : Env) (sig : Sig) (xs : Array Var) : Option (Option Nat) := do
+  let mut root := none
+  for x in xs, i in [0:xs.size] do
+    if sig.from_.testBit i then
+      let r ← within env x fun _ => true
+      if let some r := r then
+        guard (root.all (· == r))
+        root := some r
   return root
 
 /-- An expression other than a call at the end of the function. It becomes the next binding, which is
@@ -675,7 +751,13 @@ def expr (env : Env) (e : Core.Expr) (rep : Rep) (lasts : Option Nat → Bool) :
   | .fap f xs =>
     let some sig := ctx.sigs[f]? | throw "unknown function"
     unless sig.params.size = xs.size do throw "wrong number of arguments"
+    let root := if sig.ret == .ref then comesFrom env sig xs else none
     let (args, env, drops) ← operands env (xs.zip (sig.params.map .ofParam))
+    if let some root := root then
+      if lasts root then
+        bindTo k (call ctx f args)
+        dropAll env drops
+        return env.push { borrowed := true, root }
     result env drops (call ctx f args) sig.ret
   | .pap f xs =>
     let i ← match (← get).closures.findIdx? (· == f) with
@@ -745,6 +827,8 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
   | .ret x => do
     let ctx ← read
     let mode := ctx.sigs[ctx.self]!.ret.mode
+    if mode == .ref && !(env[x.i]?.any fun l => l.live && l.borrowed && l.root.isNone) then
+      throw "returning a reference to a value that does not stay"
     let (a, env', _) ← operands env #[({ x with move := true }, mode)]
     let t ← fresh
     line s!"let t{t} = {a[0]!};"
@@ -841,7 +925,7 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
     line "};"
     -- The jumps forget what is not used here.
     let env := env.mapIdx fun i l => if used.has i then l else { l with live := false }
-    body (env ++ reps.map ({ rep := · })) joins jp
+    body (env ++ reps.map fun r => if r == .ref then { borrowed := true } else { rep := r }) joins jp
   | .jmp j ys => do
     let some j := joins[j]? | throw "unknown join point"
     unless ys.size = j.reps.size do throw "wrong number of arguments"
@@ -893,14 +977,20 @@ def manyCopies : Nat := 200
 def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State := Id.run do
   let sig := ctx.sigs[ctx.self]!
   let params := sig.params.mapIdx fun i (rep, borrowed) =>
-    if rep == .unit then "" else s!", mut v{i}: {if borrowed then "&'a Val" else Rep.rust rep}"
-  let lifetime := if sig.params.any (·.2) then "<'a>" else ""
+    let held := if !borrowed then Rep.rust rep else if sig.from_.testBit i then "&'r Val" else "&'a Val"
+    if rep == .unit then "" else s!", mut v{i}: {held}"
+  -- What the result comes from has to stay for longer than the rest.
+  let lifetime := if sig.from_ ≠ 0 then "<'r: 'a, 'a>" else if sig.params.any (·.2) then "<'a>" else ""
+  let ret := if sig.ret != .ref then Rep.rust sig.ret else if sig.from_ ≠ 0 then "&'r Val" else "&'static Val"
   let place := if f.arity = 0 then s!"pub static K{ctx.id ctx.self}: OnceLock<Val> = OnceLock::new();\n" else ""
-  let head := s!"{place}/// {name}\npub fn f{ctx.id ctx.self}{lifetime}(m: &mut Rt{String.join params.toList}) -> {Rep.rust sig.ret} \{\n"
+  let head := s!"{place}/// {name}\npub fn f{ctx.id ctx.self}{lifetime}(m: &mut Rt{String.join params.toList}) -> {ret} \{\n"
   let env : Env := sig.params.map fun (rep, borrowed) => { rep, borrowed }
   let code := ((prune (.replicate f.arity none) [] f.body).run #[]).1
   let joins := ((joinReps ctx.sigs sig.ret (sig.params.map (·.1)) [] [] code).run #[]).2
-  let joins := joins.toList.map (·.map (·.getD .val))
+  let lasting := (sig.origins ctx.sigs code).1
+  let joins := joins.toList.mapIdx fun i reps => reps.mapIdx fun k r =>
+    let r := r.getD .val
+    if r == .val && ((lasting[i]?.bind (·[k]?)).bind id).isSome then .ref else r
   let (r, st) := ((body env [] code).run ctx).run { st with out := "", next := 0, loops := false, joins } |>.run
   let code := match r with
     | .ok () =>
@@ -922,6 +1012,7 @@ def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State :
   let result := match sig.ret with
     | .num t => s!"Val::num({tyName t}, {call})"
     | .out _ => s!"\{ let r = {call}; m.hold(r) }"
+    | .ref => s!"{call}.clone()"
     | _ => call
   let slots := list ((Array.range sig.params.size).map (s!"a{·}"))
   let entry := s!"pub fn e{ctx.id ctx.self}(m: &mut Rt, a: &mut [Val]) -> Val \{
@@ -980,10 +1071,45 @@ def outs (prog : Program) (names : Array Name) (small : Name → Option Types.Sm
     out := next
   return out
 
+partial def callees (b : Body) (acc : Array FnId) : Array FnId :=
+  match b with
+  | .bind e b => callees b (if let .fap f _ := e then acc.push f else acc)
+  | .drop _ b | .setTag _ _ b | .setField _ _ _ b | .setScalar _ _ _ _ _ b => callees b acc
+  | .join _ j b => callees b (callees j acc)
+  | .case _ alts d =>
+    let acc := alts.foldl (fun s a => callees a.2 s) acc
+    match d with | some b => callees b acc | none => acc
+  | _ => acc
+
+/-- Let functions return a reference if all that they return outlives the call. This starts with all
+functions that return a `Val`, and looks again at those that call one for which that was wrong. -/
+def withRefs (prog : Program) (sigs : Array Sig) : Array Sig := Id.run do
+  let mut sigs := sigs.mapIdx fun i s => if s.ret == .val && prog[i]!.arity > 0 then { s with ret := .ref } else s
+  let mut callers : Array (Array FnId) := .replicate prog.size #[]
+  for f in prog, i in [0:prog.size] do
+    if sigs[i]!.ret == .ref then
+      for c in callees f.body #[] do
+        if c < callers.size then callers := callers.modify c (·.push i)
+  let mut todo := (Array.range prog.size).filter fun i => sigs[i]!.ret == .ref
+  while !todo.isEmpty do
+    let mut next : Std.TreeSet Nat := {}
+    for i in todo do
+      let sig := sigs[i]!
+      if sig.ret != .ref then continue
+      let code := ((prune (.replicate prog[i]!.arity none) [] prog[i]!.body).run #[]).1
+      let new := match (sig.origins sigs code).2 with
+        | some from_ => { sig with from_ }
+        | none => { sig with ret := .val, from_ := 0 }
+      if new.ret != sig.ret || new.from_ != sig.from_ then
+        sigs := sigs.set! i new
+        next := callers[i]!.foldl (·.insert ·) next
+    todo := next.toArray
+  return sigs
+
 def signatures (prog : Program) (names : Array Name) (decl? : Name → Option Lean.IR.Decl)
     (small : Name → Option Types.Small) : Array Sig :=
   let outs := outs prog names small
-  prog.mapIdx fun i f =>
+  withRefs prog <| prog.mapIdx fun i f =>
     let plain : Sig := { params := .replicate f.arity (.val, false) }
     -- Functions that were added to the program have no types.
     match (names[i]?.bind decl?).map Sig.ofDecl with
@@ -1240,7 +1366,7 @@ def writeCrates (dir : System.FilePath) (runtime : String) (prog : Program) (nam
     s!"[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n" ++
     s!"lean-machine = \{ path = \"{runtime}\", features = [\"threads\"] }\n" ++
     String.join (uses.toList.map fun k => s!"c{k} = \{ path = \"{up}c{k}\" }\n")
-  IO.eprintln s!"{(sigs.filter (·.ret matches .out _)).size} functions return constructors as Rust values"
+  IO.eprintln s!"{(sigs.filter (·.ret matches .out _)).size} functions return constructors as Rust values, {(sigs.filter (·.ret == .ref)).size} references"
   let changed ← IO.mkRef 0
   for fs in p.crates, k in [0:p.crates.size] do
     let at_ := dir / s!"c{k}"
