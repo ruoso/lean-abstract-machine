@@ -292,6 +292,12 @@ impl Clone for Val {
 }
 
 impl Val {
+    /// The same as `clone`, but always a call. It is for functions with very many copies, which take
+    /// long to compile otherwise: see `manyCopies` in `ToRust.lean`.
+    #[inline(never)]
+    pub fn dup(&self) -> Val {
+        self.clone()
+    }
     /// A copy of a value that owns memory. This is a function of its own because the compiler
     /// otherwise makes one jump table of both cases. There is still one here, but for all values
     /// that come here it goes to the same place.

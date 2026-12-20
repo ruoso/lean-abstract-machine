@@ -884,6 +884,11 @@ where
     line s!"let t{t} = {a[0]!};"
     return (s!"t{t}", env)
 
+/-- In functions with more copies than this, each is a call instead of code in place. There are about a
+hundred, mostly macros. One with 4000 copies took the Rust compiler more than 20 minutes, because
+each copy has a branch, and a pass of LLVM takes much longer the more of them a function has. -/
+def manyCopies : Nat := 200
+
 /-- A function, and the one that closures call instead, which takes its arguments from a list. -/
 def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State := Id.run do
   let sig := ctx.sigs[ctx.self]!
@@ -898,7 +903,9 @@ def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State :
   let joins := joins.toList.map (·.map (·.getD .val))
   let (r, st) := ((body env [] code).run ctx).run { st with out := "", next := 0, loops := false, joins } |>.run
   let code := match r with
-    | .ok () => if st.loops then "'top: loop {\n" ++ st.out ++ "}\n" else st.out
+    | .ok () =>
+      let out := if (st.out.splitOn ".clone()").length > manyCopies then st.out.replace ".clone()" ".dup()" else st.out
+      if st.loops then "'top: loop {\n" ++ out ++ "}\n" else out
     | .error e => s!"m.missing({quote s!"{name}: {e}"})\n"
   let args := sig.params.mapIdx fun i (rep, borrowed) =>
     match rep with
