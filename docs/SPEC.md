@@ -249,7 +249,7 @@ After a small change to the program, most crates should stay as they are, so tha
 
 Cargo does compile again the crates that depend on a changed one, even if nothing they use has changed. A change to the runtime or to the generator can still change everything.
 
-The program is built for a fixed place in memory (`relocation-model=static`). Otherwise the code gets the address of everything in other crates from a table, which costs more than 4% of the instructions.
+The program is built for a fixed place in memory (`relocation-model=static`). Otherwise the code gets the address of everything in other crates from a table, which costs about 3% more instructions.
 
 The translated compiler has all of Lean's functions, so that it can compile any file. Its table of functions to call has only those that the file imports, because a file can declare the names of other modules itself.
 
