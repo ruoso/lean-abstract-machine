@@ -31,7 +31,7 @@ There are two implementations of the machine. The one in Lean is the reference. 
 
 The times for Rust don't include writing the program's image, which takes about 5 seconds. An image can be used again for any file with the same imports.
 
-The translated compiler is 12 million lines of Rust, in 264 crates that Cargo can build side by side. A full build takes about 20 minutes with 12 jobs on a processor with 8 cores and 16 threads, and makes a program of 320 MB that can compile any file. After that, Cargo only builds the crates that have changed, and those that depend on them.
+The translated compiler is 12 million lines of Rust, in 264 crates that Cargo can build side by side. A full build takes about 14 minutes with 12 jobs on a processor with 8 cores and 16 threads, and makes a program of 320 MB that can compile any file. After that, Cargo only builds the crates that have changed, and those that depend on them. It builds incrementally, so those take much less: a change to one function in a crate that almost all others depend on takes about a minute. The build takes about 15 GB of disk.
 
 It runs Lean's tasks in parallel, as Lean does. Seconds on the same processor, where Lean also writes the same output:
 
@@ -90,7 +90,7 @@ The main proved result is `schedule_independence`: if any schedule runs a progra
 ```
 lake build       # also checks the proofs and runs the quick tests
 tests/run.sh     # compiles files on the machine and compares; several minutes, up to 9 GB of memory
-tests/compiler.sh  # translates the whole compiler to Rust and compiles files with it; 20 minutes, 11 GB of memory
+tests/compiler.sh  # translates the whole compiler to Rust and compiles files with it; 15 minutes, 13 GB of memory, 15 GB of disk
 ```
 
 There are no dependencies beyond the Lean version in `lean-toolchain`, and Cargo for the machine in Rust. To compile a file and check the result:

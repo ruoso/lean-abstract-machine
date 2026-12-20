@@ -1377,7 +1377,10 @@ def writeCrates (dir : System.FilePath) (runtime : String) (prog : Program) (nam
   let all := Array.range p.crates.size
   IO.FS.createDirAll (dir / "src")
   let _ ← write (dir / "Cargo.toml") <| manifest "program" all "" ++
-    "[workspace]\n[profile.release]\npanic = \"abort\"\n"
+    "[workspace]\n[profile.release]\npanic = \"abort\"\n" ++
+    -- After a change, the crates that depend on it are built again: this keeps what they compiled.
+    -- A full build also takes less time, and the program is as fast.
+    "incremental = true\n"
   -- Otherwise the code gets the address of everything in other crates from a table in memory.
   IO.FS.createDirAll (dir / ".cargo")
   let _ ← write (dir / ".cargo" / "config.toml") "[build]\nrustflags = [\"-C\", \"relocation-model=static\"]\n"
