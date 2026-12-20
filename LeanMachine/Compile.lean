@@ -49,13 +49,18 @@ def deadlock (_ : String) : IO Unit := do
 
 /-- Compile a Lean file, and write what it declares in the format
 of proof checkers. The first line of the input is the name of the module. -/
-unsafe def compile (input : String) : IO Unit := do
+unsafe def compileFile (input : String) : IO Export.State := do
   let module := (input.takeWhile (· != '\n')).toString
   let source := (input.drop (module.length + 1)).toString
   Lean.enableInitializersExecution
   let some env ← Lean.Elab.runFrontend source {} (module ++ ".lean") module.toName
     | throw (.userError "the file has errors")
   Export.export_ (env.constants.map₂.toList.map (·.2)) fun n => (env.getModuleIdxFor? n).isSome
+
+unsafe def compile (input : String) : IO Unit := discard (compileFile input)
+
+/-- What `compileFile` returned. The program ends then, so it would be a waste of time to free it. -/
+initialize leftover : IO.Ref Export.State ← IO.mkRef {}
 
 /-- The same on the machine, which also gets the files to import and the functions that
 they can call. -/
@@ -64,6 +69,6 @@ unsafe def compileWith (input : String) (files : Array Files.File)
   Files.install files
   Eval.builtinsRef.set builtins
   Lean.searchPathRef.set ["lib"]
-  compile input
+  leftover.set (← compileFile input)
 
 end LeanMachine.Compile

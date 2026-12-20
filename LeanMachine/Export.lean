@@ -23,6 +23,7 @@ structure State where
   seen : Std.HashSet ExprStructEq := {}
   /-- What has not been printed yet. -/
   out : String := ""
+  deriving Inhabited
 
 structure Ctx where
   constants : NameMap ConstantInfo
@@ -245,8 +246,9 @@ partial def constant (n : Name) : M Unit := do
 
 end
 
-/-- Write these constants. They must include all that they use, except what is imported. -/
-def export_ (constants : List ConstantInfo) (imported : Name → Bool := fun _ => false) : IO Unit := do
+/-- Write these constants. They must include all that they use, except what is imported. Returns its
+tables, because it takes a while to free them. -/
+def export_ (constants : List ConstantInfo) (imported : Name → Bool := fun _ => false) : IO State := do
   let table : NameMap ConstantInfo := constants.foldl (fun m c => m.insert c.name c) {}
   let mut recursors : NameMap (List RecursorVal) := {}
   for (_, c) in table do
@@ -262,6 +264,6 @@ def export_ (constants : List ConstantInfo) (imported : Name → Bool := fun _ =
       unless c.isUnsafe || c.isPartial do constant n
     for (n, _) in table do constant n
     flush
-  (go.run { constants := table, recursors, imported }).run' {}
+  return (← (go.run { constants := table, recursors, imported }).run {}).2
 
 end LeanMachine.Export
