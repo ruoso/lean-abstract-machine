@@ -51,7 +51,7 @@ fn command(args: &[String]) -> Result<i32, String> {
     let prog = std::mem::take(&mut image.program);
     eprintln!("{} functions, {} instructions in {} ms", prog.fns.len(), prog.code.len(), t.elapsed().as_millis());
     let t = Instant::now();
-    let (args, ids) = arguments(&image, input, None)?;
+    let (args, ids) = arguments(&image, input, None, 1)?;
     eprintln!("{ids} objects loaded in {} ms", t.elapsed().as_millis());
 
     let t = Instant::now();

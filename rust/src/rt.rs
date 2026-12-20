@@ -210,7 +210,7 @@ pub fn main_(parts: &'static [&'static Part], start: Entry) -> ! {
                 });
             }
         }
-        let (mut args, ids) = match arguments(&args, image, index) {
+        let (mut args, ids) = match arguments(&args, image, index, threads) {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("{e}");
@@ -244,13 +244,13 @@ fn options() -> Result<(Vec<String>, Option<String>, usize), String> {
     Ok((names, image, threads))
 }
 
-fn arguments(names: &[String], image: Option<String>, fns: Index) -> Result<(Vec<Val>, u64), String> {
+fn arguments(names: &[String], image: Option<String>, fns: Index, threads: usize) -> Result<(Vec<Val>, u64), String> {
     let input = crate::input(&names.iter().collect::<Vec<_>>())?.ok_or(USAGE)?;
     match image {
         None => Ok((vec![Val::str(input)], 0)),
         Some(path) => {
             let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-            crate::arguments(&crate::image::Reader::new(&bytes).image()?, input, Some(fns))
+            crate::arguments(&crate::image::Reader::new(&bytes).image()?, input, Some(fns), threads)
         }
     }
 }
@@ -530,26 +530,24 @@ impl Rt {
 
     /// The value of a function without parameters, computed when it is first needed.
     #[inline]
-    pub fn constant(&mut self, place: &'static OnceLock<Val>, f: fn(&mut Rt) -> Val) -> Val {
+    pub fn constant(&mut self, place: &'static OnceLock<Val>, f: fn(&mut Rt) -> Val) -> &'static Val {
         match place.get() {
-            Some(v) => v.clone(),
+            Some(v) => v,
             None => self.compute(place, f),
         }
     }
     /// If another thread does the same and is finished first, its value counts.
     #[inline(never)]
-    fn compute(&mut self, place: &'static OnceLock<Val>, f: fn(&mut Rt) -> Val) -> Val {
+    fn compute(&mut self, place: &'static OnceLock<Val>, f: fn(&mut Rt) -> Val) -> &'static Val {
         let v = f(self);
-        match place.set(v.clone()) {
-            Ok(()) => v,
-            Err(_) => place.get().cloned().unwrap_or(v),
-        }
+        let _ = place.set(v);
+        self.lit(place)
     }
     /// A literal that needs memory.
     #[inline(always)]
-    pub fn lit(&mut self, place: &'static OnceLock<Val>) -> Val {
+    pub fn lit(&mut self, place: &'static OnceLock<Val>) -> &'static Val {
         match place.get() {
-            Some(v) => v.clone(),
+            Some(v) => v,
             None => self.stop(Trap::unreachable),
         }
     }

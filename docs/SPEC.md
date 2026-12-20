@@ -194,6 +194,8 @@ Not supported yet:
 
 `ToRust.lean` writes a core program as Rust source. It adds nothing to what a program can do: the code has no `unsafe`, and uses the operations of the interpreter in Rust. Nothing about it is proved. The tests compare output and number of allocations with the interpreter.
 
+It reads the compiled files that the program needs on up to eight threads. Each module gets the same allocation numbers as if they were read in order.
+
 It differs from the machine in these ways:
 
 - Steps aren't counted, so a limit on them needs something else, such as counting calls.
@@ -207,6 +209,7 @@ Much of the time of a compiled program can go to counting references, and to jum
 - A constructor in a variable is held in the same way if the code only takes it apart.
 - Parameters without content (types, proofs, the state of the world) are not passed.
 - A field is a Rust reference to the place in its constructor, if nothing uses it after the constructor is moved, changed or dropped. Otherwise it is a copy, which has to be counted.
+- So is an element of an array, under the same conditions. Constants and literals stay until the program ends, so code that only looks at them uses references.
 - If a constructor is dropped after its fields are read, they are moved out of it when nothing else refers to it.
 - Each thread keeps up to 1024 empty objects of each size, and makes new ones from them. Lean's code says where an object can be used again (`reset`, `reuse`), but that only covers places near each other. An object gets a new allocation number, so a program can't tell.
 - The same goes for closures. One with at most four values needs no other memory for them.

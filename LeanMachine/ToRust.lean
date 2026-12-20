@@ -593,9 +593,17 @@ def bindRep (sigs : Array Sig) (ret : Rep) (joins : List Uses) (e : Core.Expr) (
     | none => .val
   | _ => .val
 
+/-- What has to stay for a reference into what `x` holds (see `Local.root`), if there can be one.
+`lasts` says whether the code that follows allows it. -/
+def within (env : Env) (x : Var) (lasts : Option Nat → Bool) : Option (Option Nat) := do
+  let l ← env[x.i]?
+  let root := if l.borrowed then l.root else some x.i
+  guard (l.live && l.rep == .val && (l.borrowed || !x.move) && lasts root)
+  return root
+
 /-- An expression other than a call at the end of the function. It becomes the next binding, which is
-held as `rep`. -/
-def expr (env : Env) (e : Core.Expr) (rep : Rep) : Gen Env := do
+held as `rep`. `lasts` says whether that can be a reference into something with the given root. -/
+def expr (env : Env) (e : Core.Expr) (rep : Rep) (lasts : Option Nat → Bool) : Gen Env := do
   let ctx ← read
   let k := env.size
   let simple (xs : Array Var) (mode : Mode) (rep : Rep) (f : Array String → String) : Gen Env := do
@@ -603,6 +611,10 @@ def expr (env : Env) (e : Core.Expr) (rep : Rep) : Gen Env := do
     bindTo k (f args)
     dropAll env drops
     return env.push { rep }
+  -- A value that stays until the program ends.
+  let forever (s : String) : Gen Env := do
+    if lasts none then bindTo k s; return env.push { borrowed := true }
+    else bindTo k s!"{s}.clone()"; return env.push {}
   match e with
   | .lit (.uint t n) => bindTo k s!"{n}u64"; return env.push { rep := .num t }
   | .lit .erased => return env.push { rep := .unit }
@@ -612,7 +624,7 @@ def expr (env : Env) (e : Core.Expr) (rep : Rep) : Gen Env := do
     | .ok (.inr s) =>
       let i := (← get).lits.size
       modify fun st => { st with lits := st.lits.push s }
-      bindTo k s!"m.lit(&L[{i}])"
+      return ← forever s!"m.lit(&L[{i}])"
     | .error e => throw e
     return env.push { enum := if let .ctor t #[] ⟨#[]⟩ 0 := v then some t else none }
   | .ctor tag xs scalars =>
@@ -630,6 +642,12 @@ def expr (env : Env) (e : Core.Expr) (rep : Rep) : Gen Env := do
   | .getFloat w o x =>
     simple #[x] .ref .val fun a => s!"Val::Float(m.ok(Val::scalar({a[0]!}, {w}, {o}, 8)))"
   | .prim p xs =>
+    if let (.arrGet t, #[x, i]) := (p, xs) then
+      if let some root := within env x lasts then
+        let (args, env, drops) ← operands env #[(x, .ref), (i, match t with | some t => .uint t | none => .ref)]
+        bindTo k s!"m.ok(Val::{if t.isSome then "at_num" else "at"}({list args}))"
+        dropAll env drops
+        return env.push { borrowed := true, root }
     let i ← match (← get).prims.findIdx? (· == (p, xs.size)) with
       | some i => pure i
       | none => modifyGet fun st => (st.prims.size, { st with prims := st.prims.push (p, xs.size) })
@@ -643,6 +661,15 @@ def expr (env : Env) (e : Core.Expr) (rep : Rep) : Gen Env := do
     dropAll env drops
     return env.push { rep := .ofInt (primRep p) }
   | .arrGetD d xs i =>
+    let default := env[d.i]?.bind fun l =>
+      if !l.live then none
+      else if let some t := l.enum then some s!"const \{ &Val::Enum({t}) }"
+      else if l.borrowed && l.root.isNone then some s!"v{d.i}" else none
+    if let (some default, some root) := (default, within env xs lasts) then
+      let (args, env, drops) ← operands env #[(xs, .ref), (i, .ref), (d, .ref)]
+      bindTo k s!"m.ok(Val::at_or({args[0]!}, {args[1]!}, {default}))"
+      dropAll env drops
+      return env.push { borrowed := true, root }
     simple #[xs, i, d] .ref .val fun a => s!"m.ok(Val::get_or({list a}))"
   | .unbox t x => simple #[x] (.uint t) (.num t) (·[0]!)
   | .fap f xs =>
@@ -658,7 +685,7 @@ def expr (env : Env) (e : Core.Expr) (rep : Rep) : Gen Env := do
   | .ap x ys =>
     let (args, env, drops) ← operands env ((ys.push x).map (·, .own))
     result env drops (apply rep args) rep
-  | .const f => bindTo k s!"m.constant(&{ctx.path f "K"}, {ctx.path f})"; return env.push {}
+  | .const f => forever s!"m.constant(&{ctx.path f "K"}, {ctx.path f})"
   | .setConst f x => simple #[x] .own .val fun a => s!"m.set_constant(&{ctx.path f "K"}, {a[0]!})"
   | .sys op xs =>
     if let some f := sysFn op then
@@ -781,10 +808,10 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
         line s!"let mut v{k} = m.ok(Val::field_ref({if l.borrowed then "" else "&"}v{x.i}, {i}));"
         let env := if x.move then env.set! x.i { l with live := false } else env
         body (env.push { borrowed := true, root }) joins b
-      else body (← expr env e .val) joins b
+      else body (← expr env e .val fun _ => false) joins b
     | _, _ => do
       let rep := bindRep ctx.sigs ctx.sigs[ctx.self]!.ret (joins.map (·.uses)) e b env.size
-      body (← expr env e rep) joins b
+      body (← expr env e rep fun root => borrows root env.size b (env.size + 1)) joins b
   | .drop x b => do
     let some l := env[x]? | throw "unbound variable"
     if l.owned then dropAll env #[x]

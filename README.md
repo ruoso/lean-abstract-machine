@@ -22,12 +22,12 @@ Lean's own compiler runs on the machine. The tests compile these files and compa
 
 Lean's kernel then checks each result. Files with a mistake give the same error messages as Lean.
 
-There are two implementations of the machine. The one in Lean is the reference. The one in Rust is faster, and the tests check that it prints the same after the same number of steps. Both are interpreters. The compiler can also be translated to Rust, so that the machine doesn't have to interpret it. All are still much slower than Lean itself:
+There are two implementations of the machine. The one in Lean is the reference. The one in Rust is faster, and the tests check that it prints the same after the same number of steps. Both are interpreters. The compiler can also be translated to Rust, so that the machine doesn't have to interpret it. For files with much to do, all are still slower than Lean itself:
 
 | | Steps | Machine in Lean | Machine in Rust | Translated to Rust | Lean |
 |---|---|---|---|---|---|
-| `Init/Prelude.lean` | 1.9 billion | 170 s | 36 s | 6.0 s | 2.6 s |
-| A small file that imports `Init` | 250 million | 29 s | 7.5 s | 2.1 s | 1.2 s |
+| `Init/Prelude.lean` | 1.9 billion | 170 s | 36 s | 5.9 s | 2.6 s |
+| A small file that imports `Init` | 250 million | 29 s | 7.5 s | 1.2 s | 1.2 s |
 
 The times for Rust don't include writing the program's image, which takes about 5 seconds. An image can be used again for any file with the same imports.
 
@@ -37,10 +37,10 @@ It runs Lean's tasks in parallel, as Lean does. Seconds on the same processor, w
 
 | | `--threads=1` | 16 threads | Lean |
 |---|---|---|---|
-| `Init/Prelude.lean` | 8.8 | 6.0 | 2.6 |
-| `Init/Data/Nat/Lemmas.lean` | 12.8 | 6.2 | 2.5 |
-| `Init/Data/Array/Lemmas.lean` | 34 | 13.3 | 4.6 |
-| `Init/Data/BitVec/Lemmas.lean` | 61 | 21.4 | 9.9 |
+| `Init/Prelude.lean` | 8.4 | 5.9 | 2.6 |
+| `Init/Data/Nat/Lemmas.lean` | 11.9 | 5.5 | 2.5 |
+| `Init/Data/Array/Lemmas.lean` | 31 | 11.7 | 4.6 |
+| `Init/Data/BitVec/Lemmas.lean` | 55 | 18.0 | 9.9 |
 
 Times in milliseconds for small programs:
 

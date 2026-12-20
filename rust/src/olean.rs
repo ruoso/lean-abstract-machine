@@ -1,5 +1,5 @@
 //! Reads `.olean` and `.ir` files into values, as `LeanMachine/Olean.lean` does and with the
-//! same allocation numbers.
+//! same allocation numbers. Compiled programs read many files at the same time.
 
 use crate::big;
 use crate::val::*;
@@ -7,7 +7,8 @@ use crate::val::*;
 pub struct Region {
     base: u64,
     pub size: usize,
-    /// The value of the object at each multiple of eight bytes, if one starts there.
+    /// For each multiple of eight bytes, which object starts there, counted from 1, or 0.
+    places: Vec<u32>,
     objects: Vec<Val>,
     pub root: Val,
 }
@@ -18,131 +19,229 @@ fn word(b: &[u8], at: usize) -> Result<u64, String> {
     read_bytes(b, at, 8).map_err(|_| "the file is too short".to_string())
 }
 
-fn resolve(deps: &[Region], base: u64, objects: &[Val], w: u64) -> Result<Val, String> {
-    if w & 1 == 1 {
-        return Ok(Val::Nat(w >> 1));
-    }
-    if w >= base {
-        if let Some(v) = objects.get(((w - base) / 8) as usize) {
-            return Ok(v.clone());
-        }
-    }
-    for d in deps {
-        if d.base <= w && w < d.base + d.size as u64 {
-            if let Some(v) = d.objects.get(((w - d.base) / 8) as usize) {
-                return Ok(v.clone());
-            }
-        }
-    }
-    Err(format!("reference to an unknown address {w}"))
+/// The object at an address, if it is in what has been read of this file. Only a bad file refers to
+/// a place where no object starts.
+#[inline(always)]
+fn find(base: u64, places: &[u32], objects: &[Val], w: u64) -> Option<Val> {
+    let place = *places.get((w.checked_sub(base)? / 8) as usize)?;
+    Some(match objects.get((place as usize).wrapping_sub(1)) {
+        Some(v) => v.clone(),
+        None => Val::ERASED,
+    })
 }
 
-pub fn load(b: &[u8], deps: &[Region], ids: &mut u64) -> Result<Region, String> {
+#[inline(always)]
+fn resolve(deps: &[Region], base: u64, places: &[u32], objects: &[Val], w: u64) -> Option<Val> {
+    if w & 1 == 1 {
+        return Some(Val::Nat(w >> 1));
+    }
+    find(base, places, objects, w).or_else(|| elsewhere(deps, w))
+}
+
+#[inline(never)]
+fn elsewhere(deps: &[Region], w: u64) -> Option<Val> {
+    deps.iter().filter(|d| w < d.base + d.size as u64).find_map(|d| find(d.base, &d.places, &d.objects, w))
+}
+
+fn unknown(w: u64) -> String {
+    format!("reference to an unknown address {w}")
+}
+
+/// Where the objects of a file are: the address of the first byte, and the end.
+fn bounds(b: &[u8]) -> Result<(u64, usize), String> {
     if b.len() < START || !b.starts_with(b"olean") {
         return Err("not a compiled Lean file".into());
     }
     if b[5] != 4 {
         return Err(format!("unsupported file version {}", b[5]));
     }
-    let base = word(b, 80)?;
-    let stop = 96 + word(b, 88)? as usize;
-    if stop > b.len() {
-        return Err("the file is too short".into());
+    let stop = (word(b, 88)? as usize).checked_add(96).filter(|stop| *stop <= b.len());
+    Ok((word(b, 80)?, stop.ok_or("the file is too short")?))
+}
+
+/// What an object says about itself.
+struct Shape {
+    tag: u32,
+    /// The number of fields of a constructor.
+    other: usize,
+    /// How many elements others have.
+    n: usize,
+    length: usize,
+}
+
+const CTOR: u32 = 243;
+
+#[inline(always)]
+fn shape(b: &[u8], p: usize, stop: usize) -> Result<Shape, String> {
+    let header = word(b, p)?;
+    let (tag, other) = ((header >> 56) as u32, (header >> 48 & 0xff) as usize);
+    if tag <= CTOR {
+        let length = (header >> 32 & 0xffff) as usize;
+        if length < 8 + 8 * other || p + length > stop {
+            return Err(format!("bad constructor at {p}"));
+        }
+        return Ok(Shape { tag, other, n: 0, length });
     }
-    let mut objects: Vec<Val> = Vec::with_capacity(stop / 8);
+    let n = word(b, p + 8)? as usize;
+    let length = match tag {
+        246 => n.checked_mul(8).and_then(|n| n.checked_add(24)),
+        248 if other != 1 => return Err("arrays of floating-point numbers are not supported".into()),
+        248 => n.checked_add(24),
+        249 => n.checked_add(32),
+        // The sign is that of the number of 64-bit digits.
+        250 => Some(24 + 8 * ((n as u64 >> 32) as i32).unsigned_abs() as usize),
+        _ => return Err(format!("an object of kind {tag}, which is not plain data")),
+    };
+    match length {
+        Some(length) if length <= stop - p => Ok(Shape { tag, other, n, length }),
+        _ => Err(format!("bad object at {p}")),
+    }
+}
+
+/// How many allocation numbers `load` uses.
+#[cfg(feature = "threads")]
+fn count(b: &[u8]) -> Result<u64, String> {
+    let (_, stop) = bounds(b)?;
+    let (mut n, mut p) = (0, START);
+    while p < stop {
+        let s = shape(b, p, stop)?;
+        n += (s.tag <= CTOR) as u64;
+        p += s.length.div_ceil(8) * 8;
+    }
+    Ok(n)
+}
+
+pub fn load(b: &[u8], deps: &[Region], ids: &mut u64) -> Result<Region, String> {
+    let (base, stop) = bounds(b)?;
+    if stop > u32::MAX as usize {
+        return Err("the file is too large".into());
+    }
+    let mut places: Vec<u32> = Vec::with_capacity(stop / 8);
+    let mut objects: Vec<Val> = vec![];
     let mut p = START;
     while p < stop {
         // The space of the previous object, and the header, hold no values.
-        objects.resize(p / 8, Val::ERASED);
-        let header = word(b, p)?;
-        let size = (header >> 32 & 0xffff) as usize;
-        let other = (header >> 48 & 0xff) as usize;
-        let tag = (header >> 56) as u32;
-        let get = |i: usize| resolve(deps, base, &objects, word(b, i)?);
-        let (v, length) = if tag <= 243 {
-            let start = p + 8 + 8 * other;
-            if size < 8 + 8 * other || p + size > stop {
-                return Err(format!("bad constructor at {p}"));
+        places.resize(p / 8, 0);
+        let Shape { tag, other, n, length } = shape(b, p, stop)?;
+        let mut bad = None;
+        let mut get = |i: usize| {
+            let w = word(b, i).unwrap_or(0);
+            resolve(deps, base, &places, &objects, w).unwrap_or_else(|| {
+                bad.get_or_insert(w);
+                Val::ERASED
+            })
+        };
+        let v = match tag {
+            0..=CTOR => {
+                *ids += 1;
+                let scalars = &b[p + 8 + 8 * other..p + length];
+                let scalars = if scalars.is_empty() { Scalars::NONE } else { Scalars::of(scalars) };
+                Val::ctor(Head::new(tag, *ids, scalars), other, |i| get(p + 8 + 8 * i))
             }
-            *ids += 1;
-            let head = Head::new(tag, *ids, Scalars::of(&b[start..p + size]));
-            let mut bad = None;
-            let v = Val::ctor(head, other, |i| {
-                get(p + 8 + 8 * i).unwrap_or_else(|e| {
-                    bad = Some(e);
-                    Val::ERASED
-                })
-            });
-            if let Some(e) = bad {
-                return Err(e);
+            246 => Val::array((0..n).map(|i| get(p + 24 + 8 * i)).collect()),
+            248 => Val::Bytes(Rc::new(b[p + 24..p + length].to_vec())),
+            249 => {
+                if n == 0 {
+                    return Err(format!("bad string at {p}"));
+                }
+                let s = std::str::from_utf8(&b[p + 32..p + length - 1]).map_err(|e| e.to_string())?;
+                Val::str(s.to_string())
             }
-            (v, size)
-        } else {
-            let n = word(b, p + 8)? as usize;
-            let check = |len: Option<usize>| match len {
-                Some(len) if p + len <= stop => Ok(len),
-                _ => Err(format!("bad object at {p}")),
-            };
-            match tag {
-                246 => {
-                    let len = check(n.checked_mul(8).and_then(|n| n.checked_add(24)))?;
-                    let xs: Result<Vec<Val>, String> = (0..n).map(|i| get(p + 24 + 8 * i)).collect();
-                    (Val::array(xs?), len)
+            _ => {
+                if b[6] & 1 == 0 {
+                    return Err("unsupported format of large numbers".into());
                 }
-                248 => {
-                    if other != 1 {
-                        return Err("arrays of floating-point numbers are not supported".into());
-                    }
-                    let len = check(n.checked_add(24))?;
-                    (Val::Bytes(Rc::new(b[p + 24..p + len].to_vec())), len)
+                let negative = ((n as u64 >> 32) as i32) < 0;
+                let m: Result<Vec<u64>, String> = (p + 24..p + length).step_by(8).map(|i| word(b, i)).collect();
+                let m = big::norm(m?);
+                // A small natural number is never stored like this, but an integer may be.
+                if negative || m.is_empty() || (m.len() == 1 && m[0] < 1 << 63) {
+                    Val::big_int(negative, m)
+                } else {
+                    Val::big_nat(m)
                 }
-                249 => {
-                    let len = check(n.checked_add(32))?;
-                    if n == 0 {
-                        return Err(format!("bad string at {p}"));
-                    }
-                    let s = std::str::from_utf8(&b[p + 32..p + len - 1]).map_err(|e| e.to_string())?;
-                    (Val::str(s.to_string()), len)
-                }
-                250 => {
-                    if b[6] & 1 == 0 {
-                        return Err("unsupported format of large numbers".into());
-                    }
-                    // The sign is that of the number of 64-bit digits.
-                    let digits = (n as u64 >> 32) as u32 as i32;
-                    let count = digits.unsigned_abs() as usize;
-                    let len = check(Some(24 + 8 * count))?;
-                    let m: Result<Vec<u64>, String> = (0..count).map(|i| word(b, p + 24 + 8 * i)).collect();
-                    let m = big::norm(m?);
-                    // A small natural number is never stored like this, but an integer may be.
-                    let v = if digits < 0 || m.is_empty() || (m.len() == 1 && m[0] < 1 << 63) {
-                        Val::big_int(digits < 0, m)
-                    } else {
-                        Val::big_nat(m)
-                    };
-                    (v, len)
-                }
-                _ => return Err(format!("an object of kind {tag}, which is not plain data")),
             }
         };
+        if let Some(w) = bad {
+            return Err(unknown(w));
+        }
         objects.push(v);
+        places.push(objects.len() as u32);
         p += length.div_ceil(8) * 8;
     }
-    let root = resolve(deps, base, &objects, word(b, 96)?)?;
-    Ok(Region { base, size: b.len(), objects, root })
+    let w = word(b, 96)?;
+    let root = resolve(deps, base, &places, &objects, w).ok_or_else(|| unknown(w))?;
+    Ok(Region { base, size: b.len(), places, objects, root })
+}
+
+type Group = [(String, String)];
+
+/// The files of one module, which refer to each other.
+fn group(files: &Group, ids: &mut u64) -> Result<Vec<Val>, String> {
+    let mut deps = vec![];
+    for (path, _) in files {
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        deps.push(load(&bytes, &deps, ids).map_err(|e| format!("{path}: {e}"))?);
+    }
+    let one = |((_, name), r): (&(String, String), &Region)| {
+        Val::plain(0, vec![Val::str(name.clone()), Val::Nat(r.size as u64), r.root.clone()])
+    };
+    Ok(files.iter().zip(&deps).map(one).collect())
+}
+
+/// `f` of each number below `n`, on several threads.
+#[cfg(feature = "threads")]
+fn each<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) -> Result<Vec<T>, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let next = AtomicUsize::new(0);
+    let work = || std::iter::from_fn(|| Some(next.fetch_add(1, Relaxed)).filter(|i| *i < n)).map(|i| (i, f(i))).collect::<Vec<_>>();
+    let mut all = std::thread::scope(|s| {
+        // Freeing a long list recurses.
+        let start = |_| std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(s, work).map_err(|e| e.to_string());
+        let running = (0..threads.min(n)).map(start).collect::<Result<Vec<_>, _>>()?;
+        let mut all = Vec::with_capacity(n);
+        for t in running {
+            all.extend(t.join().map_err(|_| "a thread that reads files failed")?)
+        }
+        Ok::<_, String>(all)
+    })?;
+    all.sort_by_key(|(i, _)| *i);
+    Ok(all.into_iter().map(|(_, x)| x).collect())
+}
+
+/// Like `files`, with the same allocation numbers: it first counts how many each module needs.
+#[cfg(feature = "threads")]
+fn parallel(groups: &[Vec<(String, String)>], ids: &mut u64, threads: usize) -> Result<Vec<Val>, String> {
+    // If that fails, then so does reading the file, with the right message.
+    let size = |path: &String| std::fs::read(path).ok().and_then(|b| count(&b).ok()).unwrap_or(0);
+    let sizes = each(threads, groups.len(), |i| groups[i].iter().map(|(path, _)| size(path)).sum::<u64>())?;
+    let mut starts = vec![*ids];
+    for n in sizes {
+        *ids += n;
+        starts.push(*ids);
+    }
+    let parts = each(threads, groups.len(), |i| {
+        let mut ids = starts[i];
+        let part = group(&groups[i], &mut ids)?;
+        if ids != starts[i + 1] {
+            return Err(format!("{}: changed while it was read", groups[i].first().map_or("", |(path, _)| path)));
+        }
+        Ok(part)
+    })?;
+    Ok(parts.into_iter().collect::<Result<Vec<_>, String>>()?.into_iter().flatten().collect())
 }
 
 /// All files, as the array that the program expects. `ids` is the last allocation number in use.
-pub fn files(groups: &[Vec<(String, String)>], ids: &mut u64) -> Result<Vec<Val>, String> {
+pub fn files(groups: &[Vec<(String, String)>], ids: &mut u64, threads: usize) -> Result<Vec<Val>, String> {
+    #[cfg(feature = "threads")]
+    if threads > 1 {
+        // With more, they mostly wait for each other to get memory.
+        return parallel(groups, ids, threads.min(8));
+    }
+    let _ = threads;
     let mut out = vec![];
-    for group in groups {
-        let mut deps = vec![];
-        for (path, name) in group {
-            let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-            let r = load(&bytes, &deps, ids).map_err(|e| format!("{path}: {e}"))?;
-            out.push(Val::plain(0, vec![Val::str(name.clone()), Val::Nat(r.size as u64), r.root.clone()]));
-            deps.push(r);
-        }
+    for files in groups {
+        out.extend(group(files, ids)?)
     }
     Ok(out)
 }

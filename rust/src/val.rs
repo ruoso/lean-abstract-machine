@@ -626,9 +626,23 @@ impl Val {
     }
     /// An element of this array, or `d` if there is none.
     #[inline]
-    pub fn get_or(&self, i: &Val, d: &Val) -> Res<Val> {
+    pub fn at_or<'a>(&'a self, i: &Val, d: &'a Val) -> Res<&'a Val> {
         let xs = self.as_array()?;
-        Ok(xs.get(i.pos()?).unwrap_or(d).clone())
+        Ok(xs.get(i.pos()?).unwrap_or(d))
+    }
+    #[inline]
+    pub fn get_or(&self, i: &Val, d: &Val) -> Res<Val> {
+        self.at_or(i, d).cloned()
+    }
+    /// An element of this array.
+    #[inline]
+    pub fn at(&self, i: &Val) -> Res<&Val> {
+        let xs = self.as_array()?;
+        xs.get(i.pos()?).ok_or(Trap::outOfRange)
+    }
+    #[inline]
+    pub fn at_num(&self, i: u64) -> Res<&Val> {
+        self.as_array()?.get(i as usize).ok_or(Trap::outOfRange)
     }
 
     /// An object's address is eight times its allocation number, and that of a tagged word is
