@@ -38,9 +38,9 @@ It runs Lean's tasks in parallel, as Lean does. Seconds on the same processor, w
 | | `--threads=1` | 16 threads | Lean |
 |---|---|---|---|
 | `Init/Prelude.lean` | 8.4 | 5.9 | 2.6 |
-| `Init/Data/Nat/Lemmas.lean` | 11.9 | 5.5 | 2.5 |
+| `Init/Data/Nat/Lemmas.lean` | 11.7 | 5.4 | 2.5 |
 | `Init/Data/Array/Lemmas.lean` | 31 | 11.7 | 4.6 |
-| `Init/Data/BitVec/Lemmas.lean` | 55 | 18.0 | 9.9 |
+| `Init/Data/BitVec/Lemmas.lean` | 55 | 17.6 | 9.9 |
 
 Times in milliseconds for small programs:
 

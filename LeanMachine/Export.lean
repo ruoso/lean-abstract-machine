@@ -19,6 +19,10 @@ structure State where
   /-- Terms that differ in binder names are different here. -/
   exprs : Std.HashMap ExprStructEq Nat := {}
   done : NameSet := {}
+  /-- Terms for which `constant` was called with all constants in them. -/
+  seen : Std.HashSet ExprStructEq := {}
+  /-- What has not been printed yet. -/
+  out : String := ""
 
 structure Ctx where
   constants : NameMap ConstantInfo
@@ -37,38 +41,43 @@ def list (xs : List Nat) : String := "[" ++ ",".intercalate (xs.map toString) ++
 def object (fields : List (String × String)) : String :=
   "{" ++ ",".intercalate (fields.map fun (k, v) => s!"\"{k}\":{v}") ++ "}"
 
+def flush : M Unit := do
+  IO.print (← modifyGet fun s => (s.out, { s with out := "" }))
+
+/-- Append to the output. There are many short lines, so they are printed together. -/
+@[inline] def write (f : String → String) : M Unit := do
+  modify fun s => { s with out := f s.out }
+  if (← get).out.utf8ByteSize > 60000 then flush
+
 def name (n : Name) : M Nat := do
   if let some i := (← get).names[n]? then return i
-  let add (line : Nat → String) : M Nat := do
-    let i := (← get).names.size
-    IO.println (line i)
-    modify fun s => { s with names := s.names.insert n i }
-    return i
   match n with
   | .anonymous => return 0
   | .str p s =>
     let p ← name p
-    add fun i => s!"\{\"in\":{i},\"str\":\{\"pre\":{p},\"str\":{quoted s}}}"
+    let i ← add
+    write fun o => o ++ "{\"in\":" ++ toString i ++ ",\"str\":{\"pre\":" ++ toString p ++ ",\"str\":" ++ quoted s ++ "}}\n"
+    return i
   | .num p k =>
     let p ← name p
-    add fun i => s!"\{\"in\":{i},\"num\":\{\"i\":{k},\"pre\":{p}}}"
+    let i ← add
+    write fun o => o ++ "{\"in\":" ++ toString i ++ ",\"num\":{\"i\":" ++ toString k ++ ",\"pre\":" ++ toString p ++ "}}\n"
+    return i
+where
+  add : M Nat := modifyGet fun s => let i := s.names.size; (i, { s with names := s.names.insert n i })
 
 def level (u : Level) : M Nat := do
   if let some i := (← get).levels[u]? then return i
   let body ← match u with
-    | .succ u => return ← add u s!"\"succ\":{← level u}"
+    | .succ u => pure s!"\"succ\":{← level u}"
     | .max a b => pure s!"\"max\":[{← level a},{← level b}]"
     | .imax a b => pure s!"\"imax\":[{← level a},{← level b}]"
     | .param n => pure s!"\"param\":{← name n}"
     | .zero => return 0
     | .mvar _ => throw (.userError "cannot export metavariables")
-  add u body
-where
-  add (_ : Level) (body : String) : M Nat := do
-    let i := (← get).levels.size
-    IO.println s!"\{\"il\":{i},{body}}"
-    modify fun s => { s with levels := s.levels.insert u i }
-    return i
+  let i ← modifyGet fun s => let i := s.levels.size; (i, { s with levels := s.levels.insert u i })
+  write fun o => o ++ "{\"il\":" ++ toString i ++ "," ++ body ++ "}\n"
+  return i
 
 def binder : BinderInfo → String
   | .default => "\"default\""
@@ -78,46 +87,62 @@ def binder : BinderInfo → String
 
 partial def expr (e : Expr) : M Nat := do
   if let some i := (← get).exprs[(⟨e⟩ : ExprStructEq)]? then return i
-  let (key, body) ← match e with
-    | .bvar i => pure ("bvar", toString i)
-    | .lit (.natVal n) => pure ("natVal", s!"\"{n}\"")
-    | .lit (.strVal s) => pure ("strVal", quoted s)
-    | .sort u => pure ("sort", toString (← level u))
-    | .const n us => pure ("const", object [("name", toString (← name n)), ("us", list (← us.mapM level))])
-    | .app f a =>
-      let f ← expr f
-      pure ("app", s!"\{\"arg\":{← expr a},\"fn\":{f}}")
-    | .lam n t b i => pure ("lam", ← binding n t b i)
-    | .forallE n t b i => pure ("forallE", ← binding n t b i)
-    | .letE n t v b nondep => do
-      let n ← name n
-      let t ← expr t
-      let v ← expr v
-      pure ("letE", object [("body", toString (← expr b)), ("name", toString n),
-        ("nondep", toString nondep), ("type", toString t), ("value", toString v)])
-    | .proj s i e =>
-      let s ← name s
-      pure ("proj", object [("idx", toString i), ("struct", toString (← expr e)), ("typeName", toString s)])
-    | .mdata d e =>
-      let data := object (d.entries.map fun (k, v) => (k.toString, quoted (reprStr v)))
-      pure ("mdata", object [("data", data), ("expr", toString (← expr e))])
-    | .fvar _ | .mvar _ => throw (.userError "cannot export free variables or metavariables")
-  let i := (← get).exprs.size
-  IO.println <| if key < "ie" then s!"\{\"{key}\":{body},\"ie\":{i}}" else s!"\{\"ie\":{i},\"{key}\":{body}}"
-  modify fun s => { s with exprs := s.exprs.insert ⟨e⟩ i }
-  return i
-where
-  binding (n : Name) (t b : Expr) (i : BinderInfo) : M String := do
+  match e with
+  | .bvar n => add fun i o => o ++ "{\"bvar\":" ++ toString n ++ ",\"ie\":" ++ toString i ++ "}\n"
+  | .lit (.natVal n) => add fun i o => o ++ "{\"ie\":" ++ toString i ++ ",\"natVal\":\"" ++ toString n ++ "\"}\n"
+  | .lit (.strVal s) => add fun i o => o ++ "{\"ie\":" ++ toString i ++ ",\"strVal\":" ++ quoted s ++ "}\n"
+  | .sort u =>
+    let u ← level u
+    add fun i o => o ++ "{\"ie\":" ++ toString i ++ ",\"sort\":" ++ toString u ++ "}\n"
+  | .const n us =>
+    let n ← name n
+    let us ← us.mapM level
+    add fun i o => o ++ "{\"const\":{\"name\":" ++ toString n ++ ",\"us\":" ++ list us ++ "},\"ie\":" ++ toString i ++ "}\n"
+  | .app f a =>
+    let f ← expr f
+    let a ← expr a
+    add fun i o => o ++ "{\"app\":{\"arg\":" ++ toString a ++ ",\"fn\":" ++ toString f ++ "},\"ie\":" ++ toString i ++ "}\n"
+  | .lam n t b bi =>
     let n ← name n
     let t ← expr t
-    return object [("binderInfo", binder i), ("body", toString (← expr b)),
-      ("name", toString n), ("type", toString t)]
+    let b ← expr b
+    add fun i o => binding (o ++ "{\"ie\":" ++ toString i ++ ",\"lam\":") bi n t b ++ "}\n"
+  | .forallE n t b bi =>
+    let n ← name n
+    let t ← expr t
+    let b ← expr b
+    add fun i o => binding (o ++ "{\"forallE\":") bi n t b ++ ",\"ie\":" ++ toString i ++ "}\n"
+  | .letE n t v b nondep =>
+    let n ← name n
+    let t ← expr t
+    let v ← expr v
+    let b ← expr b
+    add fun i o => o ++ "{\"ie\":" ++ toString i ++ ",\"letE\":{\"body\":" ++ toString b ++ ",\"name\":" ++ toString n ++
+      ",\"nondep\":" ++ toString nondep ++ ",\"type\":" ++ toString t ++ ",\"value\":" ++ toString v ++ "}}\n"
+  | .proj s k e =>
+    let s ← name s
+    let e ← expr e
+    add fun i o => o ++ "{\"ie\":" ++ toString i ++ ",\"proj\":{\"idx\":" ++ toString k ++ ",\"struct\":" ++ toString e ++
+      ",\"typeName\":" ++ toString s ++ "}}\n"
+  | .mdata d e =>
+    let data := object (d.entries.map fun (k, v) => (k.toString, quoted (reprStr v)))
+    let e ← expr e
+    add fun i o => o ++ "{\"ie\":" ++ toString i ++ ",\"mdata\":{\"data\":" ++ data ++ ",\"expr\":" ++ toString e ++ "}}\n"
+  | .fvar _ | .mvar _ => throw (.userError "cannot export free variables or metavariables")
+where
+  @[inline] add (line : Nat → String → String) : M Nat := do
+    let i ← modifyGet fun s => let i := s.exprs.size; (i, { s with exprs := s.exprs.insert ⟨e⟩ i })
+    write (line i)
+    return i
+  binding (o : String) (bi : BinderInfo) (n t b : Nat) : String :=
+    o ++ "{\"binderInfo\":" ++ binder bi ++ ",\"body\":" ++ toString b ++ ",\"name\":" ++ toString n ++
+      ",\"type\":" ++ toString t ++ "}"
 
 abbrev Fields := List (String × String)
 
 def names (ns : List Name) : M String := return list (← ns.mapM name)
 
-def put (kind : String) (body : String) : M Unit := IO.println s!"\{\"{kind}\":{body}}"
+def put (kind : String) (body : String) : M Unit := write fun o => o ++ s!"\{\"{kind}\":{body}}\n"
 
 /-- What all constants have, around the fields `a` before and `b` after it. -/
 def record (v : ConstantVal) (a : Fields := []) (b : Fields := []) : M String := do
@@ -147,13 +172,31 @@ def hints : ReducibilityHints → String
   | .abbrev => "\"abbrev\""
   | .regular n => s!"\{\"regular\":{n}}"
 
+mutual
+
+/-- Write the constants in `e`, in the order of `Expr.getUsedConstants`. A term is only remembered
+when that is complete: a constant on the way may have the same term, and needs them all first. -/
+partial def uses (e : Expr) : M Unit := do
+  match e with
+  | .const c _ => constant c
+  | .app f a => once do uses f; uses a
+  | .lam _ t b _ | .forallE _ t b _ => once do uses t; uses b
+  | .letE _ t v b _ => once do uses t; uses v; uses b
+  | .mdata _ b => uses b
+  | .proj s _ b => once do constant s; uses b
+  | _ => return
+where
+  @[inline] once (visit : M Unit) : M Unit := do
+    if (← get).seen.contains ⟨e⟩ then return
+    visit
+    modify fun s => { s with seen := s.seen.insert ⟨e⟩ }
+
 partial def constant (n : Name) : M Unit := do
   if (← get).done.contains n then return
   let some c := (← read).constants.find? n | if (← read).imported n then return else throw (.userError s!"unknown constant {n}")
   modify fun s => { s with done := s.done.insert n }
-  for d in c.type.getUsedConstants do constant d
-  if let some v := c.value? (allowOpaque := true) then
-    for d in v.getUsedConstants do constant d
+  uses c.type
+  if let some v := c.value? (allowOpaque := true) then uses v
   match c with
   | .axiomInfo v => put "axiom" (← record v.toConstantVal [("isUnsafe", toString v.isUnsafe)])
   | .defnInfo v =>
@@ -186,8 +229,7 @@ partial def constant (n : Name) : M Unit := do
     modify fun s => { s with done := own.foldl (·.insert ·) s.done }
     let terms := types.map (·.type) ++ ctors.map (·.type) ++ recs.map (·.type) ++
       recs.flatMap (·.rules.map (·.rhs))
-    for t in terms do
-      for d in t.getUsedConstants do constant d
+    for t in terms do uses t
     let types ← types.mapM fun v => do
       record v.toConstantVal [("all", ← names v.all), ("ctors", ← names v.ctors),
         ("isRec", toString v.isRec), ("isReflexive", toString v.isReflexive),
@@ -200,6 +242,8 @@ partial def constant (n : Name) : M Unit := do
     let recs ← recs.mapM recursor
     let all (xs : List String) : String := "[" ++ ",".intercalate xs ++ "]"
     put "inductive" (object [("ctors", all ctors), ("recs", all recs), ("types", all types)])
+
+end
 
 /-- Write these constants. They must include all that they use, except what is imported. -/
 def export_ (constants : List ConstantInfo) (imported : Name → Bool := fun _ => false) : IO Unit := do
@@ -217,6 +261,7 @@ def export_ (constants : List ConstantInfo) (imported : Name → Bool := fun _ =
     for (n, c) in table do
       unless c.isUnsafe || c.isPartial do constant n
     for (n, _) in table do constant n
+    flush
   (go.run { constants := table, recursors, imported }).run' {}
 
 end LeanMachine.Export
