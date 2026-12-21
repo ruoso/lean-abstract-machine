@@ -109,6 +109,16 @@ impl Scalars {
             Scalars::Many(Box::new(vec![0; n]))
         }
     }
+    /// The scalars of a new constructor: `n` bytes, with numbers of the given widths written at the
+    /// given byte offsets.
+    #[inline(always)]
+    pub fn with<const N: usize>(n: usize, writes: [(usize, usize, u64); N]) -> Res<Scalars> {
+        let mut s = Scalars::zeros(n);
+        for (at, width, v) in writes {
+            write_bytes(s.bytes_mut(), at, width, v)?;
+        }
+        Ok(s)
+    }
     pub fn of(b: &[u8]) -> Scalars {
         let mut s = Scalars::zeros(b.len());
         s.bytes_mut().copy_from_slice(b);

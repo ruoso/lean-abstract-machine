@@ -677,6 +677,20 @@ def comesFrom (env : Env) (sig : Sig) (xs : Array Var) : Option (Option Nat) := 
         root := some r
   return root
 
+/-- The scalars that the code writes right after it makes the constructor bound to `k`, which has `n`
+fields, if they are numbers of their width: each as its byte offset, width and variable. Then the
+code after them. -/
+partial def scalarWrites (env : Env) (n k : Nat) : Body → Array (Nat × Nat × Var × IntTy) × Body
+  | b@(.setScalar x word offset width y rest) =>
+    match env[y.i]? with
+    | some { rep := .num t, live := true, .. } =>
+      if x == k && word ≥ n && t.bytes == width then
+        let (ws, after) := scalarWrites env n k rest
+        (#[((word - n) * 8 + offset, width, y, t)] ++ ws, after)
+      else (#[], b)
+    | _ => (#[], b)
+  | b => (#[], b)
+
 /-- An expression other than a call at the end of the function. It becomes the next binding, which is
 held as `rep`. `lasts` says whether that can be a reference into something with the given root. -/
 def expr (env : Env) (e : Core.Expr) (rep : Rep) (lasts : Option Nat → Bool) : Gen Env := do
@@ -895,6 +909,18 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
       else body (← expr env e .val fun _ => false) joins b
     | _, _ => do
       let rep := bindRep ctx.sigs ctx.sigs[ctx.self]!.ret (joins.map (·.uses)) e b env.size
+      -- A new constructor gets the scalars that are written right after, without being written to.
+      if let (.val, .ctor tag xs scalars) := (rep, e) then
+        let (writes, rest) := scalarWrites env xs.size env.size b
+        if !writes.isEmpty && xs.size ≤ 8 then
+          let (args, env', drops) ← operands env (xs.map (·, .own))
+          let (ns, _, _) ← operands env (writes.map fun (_, _, y, t) => (y, Mode.uint t))
+          let t ← fresh
+          let ws := writes.zip ns |>.map fun ((at_, width, _), v) => s!"({at_}, {width}, {v})"
+          line s!"let t{t} = m.ok(Scalars::with({scalars}, [{list ws}]));"
+          bindTo env.size s!"m.ctor{xs.size}s({tag}, t{t}, [{list args}])"
+          dropAll env' drops
+          return ← body (env'.push {}) joins rest
       body (← expr env e rep fun root => borrows root env.size b (env.size + 1)) joins b
   | .drop x b => do
     let some l := env[x]? | throw "unbound variable"

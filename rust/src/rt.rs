@@ -91,9 +91,16 @@ fn keep<T>(list: &mut Vec<Rc<T>>, o: Rc<T>) {
 // One function for each number of fields. If these were generic, every crate of a program would have
 // its own, and the processor would have to load them all.
 macro_rules! sizes {
-    ($($n:literal $c:ident $list:ident $ctor:ident $make:ident $open:ident),*) => {
+    ($($n:literal $c:ident $list:ident $ctor:ident $ctors:ident $make:ident $open:ident),*) => {
         impl Rt {
             $(
+            /// A new constructor, with its scalars. Writing them after would need to check that
+            /// nothing else refers to it.
+            #[inline(never)]
+            pub fn $ctors(&mut self, tag: u32, scalars: Scalars, fields: [Val; $n]) -> Val {
+                let head = Head::new(tag, self.id(), scalars);
+                self.$make(head, fields)
+            }
             /// A new constructor.
             #[inline(never)]
             pub fn $ctor(&mut self, tag: u32, scalars: usize, fields: [Val; $n]) -> Val {
@@ -141,8 +148,9 @@ macro_rules! sizes {
     };
 }
 sizes!(
-    0 C0 c0 ctor0 make0 open0, 1 C1 c1 ctor1 make1 open1, 2 C2 c2 ctor2 make2 open2, 3 C3 c3 ctor3 make3 open3, 4 C4 c4 ctor4 make4 open4,
-    5 C5 c5 ctor5 make5 open5, 6 C6 c6 ctor6 make6 open6, 7 C7 c7 ctor7 make7 open7, 8 C8 c8 ctor8 make8 open8
+    0 C0 c0 ctor0 ctor0s make0 open0, 1 C1 c1 ctor1 ctor1s make1 open1, 2 C2 c2 ctor2 ctor2s make2 open2,
+    3 C3 c3 ctor3 ctor3s make3 open3, 4 C4 c4 ctor4 ctor4s make4 open4, 5 C5 c5 ctor5 ctor5s make5 open5,
+    6 C6 c6 ctor6 ctor6s make6 open6, 7 C7 c7 ctor7 ctor7s make7 open7, 8 C8 c8 ctor8 ctor8s make8 open8
 );
 
 /// A constructor without scalars that is not an object, but a Rust value. Functions return their
