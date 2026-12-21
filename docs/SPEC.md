@@ -40,7 +40,7 @@ A Lean promise is a `ctor` with a tag that Lean does not use, whose field is its
 
 Values have no layout or reference count. `Bool` and other enumerations are `uint` values, as the compiler represents them. A `Char` is a `u32`, and a string position is a `nat` counting bytes of UTF-8.
 
-**Addresses.** Lean's elaborator uses pointer equality to save work, so constructors have an allocation number, which stands in for the address. It counts the constructors made so far by the same task, so it is the same in every run. Other values get a new number each time they are asked for one.
+**Addresses.** Lean's elaborator uses pointer equality to save work, so constructors have an allocation number, which stands in for the address. It counts the constructors made so far by the same task, so it is the same in every run. An object of an imported file has a number that follows from its place: each file takes as many numbers as it has words. So the number is known without reading what is before the object. Other values get a new number each time they are asked for one.
 
 ## 3. Programs and steps
 
@@ -166,7 +166,7 @@ Specified. An implementation must limit steps and memory, including call depth, 
 
 References, thunks and finished tasks are never reclaimed in the current implementation.
 
-Two implementations exist: the runner in Lean, which is the reference, and one in Rust (`rust/`). The Rust one is safe code without dependencies, but nothing about it is proved. It reads its program from an image that Lean writes, and the imported files from disk before the program starts. It checks all of each file then, but makes a value of an object only when the program first looks at it, with the allocation number that it would have had otherwise: a file that imports all of Lean has tens of millions of objects, and a program uses only some of them. This cannot be told apart from reading them all. Both number their allocations alike and count the same steps, so the tests compare step counts as well as output. They also compare each primitive operation on many arguments.
+Two implementations exist: the runner in Lean, which is the reference, and one in Rust (`rust/`). The Rust one is safe code without dependencies, but nothing about it is proved. It reads its program from an image that Lean writes, and only the parts of the imported files that the program uses. At the start it opens each file and checks its header. An object is read when the program first looks at it, with the 4 KB around it, and checked then. A file that imports all of Lean uses about one in twenty of the 57 million objects in the files. For good files this cannot be told apart from reading everything. The reference refuses a damaged file at the start. The Rust one stops when it comes to the damage, with an error and without outputs, and does not notice damage in what it never uses, or a reference to the wrong place in a file that happens to look like an object. Such values are still only data, and an object can only refer to places before it, so none contains itself. A file that changes during the run also ends it. Both number their allocations alike and count the same steps, so the tests compare step counts as well as output. They also compare each primitive operation on many arguments.
 
 Array and string updates must take constant (amortized) time when the old value is no longer used. Moving a value at its last use achieves this in the runner. Stating it precisely is open.
 
@@ -200,7 +200,7 @@ Not supported yet:
 
 `ToRust.lean` writes a core program as Rust source. It adds nothing to what a program can do: the code has no `unsafe`, and uses the operations of the interpreter in Rust. Nothing about it is proved. The tests compare output and number of allocations with the interpreter.
 
-It reads the compiled files that the program needs on up to eight threads. Each module gets the same allocation numbers as if they were read in order.
+It opens the compiled files that the program needs on up to eight threads. Any thread can read more of them later.
 
 It differs from the machine in these ways:
 

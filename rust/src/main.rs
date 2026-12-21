@@ -1,15 +1,15 @@
 //! A second implementation of the abstract machine, to run the same programs faster.
 //!
 //! The program is an image, which `leanmachine --image=PATH` writes. It can print, and write the
-//! files that `--olean=PATH` opens for it. It has no other contact with the outside: the files it
-//! imports are read before it starts.
+//! files that `--olean=PATH` opens for it. It has no other contact with the outside, except that the
+//! files it imports are read when it first uses what is in them.
 
 #![forbid(unsafe_code)]
 
 use lean_machine::image::{self, Reader};
 use lean_machine::run::{Cell, Machine, Stop};
-use lean_machine::val::{Trap, Val};
-use lean_machine::{arguments, input, prim, with_stack, Outputs};
+use lean_machine::val::{Rc, Trap, Val};
+use lean_machine::{arguments, fail, olean, input, prim, with_stack, Outputs};
 use std::time::Instant;
 
 const USAGE: &str = "usage: lean-machine IMAGE [FILE [MODULE]] [--olean=PATH] [--trace] [--at=N]
@@ -18,10 +18,7 @@ const USAGE: &str = "usage: lean-machine IMAGE [FILE [MODULE]] [--olean=PATH] [-
 fn main() {
     with_stack(None, || {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        command(&args).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            2
-        })
+        command(&args).unwrap_or_else(|e| fail(&e))
     })
 }
 
@@ -60,7 +57,7 @@ fn command(args: &[String]) -> Result<i32, String> {
         None => Default::default(),
     };
     let (args, ids) = arguments(&image, input, None, 1, &outputs)?;
-    eprintln!("{ids} objects loaded in {} ms", t.elapsed().as_millis());
+    eprintln!("files opened in {} ms", t.elapsed().as_millis());
 
     let t = Instant::now();
     let mut m = Machine::new(&prog, ids);
@@ -140,7 +137,24 @@ fn same(a: &Val, b: &Val) -> bool {
     }
 }
 
-/// Do the operations give the results that Lean wrote?
+/// The same value as if it came from a file and nothing had looked at it, and so for what is in it.
+fn later(v: &Val, depth: usize) -> Val {
+    let inside = |xs: &[Val]| xs.iter().map(|x| if depth > 0 { later(x, depth - 1) } else { x.clone() }).collect::<Vec<_>>();
+    let v = match v {
+        Val::Str(_) | Val::Bytes(_) | Val::BigNat(_) | Val::BigInt(_) | Val::Int(_) => v.clone(),
+        Val::Array(xs) => Val::array(inside(xs)),
+        _ => match v.parts() {
+            Some((h, fs)) if h.tag() < 244 => {
+                let fs = inside(fs);
+                Val::ctor(h.clone(), fs.len(), |i| fs[i].clone())
+            }
+            _ => return v.clone(),
+        },
+    };
+    Val::Lazy(Rc::new(olean::Lazy::of(v)))
+}
+
+/// Do the operations give the results that Lean wrote? Also for arguments from a file.
 fn prims(bytes: &[u8]) -> Result<i32, String> {
     let prog = image::Program::default();
     let m = Machine::new(&prog, 0);
@@ -152,17 +166,25 @@ fn prims(bytes: &[u8]) -> Result<i32, String> {
         let args = (0..r.u64()?).map(|_| r.val()).collect::<Result<Vec<_>, _>>()?;
         r.seen.clear();
         let want = if r.byte()? == 1 { Ok(r.val()?) } else { Err(r.str()?.to_string()) };
-        let got = if p.consumes() {
-            prim::consume(p, &mut args.clone())
-        } else {
-            prim::look(p, &args.iter().collect::<Vec<_>>())
+        let run = |args: &[Val]| {
+            if p.consumes() {
+                prim::consume(p, &mut args.to_vec())
+            } else {
+                prim::look(p, &args.iter().collect::<Vec<_>>())
+            }
         };
-        n += 1;
-        let ok = match (&got, &want) {
+        let right = |got: &Result<Val, Trap>| match (got, &want) {
             (Ok(a), Ok(b)) => same(a, b),
             (Err(a), Err(b)) => &format!("{a:?}") == b,
             _ => false,
         };
+        n += 1;
+        let mut got = run(&args);
+        let mut ok = right(&got);
+        if ok {
+            got = run(&args.iter().map(|x| later(x, 1)).collect::<Vec<_>>());
+            ok = right(&got);
+        }
         if !ok {
             bad += 1;
             if bad <= 40 {

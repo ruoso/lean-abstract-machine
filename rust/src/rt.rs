@@ -222,20 +222,8 @@ pub fn main_(parts: &'static [&'static Part], start: Entry) -> ! {
             Some(path) => crate::Outputs::olean(&path),
             None => Ok(Default::default()),
         };
-        let (files, names) = match opened {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("{e}");
-                return 2;
-            }
-        };
-        let (mut args, ids) = match arguments(&args, image, index, threads, &names) {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("{e}");
-                return 2;
-            }
-        };
+        let (files, names) = opened.unwrap_or_else(|e| crate::fail(&e));
+        let (mut args, ids) = arguments(&args, image, index, threads, &names).unwrap_or_else(|e| crate::fail(&e));
         // It is there until the program ends.
         let mut m = Rt::new(Box::leak(Box::new(Shared::new(threads, ids, fns, files))));
         m.enter();

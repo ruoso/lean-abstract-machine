@@ -45,7 +45,9 @@ def resolve (deps : Array Region) (base : Nat) (objects : Array Val) (w : UInt64
       if let some v := d.objects[(a - d.base) / 8]? then return v
   throw s!"reference to an unknown address {a}"
 
-/-- Read a file that builds on `deps`. `ids` is the last allocation number in use. -/
+/-- Read a file that builds on `deps`. `ids` is the last allocation number in use. An object's
+number follows from its place in the file, so that it can be known without reading what is before
+it. Each file takes as many numbers as it has words. -/
 def load (b : ByteArray) (deps : Array Region) (ids : Nat) : Except String (Region × Nat) := do
   if b.size < dataStart || b.extract 0 5 != "olean".toUTF8 then throw "not a compiled Lean file"
   if b.get! 5 != 4 then throw s!"unsupported file version {b.get! 5}"
@@ -53,7 +55,6 @@ def load (b : ByteArray) (deps : Array Region) (ids : Nat) : Except String (Regi
   let stop := 96 + (word b 88).toNat
   if stop > b.size then throw "the file is too short"
   let mut objects : Array Val := .emptyWithCapacity (stop / 8)
-  let mut ids := ids
   let mut p := dataStart
   while p < stop do
     -- The space of the previous object, and the header, hold no values.
@@ -68,8 +69,7 @@ def load (b : ByteArray) (deps : Array Region) (ids : Nat) : Except String (Regi
         for i in [0:other] do
           fields := fields.push (← resolve deps base objects (word b (p + 8 + 8 * i)))
         let scalars := if size = 8 + 8 * other then .empty else b.extract (p + 8 + 8 * other) (p + size)
-        ids := ids + 1
-        pure (Val.ctor tag fields scalars ids, size)
+        pure (Val.ctor tag fields scalars (ids + p / 8), size)
       else
         let n := (word b (p + 8)).toNat
         match tag with
@@ -101,7 +101,7 @@ def load (b : ByteArray) (deps : Array Region) (ids : Nat) : Except String (Regi
     objects := objects.push v
     p := p + (length + 7) / 8 * 8
   let root ← resolve deps base objects (word b 96)
-  return ({ base, size := b.size, objects, root }, ids)
+  return ({ base, size := b.size, objects, root }, ids + (b.size + 7) / 8)
 
 /-- What compiled files a module has, besides the first. A file builds on those before it. -/
 def groups : List (List String) := [["olean", "olean.server", "olean.private"], ["ir.sig", "ir"]]

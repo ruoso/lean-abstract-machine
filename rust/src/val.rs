@@ -265,8 +265,8 @@ pub enum Val {
     Str(Rc<String>),
     Array(Rc<Vec<Val>>),
     Bytes(Rc<Vec<u8>>),
-    /// An object of a file that the program has not looked at yet: see `olean.rs`. It is a
-    /// constructor with fields or an array. Everything that reads a value makes it first.
+    /// An object of a file that the program had not looked at yet: see `olean.rs`. Everything that
+    /// reads a value makes it first.
     Lazy(Rc<crate::olean::Lazy>),
     CN(Rc<Obj<Vec<Val>>>),
     C0(Rc<Obj<[Val; 0]>>),
@@ -787,6 +787,7 @@ impl Val {
     pub fn nat_digits<'a>(&'a self, small: &'a mut [u64; 1]) -> Res<&'a [u64]> {
         match self {
             Val::BigNat(b) => Ok(b),
+            Val::Lazy(l) => l.get().nat_digits(small),
             _ => {
                 small[0] = self.small_nat()?.ok_or(Trap::notNat)?;
                 Ok(if small[0] == 0 { &[] } else { small })
@@ -801,6 +802,7 @@ impl Val {
             Val::Nat(n) if *n < 1 << 63 => Ok(Val::Int(*n as u32 as i32 as i64)),
             Val::Nat(n) => Ok(Val::big_int(false, vec![*n])),
             Val::BigNat(b) => Ok(Val::big_int(false, (**b).clone())),
+            Val::Lazy(l) => l.get().int(),
             _ => Err(Trap::notInt),
         }
     }

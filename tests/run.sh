@@ -180,6 +180,26 @@ project() { # NAME OPTIONS...
   ok "$name: 4 modules, the same as Lean, $(grep -oE '^ok: Proj.Top, [0-9]+ ms' "$out/$name.log" | cut -d' ' -f3-) for the last"
 }
 
+# The machine in Rust reads imported files only where it uses them. With a damaged one it must stop
+# with an error that names the file, and leave no files behind, or else not have used that part.
+corrupted() {
+  local d="$out/corrupt" k name n=0 unused="" code; mkdir -p "$d/kinds"
+  cp "$out/Lib.olean" "$d/Lib.olean"
+  LEAN_PATH="$d" "$exe" compile tests/UsesLib.lean UsesLib --image="$d/img" 2> "$d/img.err" || { bad "corrupted: no image"; return 1; }
+  "$rust" "$d/img" tests/UsesLib.lean UsesLib --olean="$d/good.olean" > "$d/good" 2> "$d/good.err" || { bad "corrupted: the good file fails"; return 1; }
+  python3 -I tests/corrupt.py "$out/Lib.olean" "$d/kinds" || { bad "corrupted: no damaged files"; return 1; }
+  for k in "$d"/kinds/*; do
+    name=${k##*/}; n=$((n + 1)); cp "$k" "$d/Lib.olean"
+    timeout 60 "$rust" "$d/img" tests/UsesLib.lean UsesLib --olean="$d/out.olean" > "$d/out" 2> "$d/err"; code=$?
+    if [ $code = 2 ] && grep -q "Lib.olean: " "$d/err" && noFiles "$d/out.olean"; then continue; fi
+    if [ $code = 0 ] && [[ $name != start-* && $name != root-* ]] && cmp "$d/good" "$d/out" && sameFiles "$d/good.olean" "$d/out.olean" > /dev/null; then
+      unused="$unused $name"; rm -f "$d"/out.*; continue
+    fi
+    bad "corrupted: $name, exit code $code: $(tail -1 "$d/err")"; return 1
+  done
+  ok "corrupted: $n kinds of damage, all noticed or not used:${unused:- all noticed}"
+}
+
 prints() { # PROGRAM OUTPUT
   local got; machine "$1" > "$out/$1.machine" 2> "$out/$1.err"; got=$(cat "$out/$1.machine")
   [ "$got" = "$2" ] && ok "$1: $got" || { bad "$1: printed '$got'"; cat "$out/$1.err"; return 1; }
@@ -217,6 +237,7 @@ run compare imports tests/Imports.lean Imports Init
 run compare library tests/UsesLib.lean UsesLib Init Lib
 run compare lib tests/Lib.lean tests.Lib Init
 run chain
+run corrupted
 run project project --machine="$PWD/$rust"
 run rejected tests/Wrong.lean Wrong 4:38
 run rejected tests/Wrong2.lean Wrong2 2:48

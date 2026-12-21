@@ -32,6 +32,18 @@ pub struct Outputs {
 /// What the program calls the files of a compiled module, which Lean writes for `out.olean`.
 pub const OLEAN_PARTS: [&str; 5] = ["out.olean", "out.olean.server", "out.olean.private", "out.ir.sig", "out.ir"];
 
+/// The outputs of a run that has not ended.
+static OPEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+
+/// End the program because of something outside of it, such as a bad file, and leave no outputs.
+pub fn fail(message: &str) -> ! {
+    for path in OPEN.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        let _ = std::fs::remove_file(path);
+    }
+    eprintln!("{message}");
+    std::process::exit(2)
+}
+
 impl Outputs {
     /// Open the files of a compiled module, to be written at `path`, which ends in `.olean`.
     /// Also the names by which the program knows them.
@@ -41,6 +53,7 @@ impl Outputs {
         for name in OLEAN_PARTS {
             let p = format!("{stem}{}", &name[3..]);
             let f = std::fs::File::create(&p).map_err(|e| format!("{p}: {e}"))?;
+            OPEN.lock().unwrap_or_else(|e| e.into_inner()).push(p.clone());
             files.push((p, f, false));
         }
         Ok((Outputs { files, failed: None }, OLEAN_PARTS.iter().map(|s| s.to_string()).collect()))
@@ -63,6 +76,7 @@ impl Outputs {
     /// Remove the files that were not written, or all if the program did not succeed. Say whether
     /// all writes worked.
     pub fn finish(&mut self, success: bool) -> Result<(), String> {
+        OPEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         for (path, _, written) in self.files.drain(..) {
             if !written || !success {
                 let _ = std::fs::remove_file(path);

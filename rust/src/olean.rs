@@ -1,44 +1,48 @@
 //! Reads `.olean` and `.ir` files, as `LeanMachine/Olean.lean` does and with the same allocation
-//! numbers. A file is checked in full when it is read, but its objects become values only when the
-//! program first looks at them: a file that imports all of Lean has tens of millions of objects,
-//! and only some of them are used. Until then, a constructor or an array is a `Lazy` value, which
-//! stands for an object at a place in the file.
+//! numbers, but only the parts that are used. A file that imports all of Lean uses about one in
+//! twenty of the objects in the files, which are 2 GB. Until the program looks at an object, it is
+//! a `Lazy` value, which only says where the object is. Then the block of the file with the object
+//! is read, and the object is checked.
 
 use crate::big;
 use crate::val::*;
 use std::collections::HashMap;
+use std::fs::File;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::SystemTime;
 
-/// A file, with what it needs to make the values of its objects.
+/// How much of a file is read at a time. The objects that are used are far apart.
+const BLOCK: usize = 4096;
+
+/// A file, and what has been read of it.
 pub struct Region {
+    path: String,
+    /// When the file was last changed, to notice if it is while the program runs.
+    changed: Option<SystemTime>,
     base: u64,
     /// The length of the file.
     pub size: usize,
     /// Where the objects end.
     stop: usize,
-    bytes: Vec<u8>,
-    /// For each word, whether an object starts there, and whether it is a constructor, which has an
-    /// allocation number.
-    starts: Vec<u64>,
-    ctors: Vec<u64>,
-    /// How many constructors there are before each 64 words.
-    before: Vec<u32>,
-    /// The words up to the last object that starts. No address refers to those after them.
-    words: usize,
-    /// The allocation number before that of the first constructor.
+    /// Whether large numbers are stored as GMP does.
+    gmp: bool,
+    root: u64,
+    /// An object has this allocation number plus its place, in words.
     first: AtomicU64,
     /// The files before this one of the same module, to which it can refer.
     deps: Vec<Rc<Region>>,
-    /// The value of each object that has been asked for, so that shared objects stay so.
+    blocks: Mutex<HashMap<u32, Box<[u8]>, BuildHasherDefault<Places>>>,
+    /// The value of each object that something refers to, so that shared objects stay so.
     made: Vec<Mutex<HashMap<u32, Val, BuildHasherDefault<Places>>>>,
 }
 
 /// An object of a file, made when it is first needed.
 pub struct Lazy {
-    region: Rc<Region>,
-    at: u32,
+    /// Where it is. A value that is lazy only for a test has no place.
+    place: Option<(Rc<Region>, u32)>,
     value: OnceLock<Val>,
 }
 
@@ -46,7 +50,14 @@ impl Lazy {
     /// The value, which is never itself lazy.
     #[inline]
     pub fn get(&self) -> &Val {
-        self.value.get_or_init(|| self.region.make(&self.region, self.at as usize))
+        self.value.get_or_init(|| match &self.place {
+            Some((r, at)) => r.make(r, *at as usize),
+            None => Val::ERASED,
+        })
+    }
+    /// Stands for a value that there is already.
+    pub fn of(v: Val) -> Lazy {
+        Lazy { place: None, value: OnceLock::from(v) }
     }
 }
 
@@ -61,12 +72,16 @@ impl Hasher for Places {
         self.0 = b.iter().fold(self.0, |h, x| (h ^ *x as u64).wrapping_mul(0x100_0000_01b3));
     }
     fn write_u32(&mut self, n: u32) {
-        self.0 = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 16;
+        self.0 = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(32);
     }
 }
 
-/// Objects that several threads ask for are made one at a time in each of these.
-const SHARDS: usize = 64;
+/// Threads that ask for objects wait for each other only if the places are in the same one of these.
+const SHARDS: usize = 16;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 const START: usize = 104;
 
@@ -78,15 +93,16 @@ fn unknown(w: u64) -> String {
     format!("reference to an unknown address {w}")
 }
 
-/// Where the objects of a file are: the address of the first byte, and the end.
-fn bounds(b: &[u8]) -> Result<(u64, usize), String> {
+/// Where the objects of a file are: the address of the first byte, and the end. `b` is the start of
+/// the file, which has `size` bytes.
+fn bounds(b: &[u8], size: usize) -> Result<(u64, usize), String> {
     if b.len() < START || !b.starts_with(b"olean") {
         return Err("not a compiled Lean file".into());
     }
     if b[5] != 4 {
         return Err(format!("unsupported file version {}", b[5]));
     }
-    let stop = (word(b, 88)? as usize).checked_add(96).filter(|stop| *stop <= b.len());
+    let stop = (word(b, 88)? as usize).checked_add(96).filter(|stop| *stop <= size);
     Ok((word(b, 80)?, stop.ok_or("the file is too short")?))
 }
 
@@ -102,18 +118,19 @@ struct Shape {
 
 const CTOR: u32 = 243;
 
+/// `b` starts with the object at `p`, and `room` bytes are left for it.
 #[inline(always)]
-fn shape(b: &[u8], p: usize, stop: usize) -> Result<Shape, String> {
-    let header = word(b, p)?;
+fn shape(b: &[u8], p: usize, room: usize) -> Result<Shape, String> {
+    let header = word(b, 0)?;
     let (tag, other) = ((header >> 56) as u32, (header >> 48 & 0xff) as usize);
     if tag <= CTOR {
         let length = (header >> 32 & 0xffff) as usize;
-        if length < 8 + 8 * other || p + length > stop {
+        if length < 8 + 8 * other || length > room {
             return Err(format!("bad constructor at {p}"));
         }
         return Ok(Shape { tag, other, n: 0, length });
     }
-    let n = word(b, p + 8)? as usize;
+    let n = word(b, 8)? as usize;
     let length = match tag {
         246 => n.checked_mul(8).and_then(|n| n.checked_add(24)),
         248 if other != 1 => return Err("arrays of floating-point numbers are not supported".into()),
@@ -124,171 +141,151 @@ fn shape(b: &[u8], p: usize, stop: usize) -> Result<Shape, String> {
         _ => return Err(format!("an object of kind {tag}, which is not plain data")),
     };
     match length {
-        Some(length) if length <= stop - p => Ok(Shape { tag, other, n, length }),
+        Some(length) if length <= room => Ok(Shape { tag, other, n, length }),
         _ => Err(format!("bad object at {p}")),
     }
 }
 
-fn bit(bits: &[u64], i: usize) -> bool {
-    bits.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1)
-}
-
-/// What an address refers to: an object, in this file or one before it, at a place. Only a bad file
-/// refers to a place where no object starts, and that has no value.
-enum Target {
-    /// The file, as a position in `deps`, or `None` for this one.
-    Object(Option<usize>, usize),
-    Erased,
-}
-
 impl Region {
-    /// Read a file, which may refer to the files before it, and check all of it.
-    pub fn read(bytes: Vec<u8>, deps: Vec<Rc<Region>>) -> Result<Region, String> {
-        let (base, stop) = bounds(&bytes)?;
-        if stop > u32::MAX as usize {
+    /// A file, which may refer to the files before it. This only reads its first block.
+    fn open(path: &str, deps: Vec<Rc<Region>>) -> Result<Region, String> {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let about = file.metadata().map_err(|e| e.to_string())?;
+        let size = about.len() as usize;
+        let mut b = vec![0; size.min(BLOCK)];
+        file.read_exact_at(&mut b, 0).map_err(|e| e.to_string())?;
+        let (base, stop) = bounds(&b, size)?;
+        if size > u32::MAX as usize {
             return Err("the file is too large".into());
         }
-        let n = stop / 8 / 64 + 1;
-        let mut r = Region {
+        Ok(Region {
+            path: path.into(),
+            changed: about.modified().ok(),
             base,
-            size: bytes.len(),
+            size,
             stop,
-            bytes: vec![],
-            starts: vec![0; n],
-            ctors: vec![0; n],
-            before: vec![],
-            words: 0,
+            gmp: b[6] & 1 == 1,
+            root: word(&b, 96)?,
             first: AtomicU64::new(0),
             deps,
+            blocks: Mutex::new(HashMap::from_iter([(0, b.into_boxed_slice())])),
             made: (0..SHARDS).map(|_| Mutex::new(HashMap::default())).collect(),
-        };
-        let b = &bytes;
-        let mut last = 0;
-        let mut p = START;
-        while p < stop {
-            // Objects refer only to those before them.
-            r.words = p / 8;
-            let Shape { tag, other, n, length } = shape(b, p, stop)?;
-            let check = |at: usize| match word(b, at).unwrap_or(0) {
-                w if w & 1 == 1 => Ok(()),
-                w => r.target(w).map(|_| ()).ok_or_else(|| unknown(w)),
-            };
-            match tag {
-                0..=CTOR => (0..other).try_for_each(|i| check(p + 8 + 8 * i))?,
-                246 => (0..n).try_for_each(|i| check(p + 24 + 8 * i))?,
-                248 => {}
-                249 => {
-                    if n == 0 {
-                        return Err(format!("bad string at {p}"));
-                    }
-                    std::str::from_utf8(&b[p + 32..p + length - 1]).map_err(|e| e.to_string())?;
-                }
-                _ => {
-                    if b[6] & 1 == 0 {
-                        return Err("unsupported format of large numbers".into());
-                    }
-                }
-            }
-            r.starts[p / 8 / 64] |= 1 << (p / 8 % 64);
-            if tag <= CTOR {
-                r.ctors[p / 8 / 64] |= 1 << (p / 8 % 64);
-            }
-            last = p / 8 + 1;
-            p += length.div_ceil(8) * 8;
-        }
-        r.words = last;
-        let mut count = 0;
-        r.before = r.ctors.iter().map(|w| { let before = count; count += w.count_ones(); before }).collect();
-        r.bytes = bytes;
-        let w = word(&r.bytes, 96)?;
-        if w & 1 == 0 && r.target(w).is_none() {
-            return Err(unknown(w));
-        }
-        Ok(r)
-    }
-
-    /// How many constructors this file has.
-    pub fn constructors(&self) -> u64 {
-        let last = self.before.len() - 1;
-        self.before[last] as u64 + self.ctors[last].count_ones() as u64
-    }
-
-    /// What `load` in `Olean.lean` finds at an address.
-    fn target(&self, w: u64) -> Option<Target> {
-        let find = |r: &Region, which: Option<usize>| -> Option<Target> {
-            let i = (w.checked_sub(r.base)? / 8) as usize;
-            if i >= r.words {
-                return None;
-            }
-            Some(if bit(&r.starts, i) { Target::Object(which, i * 8) } else { Target::Erased })
-        };
-        find(self, None).or_else(|| {
-            let mut deps = self.deps.iter().enumerate();
-            deps.find_map(|(k, d)| if w < d.base + d.size as u64 { find(d, Some(k)) } else { None })
         })
     }
 
-    /// The allocation number of the constructor at `p`.
-    fn id(&self, p: usize) -> u64 {
-        let i = p / 8;
-        let below = self.ctors[i / 64] & ((1u64 << (i % 64)) - 1);
-        self.first.load(Relaxed) + self.before[i / 64] as u64 + below.count_ones() as u64 + 1
+    /// Read from the file. It isn't kept open, because there can be more files than may be open.
+    fn read(&self, to: &mut [u8], at: usize) -> Result<(), String> {
+        let file = File::open(&self.path).map_err(|e| e.to_string())?;
+        let about = file.metadata().map_err(|e| e.to_string())?;
+        if about.len() != self.size as u64 || about.modified().ok() != self.changed {
+            return Err("changed while the program ran".into());
+        }
+        file.read_exact_at(to, at as u64).map_err(|e| e.to_string())
     }
 
-    /// The value of a word of the file. `this` is this region.
-    fn value(&self, this: &Rc<Region>, w: u64) -> Val {
+    /// Copy what is at `at`, and keep the blocks for the objects near it.
+    fn copy(&self, to: &mut [u8], at: usize) -> Result<(), String> {
+        if to.len() > 16 * BLOCK {
+            return self.read(to, at);
+        }
+        let mut blocks = lock(&self.blocks);
+        let mut done = 0;
+        while done < to.len() {
+            let (k, from) = ((at + done) / BLOCK, (at + done) % BLOCK);
+            let block = match blocks.entry(k as u32) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let mut b = vec![0; BLOCK.min(self.size - k * BLOCK)];
+                    self.read(&mut b, k * BLOCK)?;
+                    e.insert(b.into_boxed_slice())
+                }
+            };
+            let n = (to.len() - done).min(block.len() - from);
+            to[done..done + n].copy_from_slice(&block[from..from + n]);
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// The value of a word of an object at `p`. `this` is this region. An object refers only to those
+    /// before it, in this file or an earlier one, so no value can contain itself.
+    fn value(&self, this: &Rc<Region>, w: u64, p: usize) -> Result<Val, String> {
         if w & 1 == 1 {
-            return Val::Nat(w >> 1);
+            return Ok(Val::Nat(w >> 1));
         }
-        match self.target(w) {
-            Some(Target::Object(None, p)) => self.object(this, p),
-            Some(Target::Object(Some(k), p)) => self.deps[k].object(&self.deps[k], p),
-            // The file was checked.
-            _ => Val::ERASED,
+        let find = |r: &Region, stop: usize| {
+            let at = w.checked_sub(r.base)?;
+            (at % 8 == 0 && at >= START as u64 && at < stop as u64).then_some(at as u32)
+        };
+        if let Some(at) = find(self, p) {
+            return Ok(self.object(this, at));
         }
+        let mut deps = self.deps.iter();
+        deps.find_map(|d| Some(d.object(d, find(d, d.stop)?))).ok_or_else(|| unknown(w))
     }
 
-    /// The value of the object at `p`. Constructors with fields, and arrays, are made when they are
-    /// first needed, and only once. Other objects are made now.
-    fn object(&self, this: &Rc<Region>, p: usize) -> Val {
-        let header = word(&self.bytes, p).unwrap_or(0);
-        let (tag, other) = ((header >> 56) as u32, header >> 48 & 0xff);
-        let later = if tag <= CTOR { other > 0 } else { tag == 246 && word(&self.bytes, p + 8).unwrap_or(0) > 0 };
-        if !later {
-            return self.make(this, p);
-        }
-        let mut made = self.made[p / 8 % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
-        let v = made.entry(p as u32).or_insert_with(|| {
-            Val::Lazy(Rc::new(Lazy { region: this.clone(), at: p as u32, value: OnceLock::new() }))
-        });
+    /// The value of the object at a place, which is made only when it is needed, and once.
+    fn object(&self, this: &Rc<Region>, at: u32) -> Val {
+        let mut made = lock(&self.made[at as usize / 8 % SHARDS]);
+        let v = made
+            .entry(at)
+            .or_insert_with(|| Val::Lazy(Rc::new(Lazy { place: Some((this.clone(), at)), value: OnceLock::new() })));
         // What is made already needs no detour.
         match &*v {
-            Val::Lazy(l) => match l.value.get() {
-                Some(made) => made.clone(),
-                None => v.clone(),
-            },
+            Val::Lazy(l) => l.value.get().unwrap_or(v).clone(),
             v => v.clone(),
         }
     }
 
-    /// Make the object at `p`, whose fields are values of their own.
+    /// Make the object at `p`. If the file is bad, the program can't go on.
     fn make(&self, this: &Rc<Region>, p: usize) -> Val {
-        let b = &self.bytes;
-        // The file was checked.
-        let Ok(Shape { tag, other, n, length }) = shape(b, p, self.stop) else { return Val::ERASED };
-        let get = |i: usize| self.value(this, word(b, i).unwrap_or(0));
-        match tag {
+        self.try_make(this, p).unwrap_or_else(|e| crate::fail(&format!("{}: {e}", self.path)))
+    }
+
+    fn try_make(&self, this: &Rc<Region>, p: usize) -> Result<Val, String> {
+        let room = self.stop - p;
+        // Most objects are small.
+        let mut few = [0; 128];
+        let few = &mut few[..room.min(128)];
+        self.copy(few, p)?;
+        let Shape { tag, other, n, length } = shape(few, p, room)?;
+        let mut many = vec![];
+        let b: &[u8] = if length <= few.len() {
+            &few[..length]
+        } else {
+            many.resize(length, 0);
+            self.copy(&mut many, p)?;
+            &many
+        };
+        let mut bad = None;
+        let mut get = |i: usize| {
+            word(b, i).and_then(|w| self.value(this, w, p)).unwrap_or_else(|e| {
+                bad.get_or_insert(e);
+                Val::ERASED
+            })
+        };
+        let v = match tag {
             0..=CTOR => {
-                let scalars = &b[p + 8 + 8 * other..p + length];
+                let scalars = &b[8 + 8 * other..];
                 let scalars = if scalars.is_empty() { Scalars::NONE } else { Scalars::of(scalars) };
-                Val::ctor(Head::new(tag, self.id(p), scalars), other, |i| get(p + 8 + 8 * i))
+                let id = self.first.load(Relaxed) + p as u64 / 8;
+                Val::ctor(Head::new(tag, id, scalars), other, |i| get(8 + 8 * i))
             }
-            246 => Val::array((0..n).map(|i| get(p + 24 + 8 * i)).collect()),
-            248 => Val::Bytes(Rc::new(b[p + 24..p + length].to_vec())),
-            249 => Val::str(String::from_utf8_lossy(&b[p + 32..p + length - 1]).into_owned()),
+            246 => Val::array((0..n).map(|i| get(24 + 8 * i)).collect()),
+            248 => Val::Bytes(Rc::new(b[24..].to_vec())),
+            249 => {
+                if n == 0 {
+                    return Err(format!("bad string at {p}"));
+                }
+                Val::str(std::str::from_utf8(&b[32..length - 1]).map_err(|e| e.to_string())?.to_string())
+            }
             _ => {
+                if !self.gmp {
+                    return Err("unsupported format of large numbers".into());
+                }
                 let negative = ((n as u64 >> 32) as i32) < 0;
-                let m = big::norm((p + 24..p + length).step_by(8).map(|i| word(b, i).unwrap_or(0)).collect());
+                let m: Result<Vec<u64>, String> = (24..length).step_by(8).map(|i| word(b, i)).collect();
+                let m = big::norm(m?);
                 // A small natural number is never stored like this, but an integer may be.
                 if negative || m.is_empty() || (m.len() == 1 && m[0] < 1 << 63) {
                     Val::big_int(negative, m)
@@ -296,23 +293,18 @@ impl Region {
                     Val::big_nat(m)
                 }
             }
-        }
-    }
-
-    /// The value of the root.
-    fn root(this: &Rc<Region>) -> Val {
-        this.value(this, word(&this.bytes, 96).unwrap_or(0))
+        };
+        bad.map_or(Ok(v), Err)
     }
 }
 
 type Group = [(String, String)];
 
-/// The files of one module, which refer to each other, read and checked.
+/// The files of one module, which refer to each other.
 fn group(files: &Group) -> Result<Vec<Rc<Region>>, String> {
     let mut deps: Vec<Rc<Region>> = vec![];
     for (path, _) in files {
-        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        deps.push(Rc::new(Region::read(bytes, deps.clone()).map_err(|e| format!("{path}: {e}"))?));
+        deps.push(Rc::new(Region::open(path, deps.clone()).map_err(|e| format!("{path}: {e}"))?));
     }
     Ok(deps)
 }
@@ -337,21 +329,22 @@ fn each<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) -> Res
 }
 
 /// All files, as the array that the program expects. `ids` is the last allocation number in use.
-/// The constructors of each file have the next numbers, in order, as if they were all made now.
+/// Each file takes as many as it has words.
 pub fn files(groups: &[Vec<(String, String)>], ids: &mut u64, threads: usize) -> Result<Vec<Val>, String> {
     #[cfg(feature = "threads")]
-    let read = each(threads, groups.len(), |i| group(&groups[i]))?;
+    let opened = each(threads.min(8), groups.len(), |i| group(&groups[i]))?;
     #[cfg(not(feature = "threads"))]
-    let read = {
+    let opened = {
         let _ = threads;
         groups.iter().map(|g| group(g)).collect::<Vec<_>>()
     };
     let mut out = vec![];
-    for (files, regions) in groups.iter().zip(read) {
-        for ((_, name), r) in files.iter().zip(regions?) {
+    for (files, regions) in groups.iter().zip(opened) {
+        for ((path, name), r) in files.iter().zip(regions?) {
             r.first.store(*ids, Relaxed);
-            *ids += r.constructors();
-            out.push(Val::plain(0, vec![Val::str(name.clone()), Val::Nat(r.size as u64), Region::root(&r)]));
+            *ids += r.size.div_ceil(8) as u64;
+            let root = r.value(&r, r.root, r.stop).map_err(|e| format!("{path}: {e}"))?;
+            out.push(Val::plain(0, vec![Val::str(name.clone()), Val::Nat(r.size as u64), root]));
         }
     }
     Ok(out)

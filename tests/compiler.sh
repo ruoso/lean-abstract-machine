@@ -111,6 +111,20 @@ if [ -e "$out/chain.compiled" ] && [ -e "$out/UsesLib.compiled" ]; then
     echo "ok: chain: UsesLib, on what the translated compiler wrote for Lib, the same as on Lean's" ||
     { echo "FAILED: chain: UsesLib differs on the translated compiler's Lib"; echo chain >> "$out/failures"; }
 fi
+# With a damaged import the program must stop with an error that names it, and leave no files.
+damaged() {
+  local d="$out/damaged" k code; mkdir -p "$d/kinds"; cp "$out/Lib.olean" "$d/Lib.olean"
+  LEAN_PATH="$d" lean compile tests/UsesLib.lean UsesLib --args="$d/args" 2> "$d/err" && python3 -I tests/corrupt.py "$out/Lib.olean" "$d/kinds" ||
+    { echo "FAILED: damaged: no files"; return 1; }
+  for k in "$d"/kinds/*; do
+    cp "$k" "$d/Lib.olean"
+    timeout 60 "$compiled" --args="$d/args" --olean="$d/out.olean" tests/UsesLib.lean UsesLib > "$d/out" 2> "$d/err"; code=$?
+    [ $code = 2 ] && grep -q "Lib.olean: " "$d/err" && [ -z "$(ls "$d" | grep '^out\.')" ] ||
+      { echo "FAILED: damaged: ${k##*/}, exit code $code: $(tail -1 "$d/err")"; return 1; }
+  done
+  echo "ok: damaged: $(ls "$d/kinds" | wc -l) kinds of damage noticed"
+}
+damaged || echo damaged >> "$out/failures"
 # All of Lean, compared with Lean itself here: tests/run.sh does not try it, as the machine in Lean
 # would take too long.
 if [ -e "$out/UsesLean.compiled" ]; then

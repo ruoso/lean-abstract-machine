@@ -594,9 +594,12 @@ pub fn name_eq(a: &Val, b: &Val) -> Res<bool> {
         }
         let same = match (ps, qs) {
             ([], []) => return Ok(true),
-            ([_, Val::Str(x)], [_, Val::Str(y)]) => x == y,
-            ([_, Val::Nat(x)], [_, Val::Nat(y)]) => x == y,
-            ([_, Val::Nat(_) | Val::BigNat(_)], [_, Val::Nat(_) | Val::BigNat(_)]) => nat_cmp(&ps[1], &qs[1])?.is_eq(),
+            ([_, x], [_, y]) => match (x.view(), y.view()) {
+                (Val::Str(x), Val::Str(y)) => x == y,
+                (Val::Nat(x), Val::Nat(y)) => x == y,
+                (x @ (Val::Nat(_) | Val::BigNat(_)), y @ (Val::Nat(_) | Val::BigNat(_))) => nat_cmp(x, y)?.is_eq(),
+                _ => return Err(Trap::notCtor),
+            },
             _ => return Err(Trap::notCtor),
         };
         if !same {
@@ -751,7 +754,7 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
         UIntNot(ty) => Val::wrap(ty, !x.uint(ty)?),
         UIntNeg(ty) => Val::wrap(ty, x.uint(ty)?.wrapping_neg()),
         UIntLog2(ty) => Val::wrap(ty, x.uint(ty)?.checked_ilog2().unwrap_or(0) as u64),
-        UIntOfNat(ty) => match x {
+        UIntOfNat(ty) => match x.view() {
             Val::BigNat(b) => Val::wrap(ty, b[0]),
             _ => Val::wrap(ty, x.small_nat()?.unwrap_or(0)),
         },
@@ -778,8 +781,8 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
             v => v,
         },
         Float32OfU64 => Val::float32(x.uint(Ty::U64)? as f32),
-        Tag => match x {
-            Val::BigNat(_) => x.clone(),
+        Tag => match x.view() {
+            x @ Val::BigNat(_) => x.clone(),
             _ => Val::Nat(x.branch()?),
         },
         PromiseResult => match x {
