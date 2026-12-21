@@ -135,6 +135,32 @@ rejected() { # FILE MODULE POSITION: the compiler must report the error there, a
   same "$2" compile "$1" "$2"
 }
 
+# A project built on the machine alone: it compiles Lib, and then UsesLib, which imports what it
+# wrote. Lean does the same with its own files, and must also accept the machine's.
+chain() {
+  local c="$out/chain" n="$out/chain.lean" found
+  mkdir -p "$c" "$n"
+  "$exe" compile tests/Lib.lean Lib --native --olean="$n/Lib.olean" > /dev/null 2>&1 || { bad "chain: Lean fails on Lib"; return 1; }
+  machine compile tests/Lib.lean Lib --olean="$c/Lib.olean" > /dev/null 2> "$out/chain.lib.err" ||
+    { bad "chain: the machine fails on Lib"; tail -5 "$out/chain.lib.err"; return 1; }
+  found=$(python3 -I tests/oleans.py "$n/Lib.olean" "$c/Lib.olean") || { bad "chain: Lib differs: $found"; return 1; }
+  LEAN_PATH="$n" "$exe" compile tests/UsesLib.lean UsesLib --native --olean="$n/UsesLib.olean" > "$out/chain.native" 2>&1 &&
+    test -s "$out/chain.native" || { bad "chain: Lean fails on UsesLib"; return 1; }
+  LEAN_PATH="$c" machine compile tests/UsesLib.lean UsesLib --olean="$out/chain.machine.olean" > "$out/chain.machine" 2> "$out/chain.err" ||
+    { bad "chain: the machine fails on UsesLib"; tail -5 "$out/chain.err"; return 1; }
+  cmp "$out/chain.native" "$out/chain.machine" || { bad "chain: UsesLib differs from Lean"; return 1; }
+  found=$(python3 -I tests/oleans.py "$n/UsesLib.olean" "$out/chain.machine.olean") ||
+    { bad "chain: UsesLib's compiled module differs: $found"; return 1; }
+  ok "chain: UsesLib, on what the machine wrote for Lib, the same as Lean, $found"
+  LEAN_PATH="$c" "$exe" compile tests/UsesLib.lean UsesLib --native > "$out/chain.stock" 2>&1
+  cmp "$out/chain.native" "$out/chain.stock" || { bad "chain: Lean does not take the machine's Lib"; return 1; }
+  ok "chain: Lean takes the machine's Lib"
+  LEAN_PATH="$c" "$exe" check "$out/chain.machine" Init Lib > "$out/chain.check" 2>&1 ||
+    { bad "chain: rejected"; cat "$out/chain.check"; return 1; }
+  ok "chain: $(cat "$out/chain.check")"
+  LEAN_PATH="$c" same chain compile tests/UsesLib.lean UsesLib
+}
+
 prints() { # PROGRAM OUTPUT
   local got; machine "$1" > "$out/$1.machine" 2> "$out/$1.err"; got=$(cat "$out/$1.machine")
   [ "$got" = "$2" ] && ok "$1: $got" || { bad "$1: printed '$got'"; cat "$out/$1.err"; return 1; }
@@ -171,6 +197,7 @@ run compare terms "$out/Terms.lean" Terms
 run compare imports tests/Imports.lean Imports Init
 run compare library tests/UsesLib.lean UsesLib Init Lib
 run compare lib tests/Lib.lean tests.Lib Init
+run chain
 run rejected tests/Wrong.lean Wrong 4:38
 run rejected tests/Wrong2.lean Wrong2 2:48
 run prints streams "a1 a2; b1 b2"

@@ -39,8 +39,8 @@ echo "built in $((SECONDS - start)) s, $(du -h "$compiled" | cut -f1)"
 "$(lake env lean --print-prefix)/bin/lean" -o "$out/Lib.olean" tests/Lib.lean || exit 1
 export LEAN_PATH="$out"
 
-try() { # FILE MODULE EXITCODE
-  local n=$2 a b code
+try() { # FILE MODULE EXITCODE [NAME]
+  local n=${4:-$2} a b code
   bad() { echo "FAILED: $n: $1"; return 1; }
   lean compile "$1" "$2" --args="$out/$n.args" 2> "$out/$n.err" || { bad "no arguments"; cat "$out/$n.err"; return 1; }
   timeout 1800 "$compiled" --threads=1 --args="$out/$n.args" --olean="$out/$n.compiled.olean" "$1" "$2" \
@@ -67,6 +67,13 @@ try() { # FILE MODULE EXITCODE
   done
   echo "ok: $n: the same compiled, $(wc -l < "$out/$n.compiled") lines, $a"
 }
+# A project built with the translated compiler alone: it compiles Lib, and then UsesLib, which
+# imports what it wrote. That must come out as with Lean's Lib.
+mkdir -p "$out/chain"
+lean compile tests/Lib.lean Lib --args="$out/chain.lib.args" 2> "$out/chain.lib.err" &&
+  timeout 1800 "$compiled" --args="$out/chain.lib.args" --olean="$out/chain/Lib.olean" tests/Lib.lean Lib \
+    > /dev/null 2>> "$out/chain.lib.err" || { echo "FAILED: chain: Lib"; tail -3 "$out/chain.lib.err"; exit 1; }
+
 run() {
   while [ "$(jobs -rp | wc -l)" -ge "${JOBS:-3}" ]; do wait -n; done
   { try "$@" || echo "$*" >> "$out/failures"; } &
@@ -74,7 +81,13 @@ run() {
 run "$prelude" Init.Prelude 0
 run tests/Imports.lean Imports 0
 run tests/UsesLib.lean UsesLib 0
+LEAN_PATH="$out/chain" run tests/UsesLib.lean UsesLib 0 chain
 run tests/Wrong.lean Wrong 1
 run tests/Wrong2.lean Wrong2 1
 wait
+if [ -e "$out/chain.compiled" ] && [ -e "$out/UsesLib.compiled" ]; then
+  cmp "$out/UsesLib.compiled" "$out/chain.compiled" && sameFiles "$out/UsesLib.compiled.olean" "$out/chain.compiled.olean" &&
+    echo "ok: chain: UsesLib, on what the translated compiler wrote for Lib, the same as on Lean's" ||
+    { echo "FAILED: chain: UsesLib differs on the translated compiler's Lib"; echo chain >> "$out/failures"; }
+fi
 test ! -e "$out/failures"
