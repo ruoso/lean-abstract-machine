@@ -74,6 +74,26 @@ lean compile tests/Lib.lean Lib --args="$out/chain.lib.args" 2> "$out/chain.lib.
   timeout 1800 "$compiled" --args="$out/chain.lib.args" --olean="$out/chain/Lib.olean" tests/Lib.lean Lib \
     > /dev/null 2>> "$out/chain.lib.err" || { echo "FAILED: chain: Lib"; tail -3 "$out/chain.lib.err"; exit 1; }
 
+# A project built module by module, each after those it imports and from what was compiled for
+# them, as with Lean itself. Lean's kernel must accept each module.
+project() { # NAME OPTIONS...
+  local name=$1 m i imports found; shift
+  bad() { echo "FAILED: $1"; return 1; }; ok() { echo "ok: $1"; }
+  "$exe" build tests/project Proj.Top --out="$out/$name.lean" --native --jobs=2 > "$out/$name.lean.log" 2>&1 ||
+    { bad "$name: Lean fails"; cat "$out/$name.lean.log"; return 1; }
+  (ulimit -s unlimited; "$exe" build tests/project Proj.Top --out="$out/$name" "$@" --jobs=2) > "$out/$name.log" 2>&1 ||
+    { bad "$name: not built"; cat "$out/$name.log"; return 1; }
+  for m in Base:Init Left:Proj.Base Right:Proj.Base Top:Proj.Left,Proj.Right; do
+    imports=${m#*:}; m=${m%%:*}
+    cmp "$out/$name.lean/Proj/$m.out" "$out/$name/Proj/$m.out" || { bad "$name: $m differs from Lean"; return 1; }
+    found=$(python3 -I tests/oleans.py "$out/$name.lean/Proj/$m.olean" "$out/$name/Proj/$m.olean") ||
+      { bad "$name: $m's compiled module differs: $found"; return 1; }
+    LEAN_PATH="$out/$name" "$exe" check "$out/$name/Proj/$m.out" ${imports//,/ } > "$out/$name.check" 2>&1 ||
+      { bad "$name: $m rejected"; cat "$out/$name.check"; return 1; }
+  done
+  ok "$name: 4 modules, the same as Lean, $(grep -oE '^ok: Proj.Top, [0-9]+ ms' "$out/$name.log" | cut -d' ' -f3-) for the last"
+}
+
 run() {
   while [ "$(jobs -rp | wc -l)" -ge "${JOBS:-3}" ]; do wait -n; done
   { try "$@" || echo "$*" >> "$out/failures"; } &
@@ -90,4 +110,5 @@ if [ -e "$out/chain.compiled" ] && [ -e "$out/UsesLib.compiled" ]; then
     echo "ok: chain: UsesLib, on what the translated compiler wrote for Lib, the same as on Lean's" ||
     { echo "FAILED: chain: UsesLib differs on the translated compiler's Lib"; echo chain >> "$out/failures"; }
 fi
+project project --program="$compiled" || echo project >> "$out/failures"
 test ! -e "$out/failures"

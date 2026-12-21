@@ -161,6 +161,25 @@ chain() {
   LEAN_PATH="$c" same chain compile tests/UsesLib.lean UsesLib
 }
 
+# A project built module by module, each after those it imports and from what was compiled for
+# them, as with Lean itself. Lean's kernel must accept each module.
+project() { # NAME OPTIONS...
+  local name=$1 m i imports found; shift
+  "$exe" build tests/project Proj.Top --out="$out/$name.lean" --native --jobs=2 > "$out/$name.lean.log" 2>&1 ||
+    { bad "$name: Lean fails"; cat "$out/$name.lean.log"; return 1; }
+  (ulimit -s unlimited; "$exe" build tests/project Proj.Top --out="$out/$name" "$@" --jobs=2) > "$out/$name.log" 2>&1 ||
+    { bad "$name: not built"; cat "$out/$name.log"; return 1; }
+  for m in Base:Init Left:Proj.Base Right:Proj.Base Top:Proj.Left,Proj.Right; do
+    imports=${m#*:}; m=${m%%:*}
+    cmp "$out/$name.lean/Proj/$m.out" "$out/$name/Proj/$m.out" || { bad "$name: $m differs from Lean"; return 1; }
+    found=$(python3 -I tests/oleans.py "$out/$name.lean/Proj/$m.olean" "$out/$name/Proj/$m.olean") ||
+      { bad "$name: $m's compiled module differs: $found"; return 1; }
+    LEAN_PATH="$out/$name" "$exe" check "$out/$name/Proj/$m.out" ${imports//,/ } > "$out/$name.check" 2>&1 ||
+      { bad "$name: $m rejected"; cat "$out/$name.check"; return 1; }
+  done
+  ok "$name: 4 modules, the same as Lean, $(grep -oE '^ok: Proj.Top, [0-9]+ ms' "$out/$name.log" | cut -d' ' -f3-) for the last"
+}
+
 prints() { # PROGRAM OUTPUT
   local got; machine "$1" > "$out/$1.machine" 2> "$out/$1.err"; got=$(cat "$out/$1.machine")
   [ "$got" = "$2" ] && ok "$1: $got" || { bad "$1: printed '$got'"; cat "$out/$1.err"; return 1; }
@@ -198,6 +217,7 @@ run compare imports tests/Imports.lean Imports Init
 run compare library tests/UsesLib.lean UsesLib Init Lib
 run compare lib tests/Lib.lean tests.Lib Init
 run chain
+run project project --machine="$PWD/$rust"
 run rejected tests/Wrong.lean Wrong 4:38
 run rejected tests/Wrong2.lean Wrong2 2:48
 run prints streams "a1 a2; b1 b2"

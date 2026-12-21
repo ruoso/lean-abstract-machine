@@ -156,6 +156,8 @@ Time, randomness, heartbeats and platform queries return fixed values. Files, pr
 
 Output files are named by number, in the order of those names. The host decides which files these are, and opens them before the run, so a program cannot choose where it writes. The compiler uses them for the compiled module (`.olean`, and the other files that Lean writes with it). `Files.saveRegion` writes them, as Lean's runtime does, using `shape`, a primitive that says how Lean's runtime would store a value: as a word, or as an object of some kind with its fields. It only reads. In the reference, writes collect in the heap until the runner carries them out. A file that the program never writes is removed, and so are all of them if the run does not succeed.
 
+A project is built by one run for each module, in the order of their imports (`LeanMachine.Build`). The host only reads the imports at the top of each file, as Lean's build does, and runs none of the project's code. Each run is given the compiled files of the modules that its file imports, which earlier runs wrote, and the files for its own.
+
 `Support.lean` contains the fixed answers. Nothing checks that an imported file was compiled from its source. The external checker has to check the imports as well.
 
 ## 7. Resources
