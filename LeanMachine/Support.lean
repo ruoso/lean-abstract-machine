@@ -139,7 +139,15 @@ def findExtraModIdx (_ : @& Unit) (t : @& Unit) (n : @& Name) : Nat :=
 
 /-! ## Data stored in expressions and levels -/
 
-def natHash (n : @& Nat) : UInt64 := hash (n % 2 ^ 64) + hash (n >>> 64)
+/-- As Lean's runtime does it: the number if it fits in 64 bits, else its 64-bit digits mixed in order,
+from the lowest. -/
+def natHash (n : @& Nat) : UInt64 := Id.run do
+  let mut h : UInt64 := (n % 2 ^ 64).toUInt64
+  let mut m := n >>> 64
+  while m > 0 do
+    h := mixHash h (m % 2 ^ 64).toUInt64
+    m := m >>> 64
+  return h
 
 def levelMkData (h : UInt64) (depth : Nat) (hasMVar hasParam : Bool) : UInt64 :=
   if depth > 16777215 then panic! "universe level depth is too big"

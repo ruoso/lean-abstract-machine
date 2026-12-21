@@ -19,6 +19,17 @@ trap 'rm -rf "$out"' EXIT
 mkdir -p "$dir"
 lean() { (ulimit -s unlimited; "$exe" "$@"); }
 
+# The files that Lean writes for a compiled module, next to the .olean file. Two runs must write the
+# same files with the same bytes.
+parts=(.olean .olean.server .olean.private .ir.sig .ir)
+sameFiles() { # A B: paths that end in .olean
+  local p a b
+  for p in "${parts[@]}"; do
+    a=${1%.olean}$p; b=${2%.olean}$p
+    if [ -e "$a" ] || [ -e "$b" ]; then cmp "$a" "$b" || return 1; fi
+  done
+}
+
 lean compile tests/Imports.lean Imports --rust="$dir" 2> "$out/err" || { cat "$out/err"; exit 1; }
 grep -E "crates|written" "$out/err"
 start=$SECONDS
@@ -32,20 +43,27 @@ try() { # FILE MODULE EXITCODE
   local n=$2 a b code
   bad() { echo "FAILED: $n: $1"; return 1; }
   lean compile "$1" "$2" --args="$out/$n.args" 2> "$out/$n.err" || { bad "no arguments"; cat "$out/$n.err"; return 1; }
-  timeout 1800 "$compiled" --threads=1 --args="$out/$n.args" "$1" "$2" > "$out/$n.compiled" 2> "$out/$n.compiled.err"; code=$?
+  timeout 1800 "$compiled" --threads=1 --args="$out/$n.args" --olean="$out/$n.compiled.olean" "$1" "$2" \
+    > "$out/$n.compiled" 2> "$out/$n.compiled.err"; code=$?
   [ $code = "$3" ] || { bad "exit code $code"; tail -3 "$out/$n.compiled.err"; return 1; }
   lean compile "$1" "$2" --image="$out/$n.img" 2> "$out/$n.err" || { bad "no image"; return 1; }
-  timeout 1800 "$rust" "$out/$n.img" "$1" "$2" > "$out/$n.machine" 2> "$out/$n.machine.err"; code=$?
+  timeout 1800 "$rust" "$out/$n.img" "$1" "$2" --olean="$out/$n.machine.olean" > "$out/$n.machine" 2> "$out/$n.machine.err"; code=$?
   rm "$out/$n.img"
   [ $code = "$3" ] || { bad "exit code $code on the machine"; return 1; }
   [ -s "$out/$n.machine" ] && cmp "$out/$n.machine" "$out/$n.compiled" || { bad "writes something else"; return 1; }
+  sameFiles "$out/$n.machine.olean" "$out/$n.compiled.olean" || { bad "writes another compiled module"; return 1; }
+  if [ "$3" = 0 ]; then [ -e "$out/$n.compiled.olean" ] || { bad "no compiled module"; return 1; }
+  elif [ -e "$out/$n.compiled.olean" ]; then bad "a compiled module, after an error"; return 1; fi
   a=$(tail -1 "$out/$n.compiled.err"); b=$(tail -1 "$out/$n.machine.err")
   [ "$a" = "$b" ] || { bad "$a, but on the machine: $b"; return 1; }
   local i
   for ((i = 1; i <= ${REPEAT:-5}; i++)); do
-    timeout 1800 "$compiled" --args="$out/$n.args" "$1" "$2" > "$out/$n.parallel" 2> "$out/$n.parallel.err"; code=$?
+    timeout 1800 "$compiled" --args="$out/$n.args" --olean="$out/$n.parallel.olean" "$1" "$2" \
+      > "$out/$n.parallel" 2> "$out/$n.parallel.err"; code=$?
     [ $code = "$3" ] || { bad "exit code $code with many threads, run $i"; tail -3 "$out/$n.parallel.err"; return 1; }
     cmp "$out/$n.compiled" "$out/$n.parallel" || { bad "writes something else with many threads, run $i"; return 1; }
+    sameFiles "$out/$n.compiled.olean" "$out/$n.parallel.olean" ||
+      { bad "writes another compiled module with many threads, run $i"; return 1; }
   done
   echo "ok: $n: the same compiled, $(wc -l < "$out/$n.compiled") lines, $a"
 }

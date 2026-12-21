@@ -144,13 +144,17 @@ Specified. This is the complete list:
 
 - read one of the inputs supplied at the start (sources and dependencies);
 - write the export;
-- write a message.
+- write a message;
+- write bytes at a position of an output file, which the host opened before the run (`writeFile`).
 
 Time, randomness, heartbeats and platform queries return fixed values. Files, processes, environment variables, networking and native libraries don't exist. At present the compiler has one output, where messages and the export both go. Its inputs are values:
 
 - the source, as a string;
 - the compiled files of all imported modules, already decoded (`Olean.lean`). Lean's functions for files look in this list (`Files.lean`). A compiled file can only contain plain data; one with a function or reference in it is refused;
-- a table from names to functions: the code of the imported modules that are part of the program.
+- a table from names to functions: the code of the imported modules that are part of the program;
+- the names of the files that it can write, which may be none.
+
+Output files are named by number, in the order of those names. The host decides which files these are, and opens them before the run, so a program cannot choose where it writes. The compiler uses them for the compiled module (`.olean`, and the other files that Lean writes with it). `Files.saveRegion` writes them, as Lean's runtime does, using `shape`, a primitive that says how Lean's runtime would store a value: as a word, or as an object of some kind with its fields. It only reads. In the reference, writes collect in the heap until the runner carries them out. A file that the program never writes is removed, and so are all of them if the run does not succeed.
 
 `Support.lean` contains the fixed answers. Nothing checks that an imported file was compiled from its source. The external checker has to check the imports as well.
 

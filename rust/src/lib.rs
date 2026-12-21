@@ -20,9 +20,68 @@ use val::Val;
 /// used takes memory.
 const STACK: usize = 4 << 30;
 
+/// The files that a program can write. The host opens them before the run, and the program can only
+/// name them by number. Those that it never writes are removed at the end.
+#[derive(Default)]
+pub struct Outputs {
+    files: Vec<(String, std::fs::File, bool)>,
+    /// The first write that failed. That is not the program's doing, so it doesn't stop it.
+    failed: Option<String>,
+}
+
+/// What the program calls the files of a compiled module, which Lean writes for `out.olean`.
+pub const OLEAN_PARTS: [&str; 5] = ["out.olean", "out.olean.server", "out.olean.private", "out.ir.sig", "out.ir"];
+
+impl Outputs {
+    /// Open the files of a compiled module, to be written at `path`, which ends in `.olean`.
+    /// Also the names by which the program knows them.
+    pub fn olean(path: &str) -> Result<(Outputs, Vec<String>), String> {
+        let stem = path.strip_suffix(".olean").ok_or_else(|| format!("{path}: not the name of an .olean file"))?;
+        let mut files = vec![];
+        for name in OLEAN_PARTS {
+            let p = format!("{stem}{}", &name[3..]);
+            let f = std::fs::File::create(&p).map_err(|e| format!("{p}: {e}"))?;
+            files.push((p, f, false));
+        }
+        Ok((Outputs { files, failed: None }, OLEAN_PARTS.iter().map(|s| s.to_string()).collect()))
+    }
+
+    /// Write `bytes` at position `pos` of file `k`.
+    pub fn write(&mut self, k: &Val, pos: &Val, bytes: &Val) -> val::Res<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        let k = k.small_nat()?.filter(|k| (*k as usize) < self.files.len()).ok_or(val::Trap::outOfRange)?;
+        let pos = pos.small_nat()?.ok_or(val::Trap::outOfRange)?;
+        let bytes = bytes.as_bytes()?;
+        let (path, f, written) = &mut self.files[k as usize];
+        *written = true;
+        if let Err(e) = f.seek(SeekFrom::Start(pos)).and_then(|_| f.write_all(bytes)) {
+            self.failed.get_or_insert(format!("{path}: {e}"));
+        }
+        Ok(())
+    }
+
+    /// Remove the files that were not written, or all if the program did not succeed. Say whether
+    /// all writes worked.
+    pub fn finish(&mut self, success: bool) -> Result<(), String> {
+        for (path, _, written) in self.files.drain(..) {
+            if !written || !success {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        self.failed.take().map_or(Ok(()), Err)
+    }
+}
+
 /// The arguments that a program gets: the text `input`, and what the image has, if anything. Also
 /// the last allocation number in them. `fns` is for `Reader`. Reading files may take several threads.
-pub fn arguments(image: &image::Image, input: String, fns: Option<image::Index>, threads: usize) -> Result<(Vec<Val>, u64), String> {
+/// A compiler also gets the names of the files that it can write.
+pub fn arguments(
+    image: &image::Image,
+    input: String,
+    fns: Option<image::Index>,
+    threads: usize,
+    outputs: &[String],
+) -> Result<(Vec<Val>, u64), String> {
     let mut ids = 0;
     let files = olean::files(&image.files, &mut ids, threads)?;
     let mut args = vec![Val::str(input)];
@@ -35,6 +94,9 @@ pub fn arguments(image: &image::Image, input: String, fns: Option<image::Index>,
     }
     for _ in 0..n {
         args.push(reader.val()?);
+    }
+    if n > 0 {
+        args.push(Val::array(outputs.iter().map(|s| Val::str(s.clone())).collect()));
     }
     Ok((args, ids + image.ids))
 }

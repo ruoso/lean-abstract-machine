@@ -140,6 +140,7 @@ pub enum Prim {
     BytesSetD,
     BytesCopySlice,
     BytesValid,
+    Shape,
 }
 
 pub fn ty(n: u8) -> Option<Ty> {
@@ -259,6 +260,7 @@ impl Prim {
             97 => BytesSetD,
             98 => BytesCopySlice,
             99 => BytesValid,
+            100 => Shape,
             _ => return None,
         })
     }
@@ -657,6 +659,40 @@ fn ctor_of(v: &Val) -> Res<(&[u8], &[Val])> {
     }
 }
 
+/// How Lean's runtime would store a value, as `shapeOf` in `Prim.lean` says.
+fn shape(x: &Val) -> Val {
+    let boxed = |n: u64| Val::plain(0, vec![Val::Nat(n.wrapping_mul(2) + 1)]);
+    let scalars = |b: &[u8]| Val::plain(1, vec![Val::Nat(0), Val::array(vec![]), Val::Bytes(Rc::new(b.to_vec()))]);
+    let other = |kind: &str| Val::plain(7, vec![Val::str(kind.into())]);
+    match x {
+        Val::Nat(n) if *n < 1 << 63 => boxed(*n),
+        Val::Nat(_) | Val::BigNat(_) => Val::plain(5, vec![x.clone()]),
+        Val::Int(n) if (-(1 << 31)..1 << 31).contains(n) => boxed(*n as u32 as u64),
+        Val::Int(n) => Val::plain(if *n < 0 { 6 } else { 5 }, vec![Val::Nat(n.unsigned_abs())]),
+        Val::BigInt(b) => Val::plain(if b.0 { 6 } else { 5 }, vec![Val::big_nat(b.1.clone())]),
+        Val::U8(n) | Val::U16(n) | Val::U32(n) => boxed(*n),
+        Val::U64(n) | Val::Usize(n) | Val::Float(n) => scalars(&n.to_le_bytes()),
+        Val::Float32(n) => scalars(&(*n as u32).to_le_bytes()),
+        Val::Enum(t) => boxed(*t),
+        Val::Erased(_) => boxed(0),
+        Val::Str(_) => Val::plain(4, vec![x.clone()]),
+        Val::Array(_) => Val::plain(2, vec![x.clone()]),
+        Val::Bytes(_) => Val::plain(3, vec![x.clone()]),
+        Val::Clo(_) => other("a closure"),
+        Val::Ref(_) => other("a reference"),
+        Val::Cell(_) => other("a task or promise"),
+        Val::Thunk(_) => other("a thunk"),
+        _ => match x.parts() {
+            Some((h, fs)) if fs.is_empty() && h.scalars.bytes().is_empty() => boxed(h.tag() as u64),
+            Some((h, fs)) => Val::plain(
+                1,
+                vec![Val::Nat(h.tag() as u64), Val::array(fs.to_vec()), Val::Bytes(Rc::new(h.scalars.bytes().to_vec()))],
+            ),
+            None => other("a task or promise"),
+        },
+    }
+}
+
 /// An operation that only looks at its arguments.
 #[inline(always)]
 pub fn look(p: Prim, args: &[&Val]) -> Res<Val> {
@@ -751,6 +787,7 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
             _ => return Err(Trap::notPromise),
         },
         FirstScalar => Val::num(Ty::U64, read_bytes(ctor_of(x)?.0, 0, 8)?),
+        Shape => shape(x),
         StrOfList => Val::str(x.list()?.iter().map(Val::char).collect::<Res<String>>()?),
         StrLength => Val::Nat(x.as_str()?.chars().count() as u64),
         StrByteSize => Val::Nat(x.as_str()?.len() as u64),

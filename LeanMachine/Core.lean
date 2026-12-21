@@ -52,6 +52,9 @@ inductive Sys where
   | resolveCell
   /-- Write a message. -/
   | output
+  /-- Given a number `k`, a position and bytes, write the bytes at that position of output
+  file `k`. The host opens the files before the run; the program can only name them. -/
+  | writeFile
   /-- Report a panic: given the default value and the message, continue with the default. -/
   | panic
   | initializing
@@ -183,6 +186,10 @@ structure Heap where
   /-- The result of the task itself, kept while its other threads finish. -/
   result : Option Val := none
   output : Array String := #[]
+  /-- How many files the program can write. -/
+  files : Nat := 0
+  /-- Writes to them that the host has yet to carry out: file, position and bytes. -/
+  writes : Array (Nat × Nat × ByteArray) := #[]
   initialized : Bool := false
   /-- The last allocation number in the input, which is plain data. -/
   inputIds : Nat := 0
@@ -464,6 +471,10 @@ def Sys.eval (t : TaskId) (op : Sys) (args : Array Val) (ids : Nat) (h : Heap) :
     let x ← promiseResult x
     return (.unit, ids + 1, ← h.finish (← owned t x) (.ctor 1 #[v] .empty (ids + 1)))
   | .output, #[s] => do return (.unit, ids, { h with output := h.output.push (← s.str?) })
+  | .writeFile, #[k, pos, b] => do
+    let k ← k.nat?
+    if k ≥ h.files then throw .outOfRange
+    return (.unit, ids, { h with writes := h.writes.push (k, ← pos.nat?, ← b.bytes?) })
   | .panic, #[d, s] => do return (d, ids, { h with output := h.output.push (← s.str?) })
   | .initializing, #[] => .ok (.bool !h.initialized, ids, h)
   | .mkCtor, #[tag, fs, n] => do

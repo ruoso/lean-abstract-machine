@@ -7,6 +7,8 @@ import LeanMachine.Value
 Reads `.olean` and `.ir` files into values of the machine. This runs outside the machine,
 which gets the values as input. Such files hold plain data only: a file with a function,
 reference, thunk or task in it is refused.
+
+Also opens the files that a program can write, and carries out its writes.
 -/
 
 namespace LeanMachine.Olean
@@ -155,5 +157,53 @@ def paths (modules : Array Name) : IO (Array (Array (System.FilePath × String))
         if ← f.pathExists then files := files.push (f, (modToFilePath "lib" m ext).toString)
       out := out.push files
   return out
+
+/-- What the program calls the files of a compiled module, which Lean writes for `out.olean`.
+The same as `OLEAN_PARTS` in `rust/src/lib.rs`. -/
+def oleanParts : Array String := #["out.olean", "out.olean.server", "out.olean.private", "out.ir.sig", "out.ir"]
+
+/-- The files that a program can write, opened by the host before the run. Those that it never
+writes are removed at the end. Lean's handles cannot seek, so a write before the end of what is
+written already waits until then, when the file is read back once to put it in. -/
+structure Outputs where
+  files : Array (System.FilePath × IO.FS.Handle) := #[]
+  sizes : Array Nat := #[]
+  later : Array (Array (Nat × ByteArray)) := #[]
+  written : Array Bool := #[]
+
+/-- Open the files of a compiled module, to be written at `path`, which ends in `.olean`. -/
+def Outputs.olean (path : String) : IO Outputs := do
+  let some stem := path.dropSuffix? ".olean" | throw (.userError s!"{path}: not the name of an .olean file")
+  let mut out : Outputs := {}
+  for name in oleanParts do
+    let p : System.FilePath := stem.toString ++ (name.drop 3).toString
+    out := { files := out.files.push (p, ← IO.FS.Handle.mk p .write), sizes := out.sizes.push 0,
+             later := out.later.push #[], written := out.written.push false }
+  return out
+
+/-- Write `b` at position `pos` of file `k`. -/
+partial def Outputs.write (o : Outputs) (k pos : Nat) (b : ByteArray) : IO Outputs := do
+  let some (_, h) := o.files[k]? | throw (.userError s!"no output file {k}")
+  let size := o.sizes[k]!
+  let o := { o with written := o.written.set! k true }
+  if pos < size then
+    -- What goes before the end waits, and the rest goes on.
+    let o := { o with later := o.later.modify k (·.push (pos, b.extract 0 (size - pos))) }
+    if pos + b.size ≤ size then return o
+    o.write k size (b.extract (size - pos) b.size)
+  else
+    if pos > size then h.write ⟨.replicate (pos - size) 0⟩
+    h.write b
+    return { o with sizes := o.sizes.set! k (pos + b.size) }
+
+/-- Remove the files that were not written, or all if the program did not succeed. -/
+def Outputs.finish (o : Outputs) (success : Bool) : IO Unit := do
+  for (path, h) in o.files, w in o.written, later in o.later do
+    h.flush
+    if !w || !success then IO.FS.removeFile path
+    else if !later.isEmpty then
+      let mut bytes ← IO.FS.readBinFile path
+      for (pos, b) in later do bytes := b.copySlice 0 bytes pos b.size
+      IO.FS.writeBinFile path bytes
 
 end LeanMachine.Olean

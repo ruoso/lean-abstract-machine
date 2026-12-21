@@ -184,11 +184,11 @@ pub struct Rt {
     held: (u32, u32, [Val; OUT]),
 }
 
-const USAGE: &str = "usage: PROGRAM [--threads=N] [--args=IMAGE] [FILE [MODULE]]";
+const USAGE: &str = "usage: PROGRAM [--threads=N] [--args=IMAGE] [--olean=PATH] [FILE [MODULE]]";
 
 /// Run a program, starting with `start`. The image on the command line has no code, only arguments.
 pub fn main_(parts: &'static [&'static Part], start: Entry) -> ! {
-    let (args, image, threads) = match options() {
+    let (args, image, threads, olean) = match options() {
         Ok(x) => x,
         Err(e) => {
             eprintln!("{e}");
@@ -218,7 +218,18 @@ pub fn main_(parts: &'static [&'static Part], start: Entry) -> ! {
                 });
             }
         }
-        let (mut args, ids) = match arguments(&args, image, index, threads) {
+        let opened = match olean {
+            Some(path) => crate::Outputs::olean(&path),
+            None => Ok(Default::default()),
+        };
+        let (files, names) = match opened {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("{e}");
+                return 2;
+            }
+        };
+        let (mut args, ids) = match arguments(&args, image, index, threads, &names) {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("{e}");
@@ -226,20 +237,22 @@ pub fn main_(parts: &'static [&'static Part], start: Entry) -> ! {
             }
         };
         // It is there until the program ends.
-        let mut m = Rt::new(Box::leak(Box::new(Shared::new(threads, ids, fns))));
+        let mut m = Rt::new(Box::leak(Box::new(Shared::new(threads, ids, fns, files))));
         m.enter();
         let v = start(&mut m, &mut args);
         m.finished(v)
     })
 }
 
-/// The names on the command line, the path of the image, and how many threads may run at the same
-/// time: without the option, as many as there are processors.
-fn options() -> Result<(Vec<String>, Option<String>, usize), String> {
-    let (mut names, mut image, mut threads) = (vec![], None, None);
+/// The names on the command line, the path of the image, how many threads may run at the same
+/// time (without the option, as many as there are processors), and where to write a compiled module.
+fn options() -> Result<(Vec<String>, Option<String>, usize, Option<String>), String> {
+    let (mut names, mut image, mut threads, mut olean) = (vec![], None, None, None);
     for a in std::env::args().skip(1) {
         if let Some(path) = a.strip_prefix("--args=") {
             image = Some(path.to_string());
+        } else if let Some(path) = a.strip_prefix("--olean=") {
+            olean = Some(path.to_string());
         } else if let Some(n) = a.strip_prefix("--threads=") {
             threads = Some(n.parse().ok().filter(|n| *n > 0).ok_or(USAGE)?);
         } else if a.starts_with("--") {
@@ -249,16 +262,22 @@ fn options() -> Result<(Vec<String>, Option<String>, usize), String> {
         }
     }
     let threads = threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    Ok((names, image, threads))
+    Ok((names, image, threads, olean))
 }
 
-fn arguments(names: &[String], image: Option<String>, fns: Index, threads: usize) -> Result<(Vec<Val>, u64), String> {
+fn arguments(
+    names: &[String],
+    image: Option<String>,
+    fns: Index,
+    threads: usize,
+    outputs: &[String],
+) -> Result<(Vec<Val>, u64), String> {
     let input = crate::input(&names.iter().collect::<Vec<_>>())?.ok_or(USAGE)?;
     match image {
         None => Ok((vec![Val::str(input)], 0)),
         Some(path) => {
             let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-            crate::arguments(&crate::image::Reader::new(&bytes).image()?, input, Some(fns), threads)
+            crate::arguments(&crate::image::Reader::new(&bytes).image()?, input, Some(fns), threads, outputs)
         }
     }
 }
@@ -763,6 +782,10 @@ impl Rt {
             (Sys::ThunkPure, 1) => Val::Thunk(Rc::new(Lazy { value: OnceLock::from(x), f: Mutex::default() })),
             (Sys::Output, 1) => {
                 let _ = lock(&self.shared.out).write_all(x.as_str()?.as_bytes());
+                Val::UNIT
+            }
+            (Sys::WriteFile, 3) => {
+                lock(&self.shared.files).write(&x, &y, &z)?;
                 Val::UNIT
             }
             (Sys::Panic, 2) => {

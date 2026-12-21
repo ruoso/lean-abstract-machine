@@ -110,6 +110,7 @@ pub(crate) struct Shared {
     pub fns: Vec<(u32, Entry)>,
     pub initialized: AtomicBool,
     pub out: Mutex<std::io::BufWriter<std::io::Stdout>>,
+    pub files: Mutex<crate::Outputs>,
     /// How many threads may run at the same time.
     limit: usize,
     pool: Mutex<Pool>,
@@ -155,11 +156,12 @@ impl Pool {
 }
 
 impl Shared {
-    pub fn new(limit: usize, ids: u64, fns: Vec<(u32, Entry)>) -> Shared {
+    pub fn new(limit: usize, ids: u64, fns: Vec<(u32, Entry)>, files: crate::Outputs) -> Shared {
         Shared {
             fns,
             initialized: AtomicBool::new(false),
             out: Mutex::new(std::io::BufWriter::with_capacity(1 << 16, std::io::stdout())),
+            files: Mutex::new(files),
             limit,
             pool: Mutex::new(Pool { running: 1, ..Pool::default() }),
             ids: AtomicU64::new(ids),
@@ -258,10 +260,16 @@ impl Shared {
         let _ = lock(&self.out).flush();
         let n = if self.limit == 1 { &self.ids } else { &self.used };
         eprintln!("finished, {} allocations", n.load(Relaxed));
-        std::process::exit((v.branch() != Ok(0)) as i32)
+        let success = v.branch() == Ok(0);
+        if let Err(e) = lock(&self.files).finish(success) {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        std::process::exit(!success as i32)
     }
     pub fn stop(&self, t: Trap) -> ! {
         let _ = lock(&self.out).flush();
+        let _ = lock(&self.files).finish(false);
         eprintln!("trap: {t:?}");
         std::process::exit(1)
     }

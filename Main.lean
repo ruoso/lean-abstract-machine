@@ -13,6 +13,8 @@ import LeanMachine.Bench
 after a line with the name `MODULE` if there is one.
 
 * `--native` runs the same function with Lean itself, for comparison.
+* `--olean=PATH` has `compile` also write the compiled module there, and the files that Lean
+  writes with it. The program can write only these files, which are opened before it starts.
 * `--trace` says where the program was when it trapped.
 * `--at=N` says where it is after `N` steps, for any number of such options.
 * `leanmachine check FILE [MODULE...]` has Lean's kernel check what `compile` wrote for a
@@ -32,10 +34,10 @@ open Lean LeanMachine LeanMachine.Core
 
 instance : Inhabited Act := ⟨.trap .unreachable⟩
 
-/-- Repeats `act`, as `drive` does, and counts. Stops after `limit` steps, or
-when there are more than `shown` messages. -/
+/-- Repeats `act`, as `drive` does, and counts. Stops after `limit` steps, when
+there are more than `shown` messages, or when there is something to write to a file. -/
 partial def loop (prog : Program) (limit shown : Nat) (n : Nat) (c : Cfg) : Nat × Act :=
-  if n ≥ limit || c.heap.output.size > shown then (n, .local c)
+  if n ≥ limit || c.heap.output.size > shown || !c.heap.writes.isEmpty then (n, .local c)
   else match act prog .main c with
     | .local c => loop prog limit shown (n + 1) c
     | a => (n, a)
@@ -123,6 +125,7 @@ unsafe def main (args : List String) : IO UInt32 := do
   let stops := args.filterMap fun a => (a.dropPrefix? "--at=").bind (·.toNat?)
   let rust? := args.findSome? fun a => (a.dropPrefix? "--rust=").map (·.toString)
   let image? := args.findSome? fun a => (a.dropPrefix? "--image=").map (·.toString)
+  let olean? := args.findSome? fun a => (a.dropPrefix? "--olean=").map (·.toString)
   let options := args
   let args := args.filter (!·.startsWith "--")
   let mainName :: rest := args | throw (.userError "usage: leanmachine MAIN [FILE [MODULE]]")
@@ -153,6 +156,10 @@ unsafe def main (args : List String) : IO UInt32 := do
     #[{ module := `Lean }, { module := `LeanMachine.Support },
       { module := if bench?.isSome then `LeanMachine.Bench else `LeanMachine.Compile }] {}
   if native then
+    if let (some path, "compile") := (olean?, mainName) then
+      let run ← IO.ofExcept (env.evalConst (System.FilePath → String → IO Unit) {} `LeanMachine.Compile.compileTo)
+      run path input
+      return 0
     let run ← IO.ofExcept (env.evalConst (String → IO Unit) {} (`LeanMachine.Compile ++ mainName.toName))
     run input
     return 0
@@ -179,7 +186,7 @@ unsafe def main (args : List String) : IO UInt32 := do
       pure built
     else
       pure <| Load.build env (`LeanMachine.Compile ++ main) `LeanMachine.Support
-        (args := if compiling then 3 else 1) (table := Load.codeOf env (if forAll then env.header.moduleNames.filter isLean else inProgram))
+        (args := if compiling then 4 else 1) (table := Load.codeOf env (if forAll then env.header.moduleNames.filter isLean else inProgram))
   if let (some path, true) := (rust?, bench?.isNone) then
     let modules := Load.modulesOf env
     let size := (options.findSome? fun a => (a.dropPrefix? "--size=").bind (·.toNat?)).getD 30000
@@ -224,24 +231,34 @@ unsafe def main (args : List String) : IO UInt32 := do
   let t2 ← IO.monoMsNow
   if modules.size > 0 then
     IO.eprintln s!"loaded {modules.size} modules, {ids} objects, {built.table.size} functions to call in {t2 - t1} ms"
-  let args := if compiling then #[.str input, .array files, table] else #[.str input]
+  let outputs ← match olean? with
+    | some path => Olean.Outputs.olean path
+    | none => pure {}
+  let names := if olean?.isSome then Olean.oleanParts else #[]
+  let args := if compiling then #[.str input, .array files, table, .array (names.map .str)] else #[.str input]
   let t1 := t2
-  let initial : Unit → Cfg := fun _ => { control := .apply (.clo built.start #[]) args, ids, heap := { inputIds := ids } }
-  let rec go (n report : Nat) (shown : Nat) (c : Cfg) : IO UInt32 := do
+  let initial : Unit → Cfg := fun _ =>
+    { control := .apply (.clo built.start #[]) args, ids, heap := { inputIds := ids, files := names.size } }
+  let rec go (n report : Nat) (shown : Nat) (outputs : Olean.Outputs) (c : Cfg) : IO UInt32 := do
     let (n, a) := loop prog report shown n c
     match a with
     | .local c =>
       for s in c.heap.output.extract shown c.heap.output.size do IO.print s
       (← IO.getStdout).flush
+      let mut outputs := outputs
+      for (k, pos, b) in c.heap.writes do outputs ← outputs.write k pos b
+      let c := { c with heap.writes := #[] }
       let mut report := report
       if n ≥ report then
         IO.eprintln s!"[{n / 1000000}M steps, {(← IO.monoMsNow) - t1} ms, {c.heap.refs.size} refs, {c.heap.cells.size} cells]"
         report := report + 200000000
-      go n report c.heap.output.size c
+      go n report c.heap.output.size outputs c
     | .finish v =>
       IO.eprintln s!"finished after {n} steps, {(← IO.monoMsNow) - t1} ms: {summary built.names 3 v}"
+      outputs.finish (v matches .ctor 0 ..)
       return if v matches .ctor 0 .. then 0 else 1
     | .trap e =>
+      outputs.finish false
       IO.eprintln s!"trap after {n} steps, {(← IO.monoMsNow) - t1} ms: {repr e}"
       if !debug then return 1
       if let (_, .local c) := loop prog n 1000000000 0 (initial ()) then
@@ -261,5 +278,7 @@ unsafe def main (args : List String) : IO UInt32 := do
       IO.println s!"--- after {n} steps"
       trace prog built.names c
       at_ := (n, c)
-  if !stops.isEmpty then return 0
-  go 0 200000000 0 (initial ())
+  if !stops.isEmpty then
+    outputs.finish false
+    return 0
+  go 0 200000000 0 outputs (initial ())

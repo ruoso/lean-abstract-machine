@@ -1,6 +1,6 @@
 # An abstract machine for Lean
 
-A specification of a machine that could run Lean's own elaborator, and therefore any custom tactic or syntax, **without giving that code access to the host**. The only things it would produce are messages and the kernel export (`lean4export` NDJSON) that independent proof checkers read.
+A specification of a machine that could run Lean's own elaborator, and therefore any custom tactic or syntax, **without giving that code access to the host**. The only things it would produce are messages, the kernel export (`lean4export` NDJSON) that independent proof checkers read, and compiled modules (`.olean`) in files that the host opens for it.
 
 Building someone else's Lean proof today means running their code: tactics, macros and `initialize` blocks can all read files and start processes. Extensibility needs arbitrary *computation*, but not arbitrary *authority*. Here the machine simply has no operation that reaches the host, beyond a short fixed list.
 
@@ -20,7 +20,7 @@ Lean's own compiler runs on the machine. The tests compile these files and compa
 - A file that imports `Init` and has proofs by `simp`, `omega` and `induction`, recursive definitions, and its own syntax, notation, macros and tactics.
 - A file that imports a user-written module, whose macros and `initialize` block then run on the machine.
 
-Lean's kernel then checks each result. Files with a mistake give the same error messages as Lean.
+Lean's kernel then checks each result. Files with a mistake give the same error messages as Lean. The compiled modules (`.olean` and the files that Lean writes with it) hold the same values as Lean's, so a project can be built module by module on the machine. For the test files they are byte for byte the same. For `Init/Prelude.lean` a few objects differ in where they are: Lean keeps two copies of the number 2^64, and the machine, which has no addresses for numbers, writes it once.
 
 There are two implementations of the machine. The one in Lean is the reference. The one in Rust is faster, and the tests check that it prints the same after the same number of steps. Both are interpreters. The compiler can also be translated to Rust, so that the machine doesn't have to interpret it. For files with much to do, all are still slower than Lean itself:
 
@@ -31,7 +31,7 @@ There are two implementations of the machine. The one in Lean is the reference. 
 
 The times for Rust don't include writing the program's image, which takes about 5 seconds. An image can be used again for any file with the same imports.
 
-The translated compiler is 12 million lines of Rust, in 264 crates that Cargo can build side by side. A full build takes about 14 minutes with 12 jobs on a processor with 8 cores and 16 threads, and makes a program of 320 MB that can compile any file. After that, Cargo only builds the crates that have changed, and those that depend on them. It builds incrementally, so those take much less: a change to one function in a crate that almost all others depend on takes about a minute. The build takes about 15 GB of disk.
+The translated compiler is 12 million lines of Rust, in 269 crates that Cargo can build side by side. A full build takes about 14 minutes with 12 jobs on a processor with 8 cores and 16 threads, and makes a program of 320 MB that can compile any file. After that, Cargo only builds the crates that have changed, and those that depend on them. It builds incrementally, so those take much less: a change to one function in a crate that almost all others depend on takes about a minute. The build takes about 15 GB of disk.
 
 It runs Lean's tasks in parallel, as Lean does. Seconds on the same processor, where Lean also writes the same output:
 
@@ -58,7 +58,7 @@ Times in milliseconds for small programs:
 What does not work yet:
 
 - **Size.** Only `Init` has been tried. Loading it takes 12 million objects, and 1.3 GB in Rust or 3.6 GB in Lean. `import Lean` would need several times that, and Mathlib far more.
-- **Compiled output.** The machine writes an export for proof checkers, but no `.olean` file, so imported modules still have to be compiled by Lean.
+- **Compiled modules and stock Lean.** A `.olean` file holds the module's code as well as its proofs. If stock Lean imports one that the machine wrote, it runs that code again with full access to the host. The protection only holds where every step that imports such files runs on the machine.
 - **An independent checker.** The results have only been checked by Lean's own kernel, not by a separately written one.
 
 The [specification](docs/SPEC.md) is a draft. The translation from Lean's compiler IR is tested but not proved correct.
@@ -99,6 +99,7 @@ There are no dependencies beyond the Lean version in `lean-toolchain`, and Cargo
 ulimit -s unlimited
 leanmachine=.lake/build/bin/leanmachine
 $leanmachine compile FILE MODULE > out.ndjson   # on the machine; add --native to use Lean
+                                                # --olean=PATH also writes the compiled module there
 $leanmachine check out.ndjson IMPORT...         # with Lean's kernel; name the modules that FILE imports
 ```
 
@@ -107,7 +108,7 @@ To use the machine in Rust, write an image first:
 ```
 (cd rust && cargo build --release)
 $leanmachine compile FILE MODULE --image=program.img
-rust/target/release/lean-machine program.img FILE MODULE > out.ndjson
+rust/target/release/lean-machine program.img FILE MODULE > out.ndjson   # --olean=PATH as above
 ```
 
 To use the translated compiler, build it once. Then write its arguments, which say what to import, once for each set of imports:
@@ -117,7 +118,9 @@ mkdir -p rust/target/compiler
 $leanmachine compile FILE MODULE --rust=rust/target/compiler
 (cd rust/target/compiler && cargo build --release -j 16)
 $leanmachine compile FILE MODULE --args=program.args
-rust/target/compiler/target/release/program --args=program.args FILE MODULE > out.ndjson
+rust/target/compiler/target/release/program --args=program.args FILE MODULE > out.ndjson   # --olean=PATH as above
 ```
+
+`MODULE` is the name that the compiled module is imported by, which Lean also derives its contents from. `lean -o` takes it from the path of `FILE`, so `tests/Lib.lean` is `tests.Lib`.
 
 `check` lists the axioms that FILE itself declares. It doesn't list those that its proofs use from imported modules.

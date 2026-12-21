@@ -82,14 +82,15 @@ pub enum Sys {
     Initializing,
     EndInit,
     MkCtor,
+    WriteFile,
 }
 
-const SYS: [Sys; 22] = {
+const SYS: [Sys; 23] = {
     use Sys::*;
     [
         MkRef, GetRef, SetRef, TakeRef, SwapRef, MkThunk, ThunkPure, Addr, ThreadSpawn, ThreadPure, ThreadMap,
         ThreadBind, ThreadMapIO, ThreadBindIO, ThreadState, NewCell, ResolveCell, Output, Panic, Initializing,
-        EndInit, MkCtor,
+        EndInit, MkCtor, WriteFile,
     ]
 };
 

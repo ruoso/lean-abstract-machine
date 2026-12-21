@@ -1,17 +1,18 @@
 //! A second implementation of the abstract machine, to run the same programs faster.
 //!
-//! The program is an image, which `leanmachine --image=PATH` writes. It can print, and has no
-//! other contact with the outside: the files it imports are read before it starts.
+//! The program is an image, which `leanmachine --image=PATH` writes. It can print, and write the
+//! files that `--olean=PATH` opens for it. It has no other contact with the outside: the files it
+//! imports are read before it starts.
 
 #![forbid(unsafe_code)]
 
 use lean_machine::image::{self, Reader};
 use lean_machine::run::{Cell, Machine, Stop};
 use lean_machine::val::{Trap, Val};
-use lean_machine::{arguments, input, prim, with_stack};
+use lean_machine::{arguments, input, prim, with_stack, Outputs};
 use std::time::Instant;
 
-const USAGE: &str = "usage: lean-machine IMAGE [FILE [MODULE]] [--trace] [--at=N]
+const USAGE: &str = "usage: lean-machine IMAGE [FILE [MODULE]] [--olean=PATH] [--trace] [--at=N]
        lean-machine --prims PATH";
 
 fn main() {
@@ -33,9 +34,12 @@ fn command(args: &[String]) -> Result<i32, String> {
     }
     let trace = args.iter().any(|a| a == "--trace");
     let mut stops = vec![];
+    let mut olean = None;
     for a in args {
         if let Some(n) = a.strip_prefix("--at=") {
             stops.push(n.parse::<u64>().map_err(|e| format!("{a}: {e}"))?);
+        } else if let Some(p) = a.strip_prefix("--olean=") {
+            olean = Some(p);
         } else if a.starts_with("--") && a != "--trace" {
             return Err(USAGE.into());
         }
@@ -51,11 +55,16 @@ fn command(args: &[String]) -> Result<i32, String> {
     let prog = std::mem::take(&mut image.program);
     eprintln!("{} functions, {} instructions in {} ms", prog.fns.len(), prog.code.len(), t.elapsed().as_millis());
     let t = Instant::now();
-    let (args, ids) = arguments(&image, input, None, 1)?;
+    let (files, outputs) = match olean {
+        Some(p) => Outputs::olean(p)?,
+        None => Default::default(),
+    };
+    let (args, ids) = arguments(&image, input, None, 1, &outputs)?;
     eprintln!("{ids} objects loaded in {} ms", t.elapsed().as_millis());
 
     let t = Instant::now();
     let mut m = Machine::new(&prog, ids);
+    m.files = files;
     let mut stop = m.start(image.start, args).err();
     for n in stops.iter() {
         if stop.is_none() {
@@ -68,10 +77,12 @@ fn command(args: &[String]) -> Result<i32, String> {
         }
     }
     if !stops.is_empty() {
+        m.files.finish(false)?;
         return Ok(0);
     }
     let stop = stop.unwrap_or_else(|| m.run(u64::MAX));
     m.flush();
+    m.files.finish(matches!(&stop, Stop::Finish(v) if v.branch() == Ok(0)))?;
     // The last step, which ends the run, is not counted.
     let (steps, ms) = (m.steps - 1, t.elapsed().as_millis());
     match stop {

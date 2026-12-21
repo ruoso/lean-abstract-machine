@@ -113,6 +113,7 @@ def prim : Prim → UInt8 × UInt8 × UInt8
   | .bytesOfArray => (91, 0, 0) | .bytesEmpty => (92, 0, 0) | .bytesSize => (93, 0, 0)
   | .bytesPush => (94, 0, 0) | .bytesGet t => (95, optTy t, 0) | .bytesGetD => (96, 0, 0)
   | .bytesSetD => (97, 0, 0) | .bytesCopySlice => (98, 0, 0) | .bytesValid => (99, 0, 0)
+  | .shape => (100, 0, 0)
 
 def sys : Sys → UInt8
   | .mkRef => 0 | .getRef => 1 | .setRef => 2 | .takeRef => 3 | .swapRef => 4
@@ -120,7 +121,7 @@ def sys : Sys → UInt8
   | .threadSpawn => 8 | .threadPure => 9 | .threadMap => 10 | .threadBind => 11
   | .threadMapIO => 12 | .threadBindIO => 13 | .threadState => 14
   | .newCell => 15 | .resolveCell => 16 | .output => 17 | .panic => 18
-  | .initializing => 19 | .endInit => 20 | .mkCtor => 21
+  | .initializing => 19 | .endInit => 20 | .mkCtor => 21 | .writeFile => 22
 
 /-- The lowest bit says whether this is the last use. -/
 def var (x : Var) : Put := nat (2 * x.i + if x.move then 1 else 0)
@@ -274,6 +275,8 @@ def cases (_ : Unit) : Array (Prim × Array (Array Val)) := Id.run do
   out := out.push (two .mixHash32 (uints .u32) (uints .u32))
   for p in [Prim.last 1, .tag, .promiseResult, .firstScalar, .strOfList, .arrOfList] do out := out.push (one p nats)
   for p in [Prim.last 2, .objField, .objSetTag, .nameEq] do out := out.push (two p objects (small.take 5))
+  out := out.push (one .shape (nats ++ ints ++ uints .u8 ++ uints .u32 ++ uints .u64 ++ uints .usize ++ floats ++
+    float32s ++ objects ++ strs ++ arrays ++ byteArrays ++ #[.erased, .ctor 3 #[], .ctor 0 #[] (.mk #[1, 2])]))
   out := out.push (.objSetField, (pairs objects small).map (·.push (.str "new")))
   let kinds := (Array.range 8).map Val.nat
   let at_ := (pairs kinds (small.take 4)).flatMap fun a => (small.take 5).map (a.push ·)

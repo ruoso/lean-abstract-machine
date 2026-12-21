@@ -67,6 +67,7 @@ def links : List (String × Lean.Name) :=
    ("lean_run_init", `LeanMachine.Eval.runInit),
    ("lean_eval_const", `LeanMachine.Eval.evalConst),
    ("lean_compacted_region_read", `LeanMachine.Files.readRegion),
+   ("lean_compacted_region_save", `LeanMachine.Files.saveRegion),
    ("lean_mark_non_native_module", `LeanMachine.Support.noModule),
    ("lean_state_sharecommon", `LeanMachine.Support.shareCommon),
    ("lean_sharecommon_eq", `LeanMachine.Support.shareEq),

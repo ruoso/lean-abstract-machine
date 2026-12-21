@@ -15,16 +15,38 @@ failed=0
 ok() { echo "ok: $1"; }
 bad() { echo "FAILED: $1"; failed=1; }
 
+# The files that Lean writes for a compiled module, next to the .olean file.
+parts=(.olean .olean.server .olean.private .ir.sig .ir)
+# Two runs must write the same files with the same bytes. Prints how many there are.
+sameFiles() { # A B: paths that end in .olean
+  local p a b n=0
+  for p in "${parts[@]}"; do
+    a=${1%.olean}$p; b=${2%.olean}$p
+    if [ -e "$a" ] || [ -e "$b" ]; then cmp "$a" "$b" || return 1; n=$((n + 1)); fi
+  done
+  echo "$n"
+}
+# A run that failed must leave no files behind.
+noFiles() { # PATH that ends in .olean
+  local p
+  for p in "${parts[@]}"; do ! [ -e "${1%.olean}$p" ] || return 1; done
+}
+
 # A run on the machine. The stack is unlimited because reading deep terms recurses.
 machine() { (ulimit -s unlimited -v "${LIMIT_KB:-12000000}"; timeout 1800 "$exe" "$@"); }
 
 # The Rust machine must print the same as the one in Lean, and end in the same way after the
 # same number of steps.
-same() { # NAME PROGRAM [FILE MODULE]: the run in Lean wrote NAME.machine and NAME.err
+# The compiler also writes the compiled module, which must be the same.
+same() { # NAME PROGRAM [FILE MODULE]: the run in Lean wrote NAME.machine and NAME.err, and NAME.machine.olean
   "$exe" "${@:2}" --image="$out/$1.img" 2> "$out/$1.img.err" || { bad "$1: no image"; return 1; }
-  timeout 1800 "$rust" "$out/$1.img" "${@:3}" > "$out/$1.rust" 2> "$out/$1.rust.err"
+  local olean=(); [ "$2" = compile ] && olean=(--olean="$out/$1.rust.olean")
+  timeout 1800 "$rust" "$out/$1.img" "${@:3}" "${olean[@]}" > "$out/$1.rust" 2> "$out/$1.rust.err"
   rm "$out/$1.img"
   cmp "$out/$1.machine" "$out/$1.rust" || { bad "$1: Rust prints something else"; return 1; }
+  if [ "$2" = compile ]; then
+    sameFiles "$out/$1.machine.olean" "$out/$1.rust.olean" > /dev/null || { bad "$1: Rust writes another .olean"; return 1; }
+  fi
   local a b
   a=$(grep -oE '(finished|trap) after [0-9]+ steps' "$out/$1.err"); b=$(grep -oE '(finished|trap) after [0-9]+ steps' "$out/$1.rust.err")
   test -n "$a" && test "$a" = "$b" || { bad "$1: $a, but in Rust: $(tail -1 "$out/$1.rust.err")"; return 1; }
@@ -84,24 +106,31 @@ T
   return $failed
 }
 
-# Both compilers must write the same bytes, and Lean's kernel must accept them.
+# Both compilers must write the same bytes, and Lean's kernel must accept them. So must the
+# compiled modules.
 compare() { # NAME FILE MODULE [IMPORTS...]
-  "$exe" compile "$2" "$3" --native > "$out/$1.native" 2> "$out/$1.native.err" &&
+  "$exe" compile "$2" "$3" --native --olean="$out/$1.native.olean" > "$out/$1.native" 2> "$out/$1.native.err" &&
     test -s "$out/$1.native" || { bad "$1: Lean itself fails"; cat "$out/$1.native.err"; return 1; }
-  machine compile "$2" "$3" > "$out/$1.machine" 2> "$out/$1.err" ||
+  machine compile "$2" "$3" --olean="$out/$1.machine.olean" > "$out/$1.machine" 2> "$out/$1.err" ||
     { bad "$1: the machine fails"; tail -5 "$out/$1.err"; return 1; }
   cmp "$out/$1.native" "$out/$1.machine" || { bad "$1: the results differ"; return 1; }
   ok "$1: same result as Lean, $(wc -l < "$out/$1.machine") lines, $(tail -1 "$out/$1.err")"
+  # Byte for byte, or else the same values: the machine cannot always tell which large numbers
+  # Lean has more than one copy of (see `emitNat` in `Files.lean`).
+  local found; found=$(python3 -I tests/oleans.py "$out/$1.native.olean" "$out/$1.machine.olean") ||
+    { bad "$1: the compiled module differs: $found"; return 1; }
+  ok "$1: the same compiled module as Lean, $found"
   "$exe" check "$out/$1.machine" "${@:4}" > "$out/$1.check" 2>&1 || { bad "$1: rejected"; cat "$out/$1.check"; return 1; }
   ok "$1: $(cat "$out/$1.check")"
   same "$1" compile "$2" "$3"
 }
 
-rejected() { # FILE MODULE POSITION: the compiler must report the error there, as Lean does.
+rejected() { # FILE MODULE POSITION: the compiler must report the error there, as Lean does, and write no module.
   "$exe" compile "$1" "$2" --native > "$out/$2.native" 2>/dev/null
-  if machine compile "$1" "$2" > "$out/$2.machine" 2> "$out/$2.err"; then bad "$2: accepted"; return 1; fi
+  if machine compile "$1" "$2" --olean="$out/$2.machine.olean" > "$out/$2.machine" 2> "$out/$2.err"; then bad "$2: accepted"; return 1; fi
   grep -q "$2.lean:$3: error" "$out/$2.machine" || { bad "$2: no error message"; cat "$out/$2.err"; return 1; }
   cmp "$out/$2.native" "$out/$2.machine" || { bad "$2: other messages than Lean"; return 1; }
+  noFiles "$out/$2.machine.olean" || { bad "$2: files written"; return 1; }
   ok "$2: the error is reported, as Lean does"
   same "$2" compile "$1" "$2"
 }
@@ -141,6 +170,7 @@ run compare prelude "$prelude" Init.Prelude
 run compare terms "$out/Terms.lean" Terms
 run compare imports tests/Imports.lean Imports Init
 run compare library tests/UsesLib.lean UsesLib Init Lib
+run compare lib tests/Lib.lean tests.Lib Init
 run rejected tests/Wrong.lean Wrong 4:38
 run rejected tests/Wrong2.lean Wrong2 2:48
 run prints streams "a1 a2; b1 b2"
@@ -148,6 +178,11 @@ run prints promises "(some 7) none"
 run deadlocks
 wait
 test -e "$out/failures" && failed=1
+
+# What `lean -o` wrote for a module that is not part of the program is what the machine wrote too.
+if test -e "$out/lib.machine.olean"; then
+  cmp "$out/Lib.olean" "$out/lib.machine.olean" && ok "lib: the same as lean -o" || bad "lib: not the same as lean -o"
+fi
 
 # The check must not accept just anything: state a theorem with another one's proof.
 if test -s "$out/prelude.machine"; then

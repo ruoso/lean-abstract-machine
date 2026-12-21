@@ -70,6 +70,8 @@ inductive Prim where
   | arrGet (ty : Option IntTy) | arrSet (ty : Option IntTy) | arrSwap
   | bytesOfArray | bytesEmpty | bytesSize | bytesPush | bytesGet (ty : Option IntTy) | bytesGetD
   | bytesSetD | bytesCopySlice | bytesValid
+  /-- How Lean's runtime would store a value (`shapeOf`), for writing compiled files. -/
+  | shape
   deriving Repr, BEq
 
 @[inline] def BinOp.eval (op : BinOp) (a b : Nat) : Nat :=
@@ -149,6 +151,43 @@ def sliceEq (a b : String) (i j n : Nat) : Bool := Id.run do
     if a[i + k]? != b[j + k]? then return false
   return true
 
+/-- The bytes of a number, least significant first. -/
+def bytesLE (n : Nat) (count : Nat) : ByteArray :=
+  ⟨(Array.range count).map fun i => (n >>> (8 * i)).toUInt8⟩
+
+/-- How Lean's runtime would store a value, as a value of `LeanMachine.Support.Shape`:
+* `box w`: the word `w` stands for the value itself, with no object;
+* `ctor tag fields scalars`;
+* `array xs`, `bytes b`, `str s`;
+* `nat n`, `neg n`: a number too large for a word, and the size of a negative one;
+* `other kind`: something that is not plain data.
+
+A small number takes a word, and so does a constructor without fields or scalars. A boxed
+number of 64 bits is an object with scalars only, and so is a float. -/
+def shapeOf : Val → Val
+  | .nat n => if n < 2 ^ 63 then box n else .ctor 5 #[.nat n]
+  | .int n =>
+    -- On 64-bit platforms, Lean boxes the 32 bits of a small integer as an unsigned number.
+    if -2 ^ 31 ≤ n ∧ n < 2 ^ 31 then box (n % 2 ^ 32).toNat
+    else if n ≥ 0 then .ctor 5 #[.nat n.toNat] else .ctor 6 #[.nat n.natAbs]
+  | .uint .u64 n | .uint .usize n | .float n => scalars (bytesLE n.toNat 8)
+  | .uint _ n => box n.toNat
+  | .float32 n => scalars (bytesLE n.toNat 4)
+  | .ctor t fs s _ => if fs.isEmpty && s.size = 0 then box t else .ctor 1 #[.nat t, .array fs, .bytes s]
+  | .erased => box 0
+  | .array xs => .ctor 2 #[.array xs]
+  | .bytes b => .ctor 3 #[.bytes b]
+  | .str s => .ctor 4 #[.str s]
+  | .clo .. => other "a closure"
+  | .ref .. => other "a reference"
+  | .promise _ | .cell .. => other "a task or promise"
+  | .task _ => other "a machine task"
+  | .thunk .. => other "a thunk"
+where
+  box (n : Nat) : Val := .ctor 0 #[.nat (2 * n % 2 ^ 64 + 1)]
+  scalars (b : ByteArray) : Val := .ctor 1 #[.nat 0, .array #[], .bytes b]
+  other (kind : String) : Val := .ctor 7 #[.str kind]
+
 namespace Prim
 
 def eval1 (p : Prim) (x : Val) : Except CoreTrap Val :=
@@ -188,6 +227,7 @@ def eval1 (p : Prim) (x : Val) : Except CoreTrap Val :=
     | .nat n => return .nat n
     | _ => throw .notCtor
   | .promiseResult => Core.promiseResult x
+  | .shape => return shapeOf x
   | .firstScalar => do
     let .ctor _ _ s _ := x | throw .notCtor
     return .uint .u64 (← readBytes s 0 8)

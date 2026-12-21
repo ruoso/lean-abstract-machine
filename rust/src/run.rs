@@ -76,6 +76,8 @@ pub struct Machine<'p> {
     result: Option<Val>,
     initialized: bool,
     out: std::io::BufWriter<std::io::Stdout>,
+    /// The files that the program can write.
+    pub files: crate::Outputs,
 }
 
 /// Read a binding, and take its value if this is the last use.
@@ -128,6 +130,7 @@ impl<'p> Machine<'p> {
             result: None,
             initialized: false,
             out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()),
+            files: Default::default(),
         }
     }
 
@@ -415,6 +418,10 @@ impl<'p> Machine<'p> {
             }
             (Sys::Output, 1) => {
                 let _ = self.out.write_all(x.as_str()?.as_bytes());
+                Val::UNIT
+            }
+            (Sys::WriteFile, 3) => {
+                self.files.write(&x, &y, &z)?;
                 Val::UNIT
             }
             (Sys::Panic, 2) => {

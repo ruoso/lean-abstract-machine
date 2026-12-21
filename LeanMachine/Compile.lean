@@ -48,27 +48,34 @@ def deadlock (_ : String) : IO Unit := do
   IO.println "unreachable"
 
 /-- Compile a Lean file, and write what it declares in the format
-of proof checkers. The first line of the input is the name of the module. -/
-unsafe def compileFile (input : String) : IO Export.State := do
+of proof checkers. The first line of the input is the name of the module. Also write the
+compiled module to `olean?`, and the other files that Lean writes with it. -/
+unsafe def compileFile (input : String) (olean? : Option System.FilePath := none) : IO Export.State := do
   let module := (input.takeWhile (· != '\n')).toString
   let source := (input.drop (module.length + 1)).toString
   Lean.enableInitializersExecution
-  let some env ← Lean.Elab.runFrontend source {} (module ++ ".lean") module.toName
+  let some env ← Lean.Elab.runFrontend source {} (module ++ ".lean") module.toName (oleanFileName? := olean?)
     | throw (.userError "the file has errors")
   Export.export_ (env.constants.map₂.toList.map (·.2)) fun n => (env.getModuleIdxFor? n).isSome
 
 unsafe def compile (input : String) : IO Unit := discard (compileFile input)
 
+/-- The same, with Lean itself writing the compiled module. -/
+unsafe def compileTo (olean : System.FilePath) (input : String) : IO Unit :=
+  discard (compileFile input olean)
+
 /-- What `compileFile` returned. The program ends then, so it would be a waste of time to free it. -/
 initialize leftover : IO.Ref Export.State ← IO.mkRef {}
 
-/-- The same on the machine, which also gets the files to import and the functions that
-they can call. -/
+/-- The same on the machine, which also gets the files to import, the functions that
+they can call, and the names of the files that it can write. If there are any, the first
+is the compiled module. -/
 unsafe def compileWith (input : String) (files : Array Files.File)
-    (builtins : Array (Array Eval.Builtin)) : IO Unit := do
+    (builtins : Array (Array Eval.Builtin)) (outputs : Array String) : IO Unit := do
   Files.install files
+  Files.installOutputs outputs
   Eval.builtinsRef.set builtins
   Lean.searchPathRef.set ["lib"]
-  leftover.set (← compileFile input)
+  leftover.set (← compileFile input (outputs[0]?.map System.FilePath.mk))
 
 end LeanMachine.Compile

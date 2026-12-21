@@ -131,7 +131,9 @@ def operations : List (String × Impl) :=
      -- For the interpreter in `Eval.lean`.
      ("lean_machine_tag", .tag), ("lean_machine_field", .objField),
      ("lean_machine_set_field", .objSetField), ("lean_machine_set_tag", .objSetTag),
-     ("lean_machine_scalar", .objScalar), ("lean_machine_set_scalar", .objSetScalar)]
+     ("lean_machine_scalar", .objScalar), ("lean_machine_set_scalar", .objSetScalar),
+     -- For writing compiled files, in `Support.lean`.
+     ("lean_machine_shape", .shape)]
   let sys : List (String × Sys) :=
     [("lean_st_mk_ref", .mkRef), ("lean_st_ref_get", .getRef), ("lean_st_ref_put", .setRef),
      ("lean_st_ref_set", .setRef), ("lean_st_ref_take", .takeRef), ("lean_st_ref_swap", .swapRef),
@@ -139,7 +141,7 @@ def operations : List (String × Impl) :=
      ("lean_task_pure", .threadPure), ("lean_io_promise_new", .newCell),
      ("lean_io_promise_resolve", .resolveCell), ("lean_io_get_task_state", .threadState),
      ("lean_panic_fn_borrowed", .panic), ("lean_panic_fn", .panic),
-     ("lean_machine_output", .output), ("lean_machine_ctor", .mkCtor), ("lean_io_initializing", .initializing)]
+     ("lean_machine_output", .output), ("lean_machine_write", .writeFile), ("lean_machine_ctor", .mkCtor), ("lean_io_initializing", .initializing)]
   prims.map (fun (n, p) => (n, .prim p)) ++ sys.map (fun (n, op) => (n, .sys op)) ++
   -- Priorities and the other hints to Lean's scheduler are ignored.
   [("lean_task_spawn", .sysWith .threadSpawn [0]), ("lean_task_map", .sysWith .threadMap [0, 1]),
