@@ -265,6 +265,9 @@ pub enum Val {
     Str(Rc<String>),
     Array(Rc<Vec<Val>>),
     Bytes(Rc<Vec<u8>>),
+    /// An object of a file that the program has not looked at yet: see `olean.rs`. It is a
+    /// constructor with fields or an array. Everything that reads a value makes it first.
+    Lazy(Rc<crate::olean::Lazy>),
     CN(Rc<Obj<Vec<Val>>>),
     C0(Rc<Obj<[Val; 0]>>),
     C1(Rc<Obj<[Val; 1]>>),
@@ -342,6 +345,7 @@ impl Val {
             Val::Str(x) => Val::Str(x.clone()),
             Val::Array(x) => Val::Array(x.clone()),
             Val::Bytes(x) => Val::Bytes(x.clone()),
+            Val::Lazy(x) => Val::Lazy(x.clone()),
             Val::CN(x) => Val::CN(x.clone()),
             Val::C0(x) => Val::C0(x.clone()),
             Val::C1(x) => Val::C1(x.clone()),
@@ -510,6 +514,27 @@ impl Val {
         Val::Array(Rc::new(xs))
     }
 
+    /// The value itself, made first if it is an object of a file that nothing has looked at.
+    #[inline(always)]
+    pub fn view(&self) -> &Val {
+        match self {
+            Val::Lazy(l) => l.get(),
+            v => v,
+        }
+    }
+    #[inline(always)]
+    pub fn is_lazy(&self) -> bool {
+        matches!(self, Val::Lazy(_))
+    }
+    /// A value that is not lazy, to write to.
+    #[inline(never)]
+    fn unlazy(&mut self) {
+        if let Val::Lazy(l) = self {
+            let v = l.get().clone();
+            *self = v
+        }
+    }
+
     /// What every constructor has.
     #[inline(always)]
     fn head(&self) -> Option<&Head> {
@@ -518,12 +543,24 @@ impl Val {
     /// Fields, tag, scalars and allocation number, if this is a constructor.
     #[inline]
     pub fn parts(&self) -> Option<(&Head, &[Val])> {
-        object!(self, o => Some((&o.head, &o.fields[..])), None)
+        object!(self, o => Some((&o.head, &o.fields[..])), self.lazy_parts())
+    }
+    #[inline(never)]
+    fn lazy_parts(&self) -> Option<(&Head, &[Val])> {
+        if let Val::Lazy(l) = self { l.get().parts() } else { None }
     }
     /// The same, to write to. Copies the object first if something else refers to it.
     #[inline]
     pub fn parts_mut(&mut self) -> Option<(&mut Head, &mut [Val])> {
-        object!(self, o => { let o = Rc::make_mut(o); Some((&mut o.head, &mut o.fields[..])) }, None)
+        object!(self, o => { let o = Rc::make_mut(o); Some((&mut o.head, &mut o.fields[..])) }, self.lazy_parts_mut())
+    }
+    #[inline(never)]
+    fn lazy_parts_mut(&mut self) -> Option<(&mut Head, &mut [Val])> {
+        if !self.is_lazy() {
+            return None;
+        }
+        self.unlazy();
+        self.parts_mut()
     }
 
     /// Field `i`.
@@ -544,10 +581,17 @@ impl Val {
     }
     #[inline(never)]
     fn field_of_many(&self, i: usize) -> Option<&Val> {
-        if let Val::CN(o) = self { o.fields.get(i) } else { None }
+        match self {
+            Val::CN(o) => o.fields.get(i),
+            Val::Lazy(l) => l.get().field_ref(i).ok(),
+            _ => None,
+        }
     }
     #[cold]
     pub(crate) fn no_field(&self) -> Trap {
+        if let Val::Lazy(l) = self {
+            return l.get().no_field();
+        }
         if matches!(self, Val::Enum(_)) || self.head().is_some() { Trap::fieldOutOfRange } else { Trap::notCtor }
     }
     /// How many references there are to what this one refers to, at least if there is only one. The
@@ -563,7 +607,7 @@ impl Val {
                 }
             };
         }
-        count!(Ref, Cell, Thunk, Guard, BigNat, BigInt, Clo, Str, Array, Bytes, CN, C0, C1, C2, C3, C4, C5, C6, C7, C8)
+        count!(Ref, Cell, Thunk, Guard, BigNat, BigInt, Clo, Str, Array, Bytes, Lazy, CN, C0, C1, C2, C3, C4, C5, C6, C7, C8)
     }
     /// The object, whatever its number of fields, unless it has more than eight. This takes no jump
     /// table either.
@@ -716,6 +760,7 @@ impl Val {
         match self {
             Val::U8(n) | Val::Nat(n) | Val::U16(n) | Val::U32(n) | Val::U64(n) | Val::Usize(n) => Some(*n),
             Val::BigNat(_) => Some(u64::MAX),
+            Val::Lazy(l) => l.get().branch().ok(),
             _ => None,
         }
     }
@@ -729,6 +774,7 @@ impl Val {
             Val::Erased(_) => Ok(Some(0)),
             Val::BigNat(_) => Ok(None),
             Val::C0(o) => Ok(Some(o.head.tag() as u64)),
+            Val::Lazy(l) => l.get().small_nat(),
             _ => Err(Trap::notNat),
         }
     }
@@ -765,6 +811,7 @@ impl Val {
             Val::C0(o) if o.head.tag() == 0 && ty.bytes() == 8 && o.head.scalars.bytes().len() == 8 => {
                 read_bytes(o.head.scalars.bytes(), 0, 8)
             }
+            Val::Lazy(l) => l.get().boxed(ty),
             _ => Err(Trap::notUInt),
         }
     }
@@ -803,6 +850,7 @@ impl Val {
     pub fn as_str(&self) -> Res<&str> {
         match self {
             Val::Str(s) => Ok(s),
+            Val::Lazy(l) => l.get().as_str(),
             _ => Err(Trap::notString),
         }
     }
@@ -810,6 +858,7 @@ impl Val {
     pub fn as_array(&self) -> Res<&Vec<Val>> {
         match self {
             Val::Array(xs) => Ok(xs),
+            Val::Lazy(l) => l.get().as_array(),
             _ => Err(Trap::notArray),
         }
     }
@@ -817,6 +866,7 @@ impl Val {
     pub fn as_bytes(&self) -> Res<&Vec<u8>> {
         match self {
             Val::Bytes(xs) => Ok(xs),
+            Val::Lazy(l) => l.get().as_bytes(),
             _ => Err(Trap::notBytes),
         }
     }
@@ -825,6 +875,10 @@ impl Val {
     pub fn str_mut(&mut self) -> Res<&mut String> {
         match self {
             Val::Str(s) => Ok(Rc::make_mut(s)),
+            Val::Lazy(_) => {
+                self.unlazy();
+                self.str_mut()
+            }
             _ => Err(Trap::notString),
         }
     }
@@ -832,6 +886,10 @@ impl Val {
     pub fn array_mut(&mut self) -> Res<&mut Vec<Val>> {
         match self {
             Val::Array(xs) => Ok(Rc::make_mut(xs)),
+            Val::Lazy(_) => {
+                self.unlazy();
+                self.array_mut()
+            }
             _ => Err(Trap::notArray),
         }
     }
@@ -839,6 +897,10 @@ impl Val {
     pub fn bytes_mut(&mut self) -> Res<&mut Vec<u8>> {
         match self {
             Val::Bytes(xs) => Ok(Rc::make_mut(xs)),
+            Val::Lazy(_) => {
+                self.unlazy();
+                self.bytes_mut()
+            }
             _ => Err(Trap::notBytes),
         }
     }
@@ -851,9 +913,10 @@ impl Val {
                 Val::Enum(0) | Val::Nat(0) => return Ok(out),
                 Val::C0(o) if o.head.tag() == 0 => return Ok(out),
                 Val::C2(o) if o.head.tag() == 1 => {
-                    out.push(o.fields[0].clone());
+                    out.push(o.fields[0].view().clone());
                     v = &o.fields[1];
                 }
+                Val::Lazy(l) => v = l.get(),
                 _ => return Err(Trap::notCtor),
             }
         }
@@ -914,6 +977,7 @@ pub fn write_scalar(b: &mut [u8], at: usize, width: usize, v: &Val) -> Res<()> {
         Val::C0(o) if o.head.tag() == 0 && width == 8 && o.head.scalars.bytes().len() == 8 => {
             read_bytes(o.head.scalars.bytes(), 0, 8)?
         }
+        Val::Lazy(l) => return write_scalar(b, at, width, l.get()),
         _ => return Err(Trap::notUInt),
     };
     write_bytes(b, at, width, n)

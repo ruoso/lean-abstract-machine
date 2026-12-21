@@ -114,6 +114,7 @@ fn command(args: &[String]) -> Result<i32, String> {
 
 /// Whether two results are the same, including their allocation numbers.
 fn same(a: &Val, b: &Val) -> bool {
+    let (a, b) = (a.view(), b.view());
     let all = |a: &[Val], b: &[Val]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b));
     if let (Some(a), Some(b)) = (a.as_num(), b.as_num()) {
         return a == b;

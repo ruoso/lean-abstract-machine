@@ -30,6 +30,8 @@ There are two implementations of the machine. The one in Lean is the reference. 
 | `Init/Prelude.lean` | 1.9 billion | 170 s | 36 s | 5.9 s | 2.6 s |
 | A small file that imports `Init` | 250 million | 29 s | 7.5 s | 1.2 s | 1.2 s |
 
+The times here and below are from before the Rust implementations made the values of imported objects only when needed. That saves more than half of the work for a small file that imports `Init`, and costs about 5% where nothing is imported.
+
 The times for Rust don't include writing the program's image, which takes about 5 seconds. An image can be used again for any file with the same imports.
 
 The translated compiler is 12 million lines of Rust, in 269 crates that Cargo can build side by side. A full build takes about 14 minutes with 12 jobs on a processor with 8 cores and 16 threads, and makes a program of 320 MB that can compile any file. After that, Cargo only builds the crates that have changed, and those that depend on them. It builds incrementally, so those take much less: a change to one function in a crate that almost all others depend on takes about a minute. The build takes about 15 GB of disk.
@@ -58,7 +60,7 @@ Times in milliseconds for small programs:
 
 What does not work yet:
 
-- **Size.** The machine reads every object of the files that a file imports before it starts, where Lean maps the files into memory and reads only what it uses. For `Init` that is 12 million objects, and 1.3 GB in Rust or 3.6 GB in Lean. For `import Lean` it is 57 million objects, which the machine in Rust takes 6 seconds to read. The compiler translated to Rust compiles the test file in 4.1 seconds and 6.2 GB, where Lean itself takes 0.8 seconds and 0.1 GB. Mathlib would need far more.
+- **Size.** The Rust implementations read all the files that a file imports, and check them, but make values only of the objects that the program looks at. The files themselves stay in memory, where Lean maps them and the system loads only what is used. A small file that imports `Init` takes 0.6 GB with the compiler translated to Rust, and one that imports `Lean`, with 57 million objects in 2 GB of files, takes 3.6 GB and 4.7 seconds. Lean itself takes 0.1 GB and 0.8 seconds for that one. The machine in Lean still makes all values first: 3.6 GB for `Init`. Mathlib has not been tried, and would need far more.
 - **Compiled modules and stock Lean.** A `.olean` file holds the module's code as well as its proofs. If stock Lean imports one that the machine wrote, it runs that code again with full access to the host. The protection only holds where every step that imports such files runs on the machine.
 - **An independent checker.** The results have only been checked by Lean's own kernel, not by a separately written one.
 

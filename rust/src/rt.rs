@@ -394,7 +394,7 @@ impl Rt {
                                 keep(&mut self.empty.$list, o)
                             }
                             None => {
-                                f.iter_mut().zip(o.fields.iter()).for_each(|(to, x)| *to = x.clone());
+                                f.iter_mut().zip(o.fields.iter()).for_each(|(to, x)| *to = x.view().clone());
                                 self.done(Val::$c(o))
                             }
                         }
@@ -412,7 +412,7 @@ impl Rt {
         let kind = self.ok(kind).min(u32::MAX as u64) as u32;
         let r = match v.parts() {
             Some((h, fs)) => {
-                f.iter_mut().zip(fs).for_each(|(to, x)| *to = x.clone());
+                f.iter_mut().zip(fs).for_each(|(to, x)| *to = x.view().clone());
                 // With scalars it can't be closed again.
                 (kind, if h.scalars.bytes().is_empty() { fs.len() as u32 } else { u32::MAX }, h.id())
             }

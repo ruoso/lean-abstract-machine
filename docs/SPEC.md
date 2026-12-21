@@ -166,7 +166,7 @@ Specified. An implementation must limit steps and memory, including call depth, 
 
 References, thunks and finished tasks are never reclaimed in the current implementation.
 
-Two implementations exist: the runner in Lean, which is the reference, and one in Rust (`rust/`). The Rust one is safe code without dependencies, but nothing about it is proved. It reads its program from an image that Lean writes, and the imported files from disk before the program starts. Both number their allocations alike and count the same steps, so the tests compare step counts as well as output. They also compare each primitive operation on many arguments.
+Two implementations exist: the runner in Lean, which is the reference, and one in Rust (`rust/`). The Rust one is safe code without dependencies, but nothing about it is proved. It reads its program from an image that Lean writes, and the imported files from disk before the program starts. It checks all of each file then, but makes a value of an object only when the program first looks at it, with the allocation number that it would have had otherwise: a file that imports all of Lean has tens of millions of objects, and a program uses only some of them. This cannot be told apart from reading them all. Both number their allocations alike and count the same steps, so the tests compare step counts as well as output. They also compare each primitive operation on many arguments.
 
 Array and string updates must take constant (amortized) time when the old value is no longer used. Moving a value at its last use achieves this in the runner. Stating it precisely is open.
 

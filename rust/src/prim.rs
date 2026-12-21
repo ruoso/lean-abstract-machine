@@ -572,6 +572,7 @@ pub fn name_eq(a: &Val, b: &Val) -> Res<bool> {
     let (mut a, mut b) = (a, b);
     loop {
         // A constructor as its tag, scalars, fields and number.
+        #[inline(always)]
         fn view(v: &Val) -> Option<(u32, &[u8], &[Val], u64)> {
             match v {
                 Val::Enum(t) => Some((*t as u32, &[], &[], 0)),
@@ -661,6 +662,7 @@ fn ctor_of(v: &Val) -> Res<(&[u8], &[Val])> {
 
 /// How Lean's runtime would store a value, as `shapeOf` in `Prim.lean` says.
 fn shape(x: &Val) -> Val {
+    let x = x.view();
     let boxed = |n: u64| Val::plain(0, vec![Val::Nat(n.wrapping_mul(2) + 1)]);
     let scalars = |b: &[u8]| Val::plain(1, vec![Val::Nat(0), Val::array(vec![]), Val::Bytes(Rc::new(b.to_vec()))]);
     let other = |kind: &str| Val::plain(7, vec![Val::str(kind.into())]);

@@ -731,7 +731,7 @@ impl<'p> Machine<'p> {
             }
             xs.iter().take(12).map(|x| self.show(x, depth - 1)).collect::<Vec<_>>().join(" ") + &more
         };
-        match v {
+        match v.view() {
             Val::Erased(_) => "_".into(),
             Val::Nat(n) => n.to_string(),
             Val::BigNat(b) => format!("{b:x?}"),
