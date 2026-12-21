@@ -126,7 +126,7 @@ def operations : List (String × Impl) :=
      ("lean_byte_array_get", .bytesGetD), ("lean_byte_array_set", .bytesSetD),
      ("lean_byte_array_copy_slice", .bytesCopySlice),
      -- These only advise Lean's runtime.
-     ("lean_runtime_mark_persistent", .last 1), ("lean_sharecommon_quick", .last 1), ("lean_void_mk", .last 1),
+     ("lean_runtime_mark_persistent", .last 1), ("lean_void_mk", .last 1),
      ("lean_expr_data", .firstScalar),
      -- For the interpreter in `Eval.lean`.
      ("lean_machine_tag", .tag), ("lean_machine_field", .objField),

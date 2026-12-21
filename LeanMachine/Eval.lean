@@ -108,6 +108,8 @@ structure Ctx where
   env : Environment
   syms : IO.Ref (Std.HashMap Name Sym)
   consts : IO.Ref (Std.HashMap Name Obj)
+  /-- The function being run, for messages. -/
+  fn : Name := .anonymous
 
 def target : Name → Name
   | .str n "_boxed" => n
@@ -159,7 +161,7 @@ unsafe def run (cx : Ctx) (env : Array Obj) (joins : Joins) (b : FnBody) : BaseI
       | .default _ => true
     match found with
     | some (.ctor _ b) | some (.default b) => run cx env joins b
-    | none => fail "no alternative"
+    | none => fail s!"no alternative, in '{cx.fn}'"
   | .ret x => return arg env x
   | .jmp j ys => do
     let vs := ys.map (arg env)
@@ -168,8 +170,8 @@ unsafe def run (cx : Ctx) (env : Array Obj) (joins : Joins) (b : FnBody) : BaseI
       let mut env := env
       for x in xs, v in vs do env := put env x.x.idx v
       run cx env joins b
-    | none => fail "unknown join point"
-  | .unreachable => fail "reached code that should not be reachable"
+    | none => fail s!"unknown join point, in '{cx.fn}'"
+  | .unreachable => fail s!"reached code that should not be reachable, in '{cx.fn}'"
 where
   update (env : Array Obj) (x : VarId) (b : FnBody) (f : Obj → Obj) : BaseIO Obj :=
     run cx (env.set! x.idx (f env[x.idx]!)) joins b
@@ -208,7 +210,7 @@ unsafe def enter (cx : Ctx) (d : Decl) (xs : Array Obj) : BaseIO Obj := do
   | .fdecl _ ps _ b info =>
     let mut env := Array.replicate (info.maxVar + 1) (unsafeCast ())
     for p in ps, x in xs do env := put env p.x.idx x
-    run cx env [] b
+    run { cx with fn := d.name } env [] b
   | .extern f .. => fail s!"could not find an implementation of the external declaration '{f}'"
 
 /-- The value of a declaration without parameters, computed once. -/
@@ -253,7 +255,9 @@ unsafe def evalConstIO (env : Environment) (n : Name) : BaseIO (Except String Ob
   | some (.const _) => return .ok (← load cx n)
   | some (.fn _ f) => return .ok f
   | some (.decl d) =>
-    if regularInitAttr.getParam? env n matches some (.str ..) then
+    -- As in Lean's interpreter: a value that an initializer of this module gives is not there
+    -- yet. Mathlib relies on this error, to tell whether an option was declared in the module.
+    if (getInitFnNameFor? env n).isSome then
       unless (← globalsRef.get).contains n do
         return .error s!"cannot evaluate `[init]` declaration '{n}' in the same module"
     if d.params.isEmpty then return .ok (← load cx n) else return .ok (← function cx n)
@@ -273,5 +277,101 @@ def modInit (symbol : @& String) : IO Bool :=
   return match (symbol.splitOn "initialize_").getLast? with
     | some s => ["Init", "Std", "Lean"].any fun r => s == r || s.startsWith (r ++ "_")
     | none => false
+
+/-! ## Maximal sharing
+
+`ShareCommon.shareCommon'` of Lean's runtime, rewritten. It is not only advice to the runtime:
+Lean's code compares objects by address (`ptrEq`) to skip work, so how much of a value is shared
+changes what the elaborator does, such as how many fresh names it takes, and with that what it
+writes. Lean shares each definition before compiling it, and each goal's context when it
+instantiates its metavariables.
+
+As in Lean's runtime, every constructor object with fields is copied, after its fields, and two
+copies with the same tag, fields and scalars are one object. Arrays are copied too. Strings,
+numbers, closures and the like stay as they are: in the machine only constructors have addresses
+of their own, so that is all that sharing can change. -/
+
+namespace Share
+
+/-- What an object is, for finding equal ones: the address of a constructor object made here, or
+the contents of anything else. `other` is something that is never equal to anything. -/
+inductive Key where
+  | addr (a : USize)
+  | box (w : Nat)
+  | flat (tag : Nat) (scalars : Array UInt8)
+  | array (ks : Array Key)
+  | bytes (b : Array UInt8)
+  | str (s : String)
+  | nat (n : Nat)
+  | neg (n : Nat)
+  | other (a : USize)
+  deriving BEq, Hashable
+
+structure CtorKey where
+  tag : Nat
+  fields : Array Key
+  scalars : Array UInt8
+  deriving BEq, Hashable
+
+/-- The bytes, without `ByteArray.data`, which the machine does not have. -/
+def bytes (b : ByteArray) : Array UInt8 := Id.run do
+  let mut a := Array.mkEmpty b.size
+  for i in [0:b.size] do a := a.push b[i]!
+  return a
+
+structure State where
+  /-- What each constructor object that was visited became, by address. -/
+  done : Std.HashMap USize (Obj × Key) := {}
+  /-- The objects made, by contents. -/
+  made : Std.HashMap CtorKey Obj := {}
+
+unsafe def make (tag : Nat) (fields : Array Obj) (scalars : ByteArray) : BaseIO Obj := do
+  let mut o ← mkCtor tag fields scalars.size
+  for i in [0:scalars.size] do
+    o := setScalar o 0 fields.size i (unsafeCast scalars[i]!)
+  return o
+
+unsafe def visit (x : Obj) : StateT State BaseIO (Obj × Key) := do
+  match Files.shape x with
+  | .box w => return (x, .box w)
+  | .ctor tag fields scalars =>
+    if fields.isEmpty then return (x, .flat tag (bytes scalars))
+    let a := ptrAddrUnsafe x
+    if let some r := (← get).done[a]? then return r
+    let mut fs := #[]
+    let mut ks := #[]
+    for f in fields do
+      let (f, k) ← visit f
+      fs := fs.push f
+      ks := ks.push k
+    let key : CtorKey := { tag, fields := ks, scalars := bytes scalars }
+    let o ← match (← get).made[key]? with
+      | some o => pure o
+      | none => do
+        let o ← make tag fs scalars
+        modify fun s => { s with made := s.made.insert key o }
+        pure o
+    let r := (o, Key.addr (ptrAddrUnsafe o))
+    modify fun s => { s with done := s.done.insert a r }
+    return r
+  | .array xs =>
+    let mut ys : Array Obj := #[]
+    let mut ks := #[]
+    for x in xs do
+      let (y, k) ← visit x
+      ys := ys.push y
+      ks := ks.push k
+    return (unsafeCast ys, .array ks)
+  | .bytes b => return (x, .bytes (bytes b))
+  | .str s => return (x, .str s)
+  | .nat n => return (x, .nat n)
+  | .neg n => return (x, .neg n)
+  | .other _ => return (x, .other (ptrAddrUnsafe x))
+
+end Share
+
+/-- Stands in for `ShareCommon.shareCommon'`. -/
+unsafe def shareCommon {α : Sort u} (a : @& α) : α :=
+  unsafeCast (unsafeBaseIO ((Share.visit (unsafeCast a)).run' {})).1
 
 end LeanMachine.Eval

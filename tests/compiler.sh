@@ -151,12 +151,12 @@ lakeBuild() {
     n=$((n + 1))
   done
   [ "$n" -gt 0 ] || { bad "no files"; return 1; }
-  for m in Base:Init Left:Proj.Base Right:Proj.Base Top:Proj.Left,Proj.Right Options:Proj.Base; do
+  for m in Base:Init Left:Proj.Base Right:Proj.Base Top:Proj.Left,Proj.Right Options:Proj.Base InitOption:Lean; do
     f="$d/machine/.lake/build/lib/lean/Proj/${m%%:*}.ndjson"; m=${m#*:}
     LEAN_PATH="$d/machine/.lake/build/lib/lean" "$exe" check "$f" ${m//,/ } > "$d/check" 2>&1 ||
       { bad "${f##*/} rejected"; cat "$d/check"; return 1; }
   done
-  echo "ok: lake: 5 modules, the same $n files as Lean, exports accepted"
+  echo "ok: lake: 6 modules, the same $n files as Lean, exports accepted"
 }
 lakeBuild || echo lake >> "$out/failures"
 test ! -e "$out/failures"

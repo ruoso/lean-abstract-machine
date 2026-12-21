@@ -135,7 +135,7 @@ scripts/sysroot.sh /tmp/toolchain
 LEAN_SYSROOT=/tmp/toolchain LAKE_OVERRIDE_LEAN=true lake build
 ```
 
-Each module is compiled as Lake asks `lean` to, with the project's options, and writes the same files. It also writes its export for proof checkers next to its `.olean` file, as `.ndjson`. Lake itself, and the code of the lakefile, still run on the host. Lake compiles as many files at a time as there are processors, and each can take 2 GB for a Mathlib file, so limit its memory (for example with `systemd-run --user --scope -p MemoryMax=12G`).
+Each module is compiled as Lake asks `lean` to, with the project's options, and writes the same files. It also writes its export for proof checkers next to its `.olean` file, as `.ndjson`. Lake itself, and the code of the lakefile, still run on the host. Lake compiles as many files at a time as there are processors, and has no option to compile fewer. Each can take 2 GB for a Mathlib file, so give `sysroot.sh` `--jobs=N` to run at most `N` of them on the machine at a time, and limit Lake's memory too (for example with `systemd-run --user --scope -p MemoryMax=16G`).
 
 `MODULE` is the name that the compiled module is imported by, which Lean also derives its contents from. `lean -o` takes it from the path of `FILE`, so `tests/Lib.lean` is `tests.Lib`.
 
