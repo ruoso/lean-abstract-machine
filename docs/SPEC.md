@@ -124,9 +124,9 @@ Formalized: numbers, strings, arrays, references, thunks and tasks. `Prim.lean` 
 - **Where Lean relies on a proof, the machine checks.** Lean reads an array or string without a bounds check when it has a proof that the index is in range. Proofs are erased, so the machine checks, and traps if the index is out of range.
 - **A panic continues with the default value**, as in Lean. The message becomes output.
 
-**C++ functions are not primitives.** Operations on expressions, metavariable instantiation, and what the kernel does when it adds a declaration are written in Lean instead (`Support.lean`, `InstantiateMVars.lean`, `Kernel.lean`) and run on the machine like any other code. A mistake there can give a wrong answer, but cannot reach anything a Lean program could not.
+**C++ functions are not primitives.** Operations on expressions, metavariable instantiation and the kernel are written in Lean instead (`Support.lean`, `InstantiateMVars.lean`, `Lean4Lean`) and run on the machine like any other code. A mistake there can give a wrong answer, but cannot reach anything a Lean program could not.
 
-**The machine's kernel does not check proofs.** It only computes what a declaration adds: recursors, constructors and so on. A file with a wrong proof can therefore finish without an error, and then the external checker rejects its export. This also means that a program which relies on the kernel to reject something behaves differently here. That is more common than it seems: Mathlib's `to_dual` first adds a simple translation of a proof, and makes a more careful one only if the kernel rejects that. Here the simple one always stays, and in `Mathlib/Order/Lattice.lean` 15 of 339 declarations differ from Lean's for this reason or a related one. To run Mathlib, the machine's kernel must check proofs too.
+**The machine's kernel is a program, not a judge.** Tactics rely on the kernel to reject what is wrong while a file is compiled: Mathlib's `to_dual` first adds a simple translation of a proof, and makes a more careful one only if the kernel says no. So the machine has a kernel that checks, the type checker of [Lean4Lean](https://github.com/digama0/lean4lean). Nobody has to trust it: the external checker, which sees only the output, still decides. If this kernel were wrong, a file could fail to compile, or an export could be rejected later. It differs from Lean's in its limits: it ignores `maxHeartbeats`, `maxRecDepth` and cancellation, and stops at fixed limits instead.
 
 Each primitive will need a signature, a meaning, its trap conditions and an effect class:
 
@@ -192,8 +192,7 @@ C functions that Lean exports itself are linked by name. Anything else is a trap
 
 Not supported yet:
 
-- Checking proofs in the machine's own kernel (see above).
-- `Kernel.isDefEq`, and arrays of floating-point numbers in compiled files.
+- Arrays of floating-point numbers in compiled files.
 - Processes, networking and the SAT solver, which are left out on purpose.
 
 ### From the machine to Rust

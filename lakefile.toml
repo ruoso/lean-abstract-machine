@@ -5,6 +5,11 @@ defaultTargets = ["LeanMachine"]
 [[lean_lib]]
 name = "LeanMachine"
 
+# The type checker from https://github.com/digama0/lean4lean (see Lean4Lean/README.md)
+[[lean_lib]]
+name = "Lean4Lean"
+globs = ["Lean4Lean.+"]
+
 [[lean_exe]]
 name = "leanmachine"
 root = "Main"

@@ -212,6 +212,16 @@ deadlocks() { # A real deadlock must not be taken for a dropped promise.
   same deadlock deadlock
 }
 
+# The machine's kernel must say the same as Lean's own about real declarations, and about wrong ones
+# made from them.
+kernels() {
+  local m="Init.Prelude Init.Core Init.Data.List.Lemmas Lean.Expr Lean.Syntax Lean.Environment Lean.Meta.Basic" o
+  for o in "" --wrong; do
+    "$exe" kernel $o $m > "$out/kernel$o" 2>&1 || { bad "kernel $o"; tail -12 "$out/kernel$o"; return 1; }
+    ok "kernel $o: $(tail -1 "$out/kernel$o")"
+  done
+}
+
 # The first part of the prelude, up to an empty line after the order of numbers.
 n=$(awk 'seen && /^$/ {print NR; exit} /^instance Nat.decLe /{seen=1}' "$prelude")
 { head -n "$n" "$prelude"; cat tests/Terms.lean; } > "$out/Terms.lean"
@@ -244,6 +254,7 @@ run rejected tests/Wrong2.lean Wrong2 2:48
 run prints streams "a1 a2; b1 b2"
 run prints promises "(some 7) none"
 run deadlocks
+run kernels
 wait
 test -e "$out/failures" && failed=1
 

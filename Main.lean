@@ -5,6 +5,7 @@ import LeanMachine.Image
 import LeanMachine.ToRust
 import LeanMachine.Bench
 import LeanMachine.Build
+import LeanMachine.KernelTest
 
 /-!
 # The runner
@@ -32,6 +33,8 @@ after a line with the name `MODULE` if there is one.
   translated to Rust (`--program=PATH` says where it is). `--jobs=N` compiles up to `N` at a time,
   and `--threads=N` gives each that many threads. With `--machine=PATH`, the machine in Rust at
   `PATH` compiles them instead, and with `--native` Lean itself. See `LeanMachine.Build`.
+* `leanmachine kernel MODULE...` compares the machine's kernel with Lean's own on the declarations
+  of these modules, and with `--wrong` on wrong ones made from them.
 * `leanmachine prims PATH` writes the results of many primitive operations, for the same purpose.
 * `leanmachine missing` lists the functions that cannot be translated.
 -/
@@ -152,6 +155,12 @@ unsafe def main (args : List String) : IO UInt32 := do
   let options := args
   let args := args.filter (!·.startsWith "--")
   let mainName :: rest := args | throw (.userError "usage: leanmachine MAIN [FILE [MODULE]]")
+  if mainName == "kernel" then
+    initSearchPath (← findSysroot)
+    let modules := (rest.map (·.toName)).toArray
+    let env ← importModules (modules.map fun m => { module := m, importAll := true }) {}
+    KernelTest.compare env modules (options.contains "--wrong")
+    return 0
   let input ← if mainName == "build" then pure "" else match rest with
     | [f] => if mainName == "prims" then pure "" else IO.FS.readFile f
     | f :: m :: _ => if mainName == "check" then IO.FS.readFile f else pure (m ++ "\n" ++ (← IO.FS.readFile f))

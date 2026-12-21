@@ -61,7 +61,7 @@ Times in milliseconds for small programs:
 What does not work yet:
 
 - **Size.** The Rust implementations read only the parts of the imported files that the program uses, in blocks of 4 KB, and keep them in memory. With the compiler translated to Rust, a small file that imports `Init` takes 0.3 GB and 1.1 seconds. One that imports `Lean`, whose files have 57 million objects in 2 GB, takes 1.3 GB and about 4 seconds. Lean itself takes 0.1 GB and 0.8 seconds for that one. The machine in Lean still makes all values first: 3.6 GB for `Init`.
-- **Mathlib.** Of 16 files tried with the compiler translated to Rust (Mathlib for `v4.37.0-rc1`, without its own linter options), 15 give the same output and compiled modules as Lean, byte for byte: 14 chosen at random, and `Mathlib/Algebra/Group/Basic.lean`. They took 1 to 3.6 times as long as with Lean. `Mathlib/Order/Lattice.lean` finishes without an error, but 15 of its 339 declarations differ. Mathlib's `to_dual` relies on Lean's kernel to reject wrong proofs while a file is compiled, and the machine's kernel accepts everything. The external checker then rejects such proofs. The tests do not include Mathlib.
+- **Mathlib.** Of 76 files tried with the compiler translated to Rust (Mathlib for `v4.37.0-rc1`, 74 of them chosen at random), all give the same output as Lean: the exported proofs, and the messages. That includes one with errors, because the files were compiled without Mathlib's own options, with both. For 72 the compiled modules are the same byte for byte. In 3 others, some internal variables in the code of `.olean.private` have other numbers in their names, for a reason not found yet. A typical file takes about twice as long as with Lean, and the slowest 5 times. The tests do not include Mathlib, and only this small part of it has been tried.
 - **Compiled modules and stock Lean.** A `.olean` file holds the module's code as well as its proofs. If stock Lean imports one that the machine wrote, it runs that code again with full access to the host. The protection only holds where every step that imports such files runs on the machine.
 - **An independent checker.** The results have only been checked by Lean's own kernel, not by a separately written one.
 
@@ -77,13 +77,14 @@ The [specification](docs/SPEC.md) is a draft. The translation from Lean's compil
 | [`Run.lean`](LeanMachine/Run.lean) | Runners: several schedules, and a fast one proved to be a run of the machine |
 | [`FromIR.lean`](LeanMachine/FromIR.lean), [`Load.lean`](LeanMachine/Load.lean) | Translation from Lean's compiler IR, and building one program from all of Lean |
 | [`Support.lean`](LeanMachine/Support.lean), [`Links.lean`](LeanMachine/Links.lean) | Lean's C++ functions rewritten in Lean, so that they run on the machine too |
-| [`InstantiateMVars.lean`](LeanMachine/InstantiateMVars.lean), [`Kernel.lean`](LeanMachine/Kernel.lean) | The same for metavariables, and for what a declaration adds to the environment |
+| [`InstantiateMVars.lean`](LeanMachine/InstantiateMVars.lean), [`Kernel.lean`](LeanMachine/Kernel.lean) | The same for metavariables, and for `casesOn` |
+| [`Lean4Lean`](Lean4Lean/README.md) | The machine's kernel: the type checker of Lean4Lean, by Mario Carneiro, under its own license |
 | [`Olean.lean`](LeanMachine/Olean.lean), [`Files.lean`](LeanMachine/Files.lean) | Loads compiled Lean files as input, and gives them to the program |
 | [`Eval.lean`](LeanMachine/Eval.lean) | An interpreter, itself running on the machine, for macros and tactics of the file being compiled |
 | [`Build.lean`](LeanMachine/Build.lean) | Builds a project, one module at a time, each on the machine |
 | [`Compile.lean`](LeanMachine/Compile.lean), [`Export.lean`](LeanMachine/Export.lean) | The programs that run on the machine: the compiler, and the export |
 | [`Check.lean`](LeanMachine/Check.lean) | Has Lean's kernel check an export, outside the machine |
-| [`IRTest.lean`](LeanMachine/IRTest.lean), [`KernelTest.lean`](LeanMachine/KernelTest.lean), [`MVarTest.lean`](LeanMachine/MVarTest.lean), [`LinkTest.lean`](LeanMachine/LinkTest.lean) | Comparisons with Lean: compiled functions, all its inductive types, metavariables, types of replaced functions |
+| [`IRTest.lean`](LeanMachine/IRTest.lean), [`KernelTest.lean`](LeanMachine/KernelTest.lean), [`MVarTest.lean`](LeanMachine/MVarTest.lean), [`LinkTest.lean`](LeanMachine/LinkTest.lean) | Comparisons with Lean: compiled functions, the kernel's verdicts and what it adds, metavariables, types of replaced functions |
 | [`ToRust.lean`](LeanMachine/ToRust.lean), [`Types.lean`](LeanMachine/Types.lean), [`Bench.lean`](LeanMachine/Bench.lean) | Translation to Rust, what Lean's types say for it, and programs to try it with. The translated code uses [`rt.rs`](rust/src/rt.rs) and [`threads.rs`](rust/src/threads.rs) |
 | [`Test.lean`](LeanMachine/Test.lean) | Tests, checked during the build |
 | [`rust/`](rust/src/main.rs), [`Image.lean`](LeanMachine/Image.lean) | A faster implementation of the machine, and how it gets its programs |

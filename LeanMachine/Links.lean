@@ -110,6 +110,7 @@ def links : List (String × Lean.Name) :=
    ("lean_mk_cases_on", `LeanMachine.Support.casesOn),
    ("lean_kernel_check", `LeanMachine.Support.kernelCheck),
    ("lean_kernel_whnf", `LeanMachine.Support.kernelWhnf),
+   ("lean_kernel_is_def_eq", `LeanMachine.Support.kernelIsDefEq),
    ("lean_instantiate_level_mvars", `LeanMachine.InstantiateMVars.instantiateLevel),
    ("lean_instantiate_expr_mvars", `LeanMachine.InstantiateMVars.instantiateExpr)]
 

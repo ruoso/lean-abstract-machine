@@ -1,4 +1,5 @@
 import LeanMachine.Kernel
+import Lean4Lean.Environment
 import LeanMachine.InstantiateMVars
 
 /-!
@@ -443,44 +444,38 @@ def byteSliceBeq (a b : @& ByteSlice) : Bool := Id.run do
     if a[i]? != b[i]? then return false
   return true
 
-/-! ## The kernel
+/-! ## The kernel -/
 
-The environment gets what a declaration adds to it, but nobody checks the declaration. -/
-
-@[extern "lean_environment_add"]
-opaque envAdd (env : Kernel.Environment) (c : ConstantInfo) : Kernel.Environment
-@[extern "lean_environment_mark_quot_init"]
-opaque markQuotInit (env : Kernel.Environment) : Kernel.Environment
-@[extern "lean_environment_quot_init"]
-opaque isQuotInit (env : Kernel.Environment) : Bool
 @[extern "lean_elab_environment_update_base_after_kernel_add"]
 opaque updateBase (env : Environment) (kenv : Kernel.Environment) : Environment
 
-def addDeclCore (env : Kernel.Environment) (d : Declaration) :
-    Except Kernel.Exception Kernel.Environment := do
-  if d matches .quotDecl && isQuotInit env then return env
-  let env := (← Kernel.declareIn env d).foldl envAdd env
-  return if d matches .quotDecl then markQuotInit env else env
-
+/-- Lean limits the time and the depth of the recursion. The checker has limits of its own. -/
 def kernelAddDecl (env : Kernel.Environment) (_ _ : USize) (d : @& Declaration)
     (_ : @& Option IO.CancelToken) : Except Kernel.Exception Kernel.Environment :=
-  addDeclCore env d
+  Lean4Lean.addDecl env d
 def kernelAddUnchecked (env : Kernel.Environment) (d : @& Declaration) :
     Except Kernel.Exception Kernel.Environment :=
-  addDeclCore env d
+  Lean4Lean.addDecl env d (check := false)
 def elabAddDecl (env : Environment) (_ _ : USize) (d : @& Declaration)
     (_ : @& Option IO.CancelToken) : Except Kernel.Exception Environment :=
-  updateBase env <$> addDeclCore env.toKernelEnv d
+  updateBase env <$> Lean4Lean.addDecl env.toKernelEnv d
 def elabAddUnchecked (env : Environment) (d : @& Declaration) : Except Kernel.Exception Environment :=
-  updateBase env <$> addDeclCore env.toKernelEnv d
+  updateBase env <$> Lean4Lean.addDecl env.toKernelEnv d (check := false)
 
 def casesOn (env : Kernel.Environment) (n : @& Name) : Except Kernel.Exception Declaration :=
   Kernel.mkCasesOn env.find? n
 
-/-- The type that a term has if it has one. -/
+/-- Run the type checker on terms that may use any universe parameters. -/
+def checkIn (env : Environment) (lctx : LocalContext) (es : List Expr) (x : Lean4Lean.TypeChecker.M α) :
+    Except Kernel.Exception α :=
+  let params := (es.foldl collectLevelParams {}).params.toList
+  x.run env.toKernelEnv (lctx := lctx) (lparams := params)
+
 def kernelCheck (env : Environment) (lctx : LocalContext) (e : Expr) : Except Kernel.Exception Expr :=
-  Kernel.runIn env.toKernelEnv.find? lctx (Kernel.infer · ) e
+  checkIn env lctx [e] (Lean4Lean.TypeChecker.checkType e)
 def kernelWhnf (env : Environment) (lctx : LocalContext) (e : Expr) : Except Kernel.Exception Expr :=
-  Kernel.runIn env.toKernelEnv.find? lctx (Kernel.whnf ·) e
+  checkIn env lctx [e] (Lean4Lean.TypeChecker.whnf e)
+def kernelIsDefEq (env : Environment) (lctx : LocalContext) (a b : Expr) : Except Kernel.Exception Bool :=
+  checkIn env lctx [a, b] (Lean4Lean.TypeChecker.isDefEq a b)
 
 end LeanMachine.Support

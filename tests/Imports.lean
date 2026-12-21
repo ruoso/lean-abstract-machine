@@ -44,3 +44,7 @@ macro "tally" xs:str* : term => do
   let big := t.seen > 2 && t.text.any (· == 'c')
   return Lean.Syntax.mkNatLit (if big then t.text.length else 0)
 theorem tallied : tally "ab" "cd" "é" = 5 := rfl
+
+/-- The kernel has to reject the first attempt. -/
+theorem fallBack (h : 2 + 2 = 5) : 2 + 2 = 5 := by first | decide +kernel | exact h
+theorem byKernel : 2 ^ 20 % 7 = 4 := by decide +kernel
