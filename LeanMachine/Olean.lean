@@ -171,12 +171,24 @@ structure Outputs where
   later : Array (Array (Nat × ByteArray)) := #[]
   written : Array Bool := #[]
 
-/-- Open the files of a compiled module, to be written at `path`, which ends in `.olean`. -/
-def Outputs.olean (path : String) : IO Outputs := do
-  let some stem := path.dropSuffix? ".olean" | throw (.userError s!"{path}: not the name of an .olean file")
+/-- The files that the options `--olean=PATH`, `--ilean=PATH`, `--c=PATH` and `--export=PATH`
+name, by the names that the program knows them by, as in `rust/src/lib.rs`. With `--olean`, also
+the other files that Lean writes with a compiled module. -/
+def outputFiles (options : List String) : Except String (Array (String × System.FilePath)) := do
+  let mut out := #[]
+  for a in options do
+    if let some path := a.dropPrefix? "--olean=" then
+      let some stem := path.toString.dropSuffix? ".olean" | throw s!"{path}: not the name of an .olean file"
+      for name in oleanParts do out := out.push (name, ⟨stem.toString ++ (name.drop 3).toString⟩)
+  for (option, name) in [("--ilean=", "out.ilean"), ("--c=", "out.c"), ("--export=", "out.export")] do
+    for a in options do
+      if let some path := a.dropPrefix? option then out := out.push (name, ⟨path.toString⟩)
+  return out
+
+/-- Open these files, to be written. -/
+def Outputs.open (files : Array (String × System.FilePath)) : IO Outputs := do
   let mut out : Outputs := {}
-  for name in oleanParts do
-    let p : System.FilePath := stem.toString ++ (name.drop 3).toString
+  for (_, p) in files do
     out := { files := out.files.push (p, ← IO.FS.Handle.mk p .write), sizes := out.sizes.push 0,
              later := out.later.push #[], written := out.written.push false }
   return out

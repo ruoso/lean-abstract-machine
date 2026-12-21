@@ -61,7 +61,7 @@ Times in milliseconds for small programs:
 What does not work yet:
 
 - **Size.** The Rust implementations read only the parts of the imported files that the program uses, in blocks of 4 KB, and keep them in memory. With the compiler translated to Rust, a small file that imports `Init` takes 0.3 GB and 1.1 seconds. One that imports `Lean`, whose files have 57 million objects in 2 GB, takes 1.3 GB and about 4 seconds. Lean itself takes 0.1 GB and 0.8 seconds for that one. The machine in Lean still makes all values first: 3.6 GB for `Init`.
-- **Mathlib.** Of 76 files tried with the compiler translated to Rust (Mathlib for `v4.37.0-rc1`, 74 of them chosen at random), all give the same output as Lean: the exported proofs, and the messages. That includes one with errors, because the files were compiled without Mathlib's own options, with both. For 72 the compiled modules are the same byte for byte. In 3 others, some internal variables in the code of `.olean.private` have other numbers in their names, for a reason not found yet. A typical file takes about twice as long as with Lean, and the slowest 5 times. The tests do not include Mathlib, and only this small part of it has been tried.
+- **Mathlib.** Of 76 files tried with the compiler translated to Rust (Mathlib for `v4.37.0-rc1`, 74 of them chosen at random), all give the same output as Lean: the exported proofs, and the messages. That includes one with errors, because these files were compiled without Mathlib's own options, with both. Lake can also build Mathlib's modules with the machine, with Mathlib's options: three that were tried came out as Mathlib's own prebuilt files, byte for byte, except for the case below. For 72 the compiled modules are the same byte for byte. In 3 others, some internal variables in the code of `.olean.private` have other numbers in their names, for a reason not found yet. A typical file takes about twice as long as with Lean, and the slowest 5 times. The tests do not include Mathlib, and only this small part of it has been tried.
 - **Compiled modules and stock Lean.** A `.olean` file holds the module's code as well as its proofs. If stock Lean imports one that the machine wrote, it runs that code again with full access to the host. The protection only holds where every step that imports such files runs on the machine.
 - **An independent checker.** The results have only been checked by Lean's own kernel, not by a separately written one.
 
@@ -82,6 +82,7 @@ The [specification](docs/SPEC.md) is a draft. The translation from Lean's compil
 | [`Olean.lean`](LeanMachine/Olean.lean), [`Files.lean`](LeanMachine/Files.lean) | Loads compiled Lean files as input, and gives them to the program |
 | [`Eval.lean`](LeanMachine/Eval.lean) | An interpreter, itself running on the machine, for macros and tactics of the file being compiled |
 | [`Build.lean`](LeanMachine/Build.lean) | Builds a project, one module at a time, each on the machine |
+| [`AsLean.lean`](LeanMachine/AsLean.lean), [`sysroot.sh`](scripts/sysroot.sh) | Compiles a module as Lake asks `lean` to, on the machine, and a toolchain for Lake with that in place of `lean` |
 | [`Compile.lean`](LeanMachine/Compile.lean), [`Export.lean`](LeanMachine/Export.lean) | The programs that run on the machine: the compiler, and the export |
 | [`Check.lean`](LeanMachine/Check.lean) | Has Lean's kernel check an export, outside the machine |
 | [`IRTest.lean`](LeanMachine/IRTest.lean), [`KernelTest.lean`](LeanMachine/KernelTest.lean), [`MVarTest.lean`](LeanMachine/MVarTest.lean), [`LinkTest.lean`](LeanMachine/LinkTest.lean) | Comparisons with Lean: compiled functions, the kernel's verdicts and what it adds, metavariables, types of replaced functions |
@@ -126,6 +127,15 @@ $leanmachine compile FILE MODULE --rust=rust/target/compiler
 $leanmachine compile FILE MODULE --args=program.args
 rust/target/compiler/target/release/program --args=program.args FILE MODULE > out.ndjson   # --olean=PATH as above
 ```
+
+To build a Lake project with the translated compiler in place of `lean`, make a toolchain for it once, and have Lake use it:
+
+```
+scripts/sysroot.sh /tmp/toolchain
+LEAN_SYSROOT=/tmp/toolchain LAKE_OVERRIDE_LEAN=true lake build
+```
+
+Each module is compiled as Lake asks `lean` to, with the project's options, and writes the same files. It also writes its export for proof checkers next to its `.olean` file, as `.ndjson`. Lake itself, and the code of the lakefile, still run on the host. Lake compiles as many files at a time as there are processors, and each can take 2 GB for a Mathlib file, so limit its memory (for example with `systemd-run --user --scope -p MemoryMax=12G`).
 
 `MODULE` is the name that the compiled module is imported by, which Lean also derives its contents from. `lean -o` takes it from the path of `FILE`, so `tests/Lib.lean` is `tests.Lib`.
 

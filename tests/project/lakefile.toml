@@ -1,0 +1,11 @@
+# Lake builds this project in tests/compiler.sh, with Lean and with the abstract machine.
+name = "proj"
+defaultTargets = ["Proj"]
+
+[leanOptions]
+# Proj/Options.lean checks that this is given.
+autoImplicit = false
+
+[[lean_lib]]
+name = "Proj"
+globs = ["Proj.+"]

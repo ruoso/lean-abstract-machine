@@ -32,6 +32,11 @@ pub struct Outputs {
 /// What the program calls the files of a compiled module, which Lean writes for `out.olean`.
 pub const OLEAN_PARTS: [&str; 5] = ["out.olean", "out.olean.server", "out.olean.private", "out.ir.sig", "out.ir"];
 
+/// The other files that a compiler can write, as `lean -i` and `lean -c` do, and the export for
+/// proof checkers, which goes to the standard output without this. The same as `outputNames` in
+/// `LeanMachine/Compile.lean`.
+pub const OTHER_OUTPUTS: [(&str, &str); 3] = [("--ilean=", "out.ilean"), ("--c=", "out.c"), ("--export=", "out.export")];
+
 /// The outputs of a run that has not ended.
 static OPEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
 
@@ -45,18 +50,40 @@ pub fn fail(message: &str) -> ! {
 }
 
 impl Outputs {
-    /// Open the files of a compiled module, to be written at `path`, which ends in `.olean`.
-    /// Also the names by which the program knows them.
-    pub fn olean(path: &str) -> Result<(Outputs, Vec<String>), String> {
-        let stem = path.strip_suffix(".olean").ok_or_else(|| format!("{path}: not the name of an .olean file"))?;
+    /// Open the files that the options `--olean=PATH`, `--ilean=PATH`, `--c=PATH` and
+    /// `--export=PATH` name, and say whether `a` is one of them. With `--olean`, also the other
+    /// files that Lean writes with a compiled module. Also the names by which the program knows them.
+    pub fn open(args: &[String]) -> Result<(Outputs, Vec<String>), String> {
         let mut files = vec![];
-        for name in OLEAN_PARTS {
-            let p = format!("{stem}{}", &name[3..]);
+        let mut names = vec![];
+        let mut add = |name: &str, p: String| -> Result<(), String> {
             let f = std::fs::File::create(&p).map_err(|e| format!("{p}: {e}"))?;
             OPEN.lock().unwrap_or_else(|e| e.into_inner()).push(p.clone());
             files.push((p, f, false));
+            names.push(name.to_string());
+            Ok(())
+        };
+        for a in args {
+            if let Some(path) = a.strip_prefix("--olean=") {
+                let stem = path.strip_suffix(".olean").ok_or_else(|| format!("{path}: not the name of an .olean file"))?;
+                for name in OLEAN_PARTS {
+                    add(name, format!("{stem}{}", &name[3..]))?;
+                }
+            }
         }
-        Ok((Outputs { files, failed: None }, OLEAN_PARTS.iter().map(|s| s.to_string()).collect()))
+        for (option, name) in OTHER_OUTPUTS {
+            for a in args {
+                if let Some(path) = a.strip_prefix(option) {
+                    add(name, path.to_string())?;
+                }
+            }
+        }
+        Ok((Outputs { files, failed: None }, names))
+    }
+
+    /// Whether `a` is an option of `open`.
+    pub fn is_option(a: &str) -> bool {
+        a.starts_with("--olean=") || OTHER_OUTPUTS.iter().any(|(o, _)| a.starts_with(o))
     }
 
     /// Write `bytes` at position `pos` of file `k`.

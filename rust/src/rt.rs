@@ -184,11 +184,11 @@ pub struct Rt {
     held: (u32, u32, [Val; OUT]),
 }
 
-const USAGE: &str = "usage: PROGRAM [--threads=N] [--args=IMAGE] [--olean=PATH] [FILE [MODULE]]";
+const USAGE: &str = "usage: PROGRAM [--threads=N] [--args=IMAGE] [--olean=PATH] [--ilean=PATH] [--c=PATH] [--export=PATH] [FILE [MODULE]]";
 
 /// Run a program, starting with `start`. The image on the command line has no code, only arguments.
 pub fn main_(parts: &'static [&'static Part], start: Entry) -> ! {
-    let (args, image, threads, olean) = match options() {
+    let (args, image, threads, outputs) = match options() {
         Ok(x) => x,
         Err(e) => {
             eprintln!("{e}");
@@ -218,11 +218,7 @@ pub fn main_(parts: &'static [&'static Part], start: Entry) -> ! {
                 });
             }
         }
-        let opened = match olean {
-            Some(path) => crate::Outputs::olean(&path),
-            None => Ok(Default::default()),
-        };
-        let (files, names) = opened.unwrap_or_else(|e| crate::fail(&e));
+        let (files, names) = crate::Outputs::open(&outputs).unwrap_or_else(|e| crate::fail(&e));
         let (mut args, ids) = arguments(&args, image, index, threads, &names).unwrap_or_else(|e| crate::fail(&e));
         // It is there until the program ends.
         let mut m = Rt::new(Box::leak(Box::new(Shared::new(threads, ids, fns, files))));
@@ -233,14 +229,14 @@ pub fn main_(parts: &'static [&'static Part], start: Entry) -> ! {
 }
 
 /// The names on the command line, the path of the image, how many threads may run at the same
-/// time (without the option, as many as there are processors), and where to write a compiled module.
-fn options() -> Result<(Vec<String>, Option<String>, usize, Option<String>), String> {
-    let (mut names, mut image, mut threads, mut olean) = (vec![], None, None, None);
+/// time (without the option, as many as there are processors), and the options of the files to write.
+fn options() -> Result<(Vec<String>, Option<String>, usize, Vec<String>), String> {
+    let (mut names, mut image, mut threads, mut outputs) = (vec![], None, None, vec![]);
     for a in std::env::args().skip(1) {
         if let Some(path) = a.strip_prefix("--args=") {
             image = Some(path.to_string());
-        } else if let Some(path) = a.strip_prefix("--olean=") {
-            olean = Some(path.to_string());
+        } else if crate::Outputs::is_option(&a) {
+            outputs.push(a);
         } else if let Some(n) = a.strip_prefix("--threads=") {
             threads = Some(n.parse().ok().filter(|n| *n > 0).ok_or(USAGE)?);
         } else if a.starts_with("--") {
@@ -250,7 +246,7 @@ fn options() -> Result<(Vec<String>, Option<String>, usize, Option<String>), Str
         }
     }
     let threads = threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    Ok((names, image, threads, olean))
+    Ok((names, image, threads, outputs))
 }
 
 fn arguments(

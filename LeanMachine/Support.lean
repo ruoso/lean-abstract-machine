@@ -45,7 +45,6 @@ def now : IO (Int × Int) := return (0, 0)
 
 def notAvailable : IO α := throw (.userError "not available in the abstract machine")
 def noFile (p : @& String) : IO Unit := throw (.noFileOrDirectory p 2 "no files in the abstract machine")
-def noOpen (p : @& String) (_ : UInt8) : IO Unit := noFile p
 def noRemove (p : @& String) : IO Unit := noFile p
 def noTemp : IO Unit := notAvailable
 

@@ -2,10 +2,13 @@ import Lean
 import LeanMachine.Support
 import LeanMachine.Export
 import LeanMachine.Eval
+import Lean.Compiler.LCNF.EmitC
 
 /-! # Programs that run on the machine: the Lean compiler itself -/
 
 namespace LeanMachine.Compile
+
+open Lean
 
 /-- Only says that initialization worked. -/
 def hello (input : String) : IO Unit := do
@@ -47,35 +50,75 @@ def deadlock (_ : String) : IO Unit := do
   p.resolve (r.getD 0)
   IO.println "unreachable"
 
-/-- Compile a Lean file, and write what it declares in the format
-of proof checkers. The first line of the input is the name of the module. Also write the
-compiled module to `olean?`, and the other files that Lean writes with it. -/
-unsafe def compileFile (input : String) (olean? : Option System.FilePath := none) : IO Export.State := do
-  let module := (input.takeWhile (· != '\n')).toString
-  let source := (input.drop (module.length + 1)).toString
+/-- How to compile a file, from the first line of the input. That is the name of its module, or
+an object on one line with the module's setup under `"setup"`, as Lake writes it to `setup.json`
+but with the files that the program got, and `"json": true` for messages in JSON, as with
+`lean --json`. -/
+structure Header where
+  module : Name
+  setup? : Option ModuleSetup := none
+  json : Bool := false
+
+def Header.parse (line : String) : Except String Header := do
+  if !line.startsWith "{" then return { module := line.toName }
+  let j ← Json.parse line
+  let setup : ModuleSetup ← j.getObjValAs? _ "setup"
+  if !setup.plugins.isEmpty || !setup.dynlibs.isEmpty then
+    throw "plugins and shared libraries are native code, which the abstract machine cannot run"
+  return { module := setup.name, setup? := some setup, json := (j.getObjValAs? Bool "json").toOption.getD false }
+
+/-- The files to write, besides the messages: the compiled module, and the other files that Lean
+writes with it; what `lean -i` and `lean -c` write; and the export for proof checkers, which goes
+to the standard output without this. -/
+structure Outputs where
+  olean? : Option System.FilePath := none
+  ilean? : Option System.FilePath := none
+  c? : Option System.FilePath := none
+  export? : Option System.FilePath := none
+
+/-- Compile a Lean file, and write what it declares in the format of proof checkers. -/
+unsafe def compileFile (input : String) (out : Outputs := {}) : IO Export.State := do
+  let line := (input.takeWhile (· != '\n')).toString
+  let source := (input.drop (line.length + 1)).toString
+  let h ← IO.ofExcept (Header.parse line)
+  let fileName := h.module.toString ++ ".lean"
   Lean.enableInitializersExecution
-  let some env ← Lean.Elab.runFrontend source {} (module ++ ".lean") module.toName (oleanFileName? := olean?)
+  let some env ← Lean.Elab.runFrontend source {} fileName h.module (oleanFileName? := out.olean?)
+      (ileanFileName? := out.ilean?) (jsonOutput := h.json) (setup? := h.setup?)
     | throw (.userError "the file has errors")
-  Export.export_ (env.constants.map₂.toList.map (·.2)) fun n => (env.getModuleIdxFor? n).isSome
+  if let some c := out.c? then
+    let code ← (Compiler.LCNF.emitC h.module).toIO' { fileName, fileMap := default } { env }
+    IO.FS.writeFile c code
+  let constants := env.constants.map₂.toList.map (·.2)
+  let imported := fun n => (env.getModuleIdxFor? n).isSome
+  match out.export? with
+  | none => Export.export_ constants imported
+  | some path => IO.FS.withFile path .write fun f => IO.withStdout (.ofHandle f) (Export.export_ constants imported)
 
 unsafe def compile (input : String) : IO Unit := discard (compileFile input)
 
 /-- The same, with Lean itself writing the compiled module. -/
 unsafe def compileTo (olean : System.FilePath) (input : String) : IO Unit :=
-  discard (compileFile input olean)
+  discard (compileFile input { olean? := olean })
 
 /-- What `compileFile` returned. The program ends then, so it would be a waste of time to free it. -/
 initialize leftover : IO.Ref Export.State ← IO.mkRef {}
 
+/-- What the program calls the files that `Outputs` can name, as `rust/src/lib.rs` does. The
+compiled module is `out.olean`, and Lean adds to its name for the other files. -/
+def outputNames : Outputs := { olean? := "out.olean", ilean? := "out.ilean", c? := "out.c", export? := "out.export" }
+
 /-- The same on the machine, which also gets the files to import, the functions that
-they can call, and the names of the files that it can write. If there are any, the first
-is the compiled module. -/
+they can call, and the names of the files that it can write, of those in `outputNames`. -/
 unsafe def compileWith (input : String) (files : Array Files.File)
     (builtins : Array (Array Eval.Builtin)) (outputs : Array String) : IO Unit := do
   Files.install files
   Files.installOutputs outputs
   Eval.builtinsRef.set builtins
   Lean.searchPathRef.set ["lib"]
-  leftover.set (← compileFile input (outputs[0]?.map System.FilePath.mk))
+  let has (p? : Option System.FilePath) := p?.filter (outputs.contains ·.toString)
+  let n := outputNames
+  leftover.set (← compileFile input
+    { olean? := has n.olean?, ilean? := has n.ilean?, c? := has n.c?, export? := has n.export? })
 
 end LeanMachine.Compile

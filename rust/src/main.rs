@@ -1,7 +1,7 @@
 //! A second implementation of the abstract machine, to run the same programs faster.
 //!
 //! The program is an image, which `leanmachine --image=PATH` writes. It can print, and write the
-//! files that `--olean=PATH` opens for it. It has no other contact with the outside, except that the
+//! files that `--olean=PATH` and the like open for it. It has no other contact with the outside, except that the
 //! files it imports are read when it first uses what is in them.
 
 #![forbid(unsafe_code)]
@@ -12,7 +12,7 @@ use lean_machine::val::{Rc, Trap, Val};
 use lean_machine::{arguments, fail, olean, input, prim, with_stack, Outputs};
 use std::time::Instant;
 
-const USAGE: &str = "usage: lean-machine IMAGE [FILE [MODULE]] [--olean=PATH] [--trace] [--at=N]
+const USAGE: &str = "usage: lean-machine IMAGE [FILE [MODULE]] [--olean=PATH] [--ilean=PATH] [--c=PATH] [--export=PATH] [--trace] [--at=N]
        lean-machine --prims PATH";
 
 fn main() {
@@ -31,13 +31,10 @@ fn command(args: &[String]) -> Result<i32, String> {
     }
     let trace = args.iter().any(|a| a == "--trace");
     let mut stops = vec![];
-    let mut olean = None;
     for a in args {
         if let Some(n) = a.strip_prefix("--at=") {
             stops.push(n.parse::<u64>().map_err(|e| format!("{a}: {e}"))?);
-        } else if let Some(p) = a.strip_prefix("--olean=") {
-            olean = Some(p);
-        } else if a.starts_with("--") && a != "--trace" {
+        } else if a.starts_with("--") && a != "--trace" && !Outputs::is_option(a) {
             return Err(USAGE.into());
         }
     }
@@ -52,10 +49,7 @@ fn command(args: &[String]) -> Result<i32, String> {
     let prog = std::mem::take(&mut image.program);
     eprintln!("{} functions, {} instructions in {} ms", prog.fns.len(), prog.code.len(), t.elapsed().as_millis());
     let t = Instant::now();
-    let (files, outputs) = match olean {
-        Some(p) => Outputs::olean(p)?,
-        None => Default::default(),
-    };
+    let (files, outputs) = Outputs::open(args)?;
     let (args, ids) = arguments(&image, input, None, 1, &outputs)?;
     eprintln!("files opened in {} ms", t.elapsed().as_millis());
 

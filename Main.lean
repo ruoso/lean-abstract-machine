@@ -6,6 +6,7 @@ import LeanMachine.ToRust
 import LeanMachine.Bench
 import LeanMachine.Build
 import LeanMachine.KernelTest
+import LeanMachine.AsLean
 
 /-!
 # The runner
@@ -16,7 +17,9 @@ after a line with the name `MODULE` if there is one.
 
 * `--native` runs the same function with Lean itself, for comparison.
 * `--olean=PATH` has `compile` also write the compiled module there, and the files that Lean
-  writes with it. The program can write only these files, which are opened before it starts.
+  writes with it. `--ilean=PATH` and `--c=PATH` have it write what `lean -i` and `lean -c` write,
+  and `--export=PATH` the export for proof checkers, instead of to the standard output. The
+  program can write only these files, which are opened before it starts.
 * `--trace` says where the program was when it trapped.
 * `--at=N` says where it is after `N` steps, for any number of such options.
 * `leanmachine check FILE [MODULE...]` has Lean's kernel check what `compile` wrote for a
@@ -33,6 +36,8 @@ after a line with the name `MODULE` if there is one.
   translated to Rust (`--program=PATH` says where it is). `--jobs=N` compiles up to `N` at a time,
   and `--threads=N` gives each that many threads. With `--machine=PATH`, the machine in Rust at
   `PATH` compiles them instead, and with `--native` Lean itself. See `LeanMachine.Build`.
+* `leanmachine lean ARGS...` compiles a module as Lake asks `lean` to, with the compiler translated
+  to Rust, in the Rust package that `--compiler=DIR` names. See `LeanMachine.AsLean`.
 * `leanmachine kernel MODULE...` compares the machine's kernel with Lean's own on the declarations
   of these modules, and with `--wrong` on wrong ones made from them.
 * `leanmachine prims PATH` writes the results of many primitive operations, for the same purpose.
@@ -43,17 +48,21 @@ open Lean LeanMachine LeanMachine.Core
 
 instance : Inhabited Act := ⟨.trap .unreachable⟩
 
-/-- The modules whose code is part of the program. -/
-def isLean (m : Name) : Bool := [`Init, `Std, `Lean].contains m.getRoot
+open AsLean (isLean)
+
+/-- The functions that a file can call in the compiler translated to Rust, by the numbers that the
+translation gave them. -/
+def functions (env : Environment) (built : Load.Built) : AsLean.Functions :=
+  let numbers := ToRust.numbers built.names
+  let entries : Std.HashMap Name (Nat × FnId) := built.table.foldl (fun s (n, e) => s.insert n e) {}
+  { start := built.start
+    modules := (env.header.moduleNames.filter isLean).map fun m =>
+      (m, (Load.codeOf env #[m]).filterMap fun n => (entries[n]?).map fun (arity, f) => (n, arity, numbers[f]!)) }
 
 /-- What the compiler translated to Rust needs besides a file to compile: the files of `modules`,
-which it imports, and a table of their functions, by the numbers that the translation gave them. -/
-def argsImage (env : Environment) (built : Load.Built) (numbers : Array Nat)
-    (entries : Std.HashMap Name (Nat × FnId)) (modules : Array Name) : IO ByteArray := do
-  -- Only what the file imports: it can declare the names of other modules itself.
-  let (table, ids) := Load.tableVal ((Load.codeOf env (modules.filter isLean)).filterMap fun n =>
-    (entries[n]?).map fun (arity, f) => (n, arity, numbers[f]!)) 0
-  return Image.image #[] #[] built.start (← Olean.paths modules) #[table] ids
+which it imports, and a table of their functions. -/
+def argsImage (fs : AsLean.Functions) (modules : Array Name) : IO ByteArray := do
+  return AsLean.argsImage fs (modules.filter isLean) (← Olean.paths modules)
 
 /-- The program for `compile`, with code for all that a file can import, as in Rust. -/
 def compileForAll (env : Environment) : Load.Built :=
@@ -155,6 +164,11 @@ unsafe def main (args : List String) : IO UInt32 := do
   let options := args
   let args := args.filter (!·.startsWith "--")
   let mainName :: rest := args | throw (.userError "usage: leanmachine MAIN [FILE [MODULE]]")
+  if mainName == "lean" then
+    let compiler : System.FilePath := ((options.findSome? (·.dropPrefix? "--compiler=")).map (·.toString)).getD "rust/target/compiler"
+    let r ← IO.ofExcept (AsLean.Request.parse (options.erase "lean" |>.filter (!·.startsWith "--compiler=")))
+    let fs ← AsLean.Functions.load (compiler / "functions")
+    return ← AsLean.run r fs (compiler / "target" / "release" / "program")
   if mainName == "kernel" then
     initSearchPath (← findSysroot)
     let modules := (rest.map (·.toName)).toArray
@@ -197,10 +211,9 @@ unsafe def main (args : List String) : IO UInt32 := do
         let program := ((options.findSome? (·.dropPrefix? "--program=")).map (·.toString)).getD
           "rust/target/compiler/target/release/program"
         let built := compileForAll env
-        let numbers := ToRust.numbers built.names
-        let entries : Std.HashMap Name (Nat × FnId) := built.table.foldl (fun s (n, e) => s.insert n e) {}
+        let fs := functions env built
         IO.eprintln s!"{built.program.size} functions, in {(← IO.monoMsNow) - t0} ms"
-        pure (.translated program (fun imports => do argsImage env built numbers entries (← Olean.closure imports))
+        pure (.translated program (fun imports => do argsImage fs (← Olean.closure imports))
           (options.findSome? fun a => (a.dropPrefix? "--threads=").bind (·.toNat?)))
     let modules ← Build.plan (dir : String) (roots.map (·.toName)).toArray
     IO.eprintln s!"{modules.size} modules to compile"
@@ -254,11 +267,10 @@ unsafe def main (args : List String) : IO UInt32 := do
     IO.eprintln s!"planned in {t1 - t0} ms"
     let changed ← ToRust.writeCrates path ((← IO.FS.realPath "rust").toString) built.program built.names
       (Load.sourceOf env).decl? (small[·]?) built.start (built.table.map (·.2.2)) plan ids
+    (functions env built).save ((path : System.FilePath) / "functions")
     IO.eprintln s!"written in {(← IO.monoMsNow) - t1} ms, {changed} crates changed"
   if let some path := args? then
-    let entries : Std.HashMap Name (Nat × FnId) := built.table.foldl (fun s (n, e) => s.insert n e) {}
-    -- Programs in Rust have their functions by other numbers.
-    IO.FS.writeBinFile path (← argsImage env built (ToRust.numbers built.names) entries modules)
+    IO.FS.writeBinFile path (← argsImage (functions env built) modules)
   if (rust?.isSome || args?.isSome) && image?.isNone then return 0
   let prog := built.program
   IO.eprintln s!"{prog.size} functions, {built.missing.size} untranslated"
@@ -279,10 +291,9 @@ unsafe def main (args : List String) : IO UInt32 := do
   let t2 ← IO.monoMsNow
   if modules.size > 0 then
     IO.eprintln s!"loaded {modules.size} modules, {ids} objects, {built.table.size} functions to call in {t2 - t1} ms"
-  let outputs ← match olean? with
-    | some path => Olean.Outputs.olean path
-    | none => pure {}
-  let names := if olean?.isSome then Olean.oleanParts else #[]
+  let wanted ← IO.ofExcept (Olean.outputFiles options)
+  let outputs ← Olean.Outputs.open wanted
+  let names := wanted.map (·.1)
   let args := if compiling then #[.str input, .array files, table, .array (names.map .str)] else #[.str input]
   let t1 := t2
   let initial : Unit → Cfg := fun _ =>

@@ -136,4 +136,27 @@ if [ -e "$out/UsesLean.compiled" ]; then
   else echo "FAILED: UsesLean: not the same as Lean"; cat "$out/UsesLean.check"; echo UsesLean >> "$out/failures"; fi
 fi
 project project --program="$compiled" || echo project >> "$out/failures"
+# Lake builds the project with Lean, and again with the machine in place of `lean`. Each file that
+# Lean writes must be the same, and the exports for proof checkers must be accepted.
+lakeBuild() {
+  local d="$out/lake" f m n=0 found
+  bad() { echo "FAILED: lake: $1"; return 1; }
+  mkdir -p "$d"; cp -r tests/project "$d/lean"; cp -r tests/project "$d/machine"
+  sh scripts/sysroot.sh "$d/toolchain" > "$d/sysroot.log" 2>&1 || { bad "no toolchain"; cat "$d/sysroot.log"; return 1; }
+  (cd "$d/lean" && lake build) > "$d/lean.log" 2>&1 || { bad "Lean fails"; cat "$d/lean.log"; return 1; }
+  (cd "$d/machine" && LEAN_SYSROOT="$d/toolchain" LAKE_OVERRIDE_LEAN=true lake build) > "$d/machine.log" 2>&1 ||
+    { bad "not built"; cat "$d/machine.log"; return 1; }
+  for f in $(cd "$d/lean/.lake/build" && find . -type f \( -name '*.olean*' -o -name '*.ilean' -o -name '*.ir' -o -name '*.ir.sig' -o -name '*.c' \) | sort); do
+    cmp -s "$d/lean/.lake/build/$f" "$d/machine/.lake/build/$f" || { bad "${f#./} differs from Lean's"; return 1; }
+    n=$((n + 1))
+  done
+  [ "$n" -gt 0 ] || { bad "no files"; return 1; }
+  for m in Base:Init Left:Proj.Base Right:Proj.Base Top:Proj.Left,Proj.Right Options:Proj.Base; do
+    f="$d/machine/.lake/build/lib/lean/Proj/${m%%:*}.ndjson"; m=${m#*:}
+    LEAN_PATH="$d/machine/.lake/build/lib/lean" "$exe" check "$f" ${m//,/ } > "$d/check" 2>&1 ||
+      { bad "${f##*/} rejected"; cat "$d/check"; return 1; }
+  done
+  echo "ok: lake: 5 modules, the same $n files as Lean, exports accepted"
+}
+lakeBuild || echo lake >> "$out/failures"
 test ! -e "$out/failures"

@@ -99,6 +99,27 @@ initialize outputsRef : IO.Ref (Array String) ← IO.mkRef #[]
 
 def installOutputs (names : Array String) : BaseIO Unit := outputsRef.set names
 
+/-- A file that the host opened, as Lean's code sees it when it opens the file itself, to write it
+from the start. -/
+structure Output where
+  file : Nat
+  pos : IO.Ref Nat
+
+/-- Open a file. Only those that the host opened for the program can be opened, and only to be
+written. -/
+def openFile (p : @& String) (mode : UInt8) : IO Output := do
+  -- `IO.FS.Mode.write` and `writeNew`.
+  let some file := (← outputsRef.get).idxOf? p | throw (.noFileOrDirectory p 2 "no files in the abstract machine")
+  if mode != 1 && mode != 2 then throw (.permissionDenied (some p) 13 "the abstract machine can only write this file")
+  return { file, pos := ← IO.mkRef 0 }
+
+def Output.write (h : @& Output) (b : @& ByteArray) : IO Unit := do
+  let pos ← h.pos.modifyGet fun n => (n, n + b.size)
+  Files.write h.file pos b
+
+def Output.putStr (h : @& Output) (s : @& String) : IO Unit := h.write s.toUTF8
+def Output.flush (_ : @& Output) : IO Unit := return
+
 /-- What a compiled file says about the Lean that wrote it, which reads only its own. -/
 def leanVersion : String := "4.37.0-rc1"
 def githash : String := "0b77e12952ad39077d80d8bd6b66d601f225c321"
