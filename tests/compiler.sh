@@ -103,12 +103,23 @@ run tests/Imports.lean Imports 0
 run tests/UsesLib.lean UsesLib 0
 LEAN_PATH="$out/chain" run tests/UsesLib.lean UsesLib 0 chain
 run tests/Wrong.lean Wrong 1
+run tests/UsesLean.lean UsesLean 0
 run tests/Wrong2.lean Wrong2 1
 wait
 if [ -e "$out/chain.compiled" ] && [ -e "$out/UsesLib.compiled" ]; then
   cmp "$out/UsesLib.compiled" "$out/chain.compiled" && sameFiles "$out/UsesLib.compiled.olean" "$out/chain.compiled.olean" &&
     echo "ok: chain: UsesLib, on what the translated compiler wrote for Lib, the same as on Lean's" ||
     { echo "FAILED: chain: UsesLib differs on the translated compiler's Lib"; echo chain >> "$out/failures"; }
+fi
+# All of Lean, compared with Lean itself here: tests/run.sh does not try it, as the machine in Lean
+# would take too long.
+if [ -e "$out/UsesLean.compiled" ]; then
+  lean compile tests/UsesLean.lean UsesLean --native --olean="$out/UsesLean.native.olean" > "$out/UsesLean.native" 2> /dev/null
+  if cmp "$out/UsesLean.native" "$out/UsesLean.compiled" &&
+    found=$(python3 -I tests/oleans.py "$out/UsesLean.native.olean" "$out/UsesLean.compiled.olean") &&
+    "$exe" check "$out/UsesLean.compiled" Lean > "$out/UsesLean.check" 2>&1; then
+    echo "ok: UsesLean: the same as Lean, $found; $(cat "$out/UsesLean.check")"
+  else echo "FAILED: UsesLean: not the same as Lean"; cat "$out/UsesLean.check"; echo UsesLean >> "$out/failures"; fi
 fi
 project project --program="$compiled" || echo project >> "$out/failures"
 test ! -e "$out/failures"

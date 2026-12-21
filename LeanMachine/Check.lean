@@ -199,14 +199,18 @@ def line (s : String) : M Unit := do
         modify fun s => { s with exprs := s.exprs.push e }
       else declaration kind body
 
-/-- Check a whole file, which may use what `imports` declare. Answers how many declarations were checked and skipped, and the axioms. -/
+/-- Check a whole file, which may use what `imports` declare. Answers how many declarations were checked and skipped, and the axioms.
+The compiler's messages come first: the export starts at its `meta` line. -/
 def check (input : String) (imports : Array Name := #[]) : IO State := do
   let env ← if imports.isEmpty then mkEmptyEnvironment
     else importModules (leakEnv := true) (imports.map ({ module := · })) {}
   let mut s : State := { env := env.toKernelEnv }
   let mut i := 0
+  let mut started := false
   for l in input.splitOn "\n" do
     i := i + 1
+    if !started then
+      if l.startsWith "{\"meta\":" then started := true else continue
     if l.isEmpty then continue
     match (line l).run s with
     | .ok (_, s') => s := s'
