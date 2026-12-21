@@ -88,7 +88,7 @@ def operations : List (String × Impl) :=
      ("lean_float_to_bits", .floatToBits), ("lean_float_to_string", .floatToString),
      ("lean_float_to_uint64", .floatToU64), ("lean_uint64_to_float", .floatOfU64),
      ("lean_float_beq", .floatCmp .eq), ("lean_float_decLt", .floatCmp .lt),
-     ("lean_float_decLe", .floatCmp .le), ("round", .floatRound),
+     ("lean_float_decLe", .floatCmp .le), ("round", .floatRound), ("pow", .floatPow),
      ("lean_float32_negate", .float32Neg), ("lean_float32_of_bits", .float32OfBits),
      ("lean_float32_to_bits", .float32ToBits), ("lean_uint64_to_float32", .float32OfU64),
      ("lean_strict_and", .boolAnd), ("lean_strict_or", .boolOr),

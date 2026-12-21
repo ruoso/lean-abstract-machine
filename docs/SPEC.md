@@ -126,7 +126,7 @@ Formalized: numbers, strings, arrays, references, thunks and tasks. `Prim.lean` 
 
 **C++ functions are not primitives.** Operations on expressions, metavariable instantiation, and what the kernel does when it adds a declaration are written in Lean instead (`Support.lean`, `InstantiateMVars.lean`, `Kernel.lean`) and run on the machine like any other code. A mistake there can give a wrong answer, but cannot reach anything a Lean program could not.
 
-**The machine's kernel does not check proofs.** It only computes what a declaration adds: recursors, constructors and so on. A file with a wrong proof can therefore finish without an error, and then the external checker rejects its export. This also means that a program which relies on the kernel to reject something, like a tactic that tries `decide +kernel`, behaves differently here.
+**The machine's kernel does not check proofs.** It only computes what a declaration adds: recursors, constructors and so on. A file with a wrong proof can therefore finish without an error, and then the external checker rejects its export. This also means that a program which relies on the kernel to reject something behaves differently here. That is more common than it seems: Mathlib's `to_dual` first adds a simple translation of a proof, and makes a more careful one only if the kernel rejects that. Here the simple one always stays, and in `Mathlib/Order/Lattice.lean` 15 of 339 declarations differ from Lean's for this reason or a related one. To run Mathlib, the machine's kernel must check proofs too.
 
 Each primitive will need a signature, a meaning, its trap conditions and an effect class:
 
@@ -192,7 +192,7 @@ C functions that Lean exports itself are linked by name. Anything else is a trap
 
 Not supported yet:
 
-- Writing compiled files, so the machine can't produce what another file needs for importing this one.
+- Checking proofs in the machine's own kernel (see above).
 - `Kernel.isDefEq`, and arrays of floating-point numbers in compiled files.
 - Processes, networking and the SAT solver, which are left out on purpose.
 

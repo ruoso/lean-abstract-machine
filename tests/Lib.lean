@@ -2,9 +2,16 @@
 
 def addLimit (n limit : Nat) : Nat := n + limit
 
+/-- Returns something else than its last call, which is the loop. -/
+@[noinline] def addAll (r : @& IO.Ref Nat) (ns : List Nat) : BaseIO Unit := do
+  for n in ns do r.modify (· + n)
+
+/-- Aesop computes with powers of floating-point numbers. -/
+@[noinline] def power (x y : Float) : Nat := (x.pow y).toUInt64.toNat
+
 initialize limit : Nat ← do
-  let r ← IO.mkRef 40
-  r.modify (· + 2)
+  let r ← IO.mkRef 32
+  addAll r [power 2 3, 2]
   r.get
 
 syntax "limited " num : term

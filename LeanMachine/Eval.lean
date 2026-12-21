@@ -139,10 +139,11 @@ mutual
 
 unsafe def run (cx : Ctx) (env : Array Obj) (joins : Joins) (b : FnBody) : BaseIO Obj := do
   match b with
-  | .vdecl x _ (.fap f ys) (.ret (.var y)) =>
-    if x.idx == y.idx then callOrLoad cx f (ys.map (arg env))
-    else return env[y.idx]!
   | .vdecl x ty e b => do
+    -- The last call of a function takes no stack.
+    if let .fap f ys := e then
+      if let .ret (.var y) := b then
+        if x.idx == y.idx then return ← callOrLoad cx f (ys.map (arg env))
     let v ← eval cx env ty e
     run cx (put env x.idx v) joins b
   | .jdecl j xs v b => run cx env ((j.idx, xs, v) :: joins) b

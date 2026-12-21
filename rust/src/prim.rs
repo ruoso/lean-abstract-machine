@@ -74,6 +74,7 @@ pub enum Prim {
     FloatToU64,
     FloatOfU64,
     FloatRound,
+    FloatPow,
     Float32Bin(IntOp),
     Float32Neg,
     Float32OfBits,
@@ -261,6 +262,7 @@ impl Prim {
             98 => BytesCopySlice,
             99 => BytesValid,
             100 => Shape,
+            101 => FloatPow,
             _ => return None,
         })
     }
@@ -839,6 +841,7 @@ pub fn look2(p: Prim, x: &Val, y: &Val) -> Res<Val> {
         SIntBin(ty, op) => sint_bin(ty, op, x.uint(ty)?, y.uint(ty)?),
         SIntCmp(ty, op) => op.of(signed(ty, x.uint(ty)?).cmp(&signed(ty, y.uint(ty)?))),
         FloatBin(op) => Val::float(float_bin(op, x.f64()?, y.f64()?)),
+        FloatPow => Val::float(x.f64()?.powf(y.f64()?)),
         FloatCmp(op) => {
             let (x, y) = (x.f64()?, y.f64()?);
             Val::bool(match op {

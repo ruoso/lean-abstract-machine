@@ -113,7 +113,7 @@ def prim : Prim → UInt8 × UInt8 × UInt8
   | .bytesOfArray => (91, 0, 0) | .bytesEmpty => (92, 0, 0) | .bytesSize => (93, 0, 0)
   | .bytesPush => (94, 0, 0) | .bytesGet t => (95, optTy t, 0) | .bytesGetD => (96, 0, 0)
   | .bytesSetD => (97, 0, 0) | .bytesCopySlice => (98, 0, 0) | .bytesValid => (99, 0, 0)
-  | .shape => (100, 0, 0)
+  | .shape => (100, 0, 0) | .floatPow => (101, 0, 0)
 
 def sys : Sys → UInt8
   | .mkRef => 0 | .getRef => 1 | .setRef => 2 | .takeRef => 3 | .swapRef => 4
@@ -263,6 +263,7 @@ def cases (_ : Unit) : Array (Prim × Array (Array Val)) := Id.run do
     out := (out.push (one (.uintOfNat t) nats)).push (one (.sintOfInt t) ints)
   for o in [FloatOp.add, .sub, .mul, .div] do
     out := (out.push (two (.floatBin o) floats floats)).push (two (.float32Bin o) float32s float32s)
+  out := out.push (two .floatPow floats floats)
   for o in cmps do out := out.push (two (.floatCmp o) floats floats)
   for p in [Prim.floatNeg, .floatIsNaN, .floatIsInf, .floatToBits, .floatToString, .floatToU64, .floatRound] do
     out := out.push (one p floats)

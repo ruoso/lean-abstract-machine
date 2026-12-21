@@ -37,7 +37,7 @@ inductive Prim where
   | sintBin (ty : IntTy) (op : BinOp) | sintCmp (ty : IntTy) (op : Cmp)
   | sintOfInt (ty : IntTy) | sintToInt (ty : IntTy)
   | floatBin (op : FloatOp) | floatCmp (op : Cmp) | floatNeg | floatIsNaN | floatIsInf
-  | floatOfBits | floatToBits | floatToString | floatToU64 | floatOfU64 | floatRound
+  | floatOfBits | floatToBits | floatToString | floatToU64 | floatOfU64 | floatRound | floatPow
   | float32Bin (op : FloatOp) | float32Neg | float32OfBits | float32ToBits | float32OfU64
   | boolAnd | boolOr
   | mixHash | mixHash32
@@ -265,6 +265,7 @@ def eval2 (p : Prim) (x y : Val) : Except CoreTrap Val :=
   | .sintBin ty op => return sintBinEval ty op (← x.uint? ty) (← y.uint? ty)
   | .sintCmp ty op => return .bool (op.eval (signed ty (← x.uint? ty)) (signed ty (← y.uint? ty)))
   | .floatBin op => return .ofFloat (op.eval (← x.float?) (← y.float?))
+  | .floatPow => return .ofFloat ((← x.float?).pow (← y.float?))
   | .floatCmp op => do
     let x ← x.float?; let y ← y.float?
     return .bool (match op with | .eq => x == y | .lt => x < y | .le => x ≤ y)
