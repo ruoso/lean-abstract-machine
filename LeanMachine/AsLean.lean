@@ -119,7 +119,8 @@ def run (r : Request) (fs : Functions) (program : FilePath) : IO UInt32 := do
       renamed := renamed.push (files.map (·.2 : _ → FilePath))
     if setup.importArts.contains m then arts := arts.insert m (.ofArrays renamed)
   let setup := { setup with importArts := arts }
-  let header := Json.mkObj [("setup", toJson setup), ("json", toJson r.json)]
+  -- The file as Lake named it, which Lean's messages name too.
+  let header := Json.mkObj [("setup", toJson setup), ("json", toJson r.json), ("file", toJson r.file.toString)]
   let image := argsImage fs (modules.filter isLean) paths
   let (h, args) ← IO.FS.createTempFile
   h.write image

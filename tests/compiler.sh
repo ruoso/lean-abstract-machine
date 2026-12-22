@@ -151,6 +151,12 @@ lakeBuild() {
     n=$((n + 1))
   done
   [ "$n" -gt 0 ] || { bad "no files"; return 1; }
+  # Lake shows the same messages as for Lean.
+  local msg="InitOption.lean:"
+  grep -F "$msg" "$d/lean.log" | sed "s|$d/lean|DIR|g" > "$d/lean.msgs"
+  grep -F "$msg" "$d/machine.log" | sed "s|$d/machine|DIR|g" > "$d/machine.msgs"
+  [ -s "$d/lean.msgs" ] && cmp -s "$d/lean.msgs" "$d/machine.msgs" ||
+    { bad "other messages than Lean's"; diff "$d/lean.msgs" "$d/machine.msgs"; return 1; }
   for m in Base:Init Left:Proj.Base Right:Proj.Base Top:Proj.Left,Proj.Right Options:Proj.Base InitOption:Lean; do
     f="$d/machine/.lake/build/lib/lean/Proj/${m%%:*}.ndjson"; m=${m#*:}
     LEAN_PATH="$d/machine/.lake/build/lib/lean" "$exe" check "$f" ${m//,/ } > "$d/check" 2>&1 ||

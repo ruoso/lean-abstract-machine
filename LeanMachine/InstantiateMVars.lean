@@ -7,16 +7,14 @@ A Lean version of `library/instantiate_mvars.cpp`, with the same two passes. The
 replaces assigned metavariables and stores the results back in the assignment. The second
 resolves metavariables whose assignment was delayed until their local variables are known.
 
-C++ recognizes shared terms by their reference count. Here terms are remembered by
-address if they are more than a few levels deep.
+C++ remembers the result for every shared term, by address, so that a term met again gives
+the same object. Here every term is remembered: one met only once costs a little, and Lean's code
+later compares the results by address.
 -/
 
 namespace LeanMachine.InstantiateMVars
 
 open Lean
-
-/-- Below this depth a term is small enough to visit again instead of remembering. -/
-def shallow : UInt32 := 6
 
 /-! ## Universe levels -/
 
@@ -100,9 +98,7 @@ mutual
 
 unsafe def direct (e : Expr) : StateM Direct Expr := do
   if !e.hasMVar then return e
-  let deep := e.approxDepth ≥ shallow
-  if deep then
-    if let some r := (← get).cache[ptrAddrUnsafe e]? then return r
+  if let some r := (← get).cache[ptrAddrUnsafe e]? then return r
   let r ← match e with
     | .sort u => pure <| e.updateSort! (← Direct.level (visitLevel u))
     | .const _ us => pure <| e.updateConst! (← Direct.level (us.mapM visitLevel))
@@ -114,7 +110,7 @@ unsafe def direct (e : Expr) : StateM Direct Expr := do
     | .forallE _ d b _ => pure <| e.updateForallE! (← direct d) (← direct b)
     | .letE _ t v b _ => pure <| e.updateLetE! (← direct t) (← direct v) (← direct b)
     | _ => pure e
-  if deep then modify fun s => { s with cache := s.cache.insert (ptrAddrUnsafe e) r }
+  modify fun s => { s with cache := s.cache.insert (ptrAddrUnsafe e) r }
   return r
 
 /-- The value of a metavariable, with its own metavariables replaced. -/
@@ -314,9 +310,7 @@ unsafe def delayed (e : Expr) : StateM Delayed Expr := do
   | .mvar _ => return e
   | _ =>
     let key := (ptrAddrUnsafe e, (← get).depth)
-    let deep := e.approxDepth ≥ shallow
-    if deep then
-      if let some r ← lookup key then return r
+    if let some r ← lookup key then return r
     let outer := (← get).needs
     modify fun s => { s with needs := 0 }
     let mut r ← match e with
@@ -327,7 +321,7 @@ unsafe def delayed (e : Expr) : StateM Delayed Expr := do
       | .forallE _ d b _ => pure <| e.updateForallE! (← delayed d) (← under b)
       | .letE _ t v b _ => pure <| e.updateLetE! (← delayed t) (← delayed v) (← under b)
       | _ => pure e
-    if deep then r ← insert key r
+    r ← insert key r
     modify fun s => { s with needs := max s.needs outer }
     return r
 

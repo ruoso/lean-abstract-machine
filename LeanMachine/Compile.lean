@@ -52,12 +52,13 @@ def deadlock (_ : String) : IO Unit := do
 
 /-- How to compile a file, from the first line of the input. That is the name of its module, or
 an object on one line with the module's setup under `"setup"`, as Lake writes it to `setup.json`
-but with the files that the program got, and `"json": true` for messages in JSON, as with
-`lean --json`. -/
+but with the files that the program got, `"json": true` for messages in JSON, as with
+`lean --json`, and under `"file"` the name of the file, as Lean's messages give it. -/
 structure Header where
   module : Name
   setup? : Option ModuleSetup := none
   json : Bool := false
+  file? : Option String := none
 
 def Header.parse (line : String) : Except String Header := do
   if !line.startsWith "{" then return { module := line.toName }
@@ -65,7 +66,8 @@ def Header.parse (line : String) : Except String Header := do
   let setup : ModuleSetup ← j.getObjValAs? _ "setup"
   if !setup.plugins.isEmpty || !setup.dynlibs.isEmpty then
     throw "plugins and shared libraries are native code, which the abstract machine cannot run"
-  return { module := setup.name, setup? := some setup, json := (j.getObjValAs? Bool "json").toOption.getD false }
+  return { module := setup.name, setup? := some setup, json := (j.getObjValAs? Bool "json").toOption.getD false,
+           file? := (j.getObjValAs? String "file").toOption }
 
 /-- The files to write, besides the messages: the compiled module, and the other files that Lean
 writes with it; what `lean -i` and `lean -c` write; and the export for proof checkers, which goes
@@ -81,7 +83,7 @@ unsafe def compileFile (input : String) (out : Outputs := {}) : IO Export.State 
   let line := (input.takeWhile (· != '\n')).toString
   let source := (input.drop (line.length + 1)).toString
   let h ← IO.ofExcept (Header.parse line)
-  let fileName := h.module.toString ++ ".lean"
+  let fileName := h.file?.getD (h.module.toString ++ ".lean")
   Lean.enableInitializersExecution
   let some env ← Lean.Elab.runFrontend source {} fileName h.module (oleanFileName? := out.olean?)
       (ileanFileName? := out.ilean?) (jsonOutput := h.json) (setup? := h.setup?)

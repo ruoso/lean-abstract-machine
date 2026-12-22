@@ -82,11 +82,14 @@ partial def cutInside (fuel : Nat) (e : Expr) : StateM Cut Expr := do
 
 end
 
-unsafe def compare (n : Name) (e : Expr) (complete : Bool) : IO (Nat × Nat) := do
+unsafe def compare (n : Name) (e : Expr) (complete : Bool) : IO (Nat × Nat × Bool) := do
   let (e, s) := (cut 14 e).run { seed := n.hash.toNat, complete }
   let (m₁, e₁) := instantiateExprMVarsImp s.mctx e
   let (m₂, e₂) := InstantiateMVars.instantiateExpr s.mctx e
   unless e₁.equal e₂ do throw (.userError s!"{n}:\n{e₁}\n{e₂}")
+  -- Lean's code compares terms by address, so the result should also share its parts as Lean's
+  -- does. Lean's decides by reference counts, which the machine does not have, so this is counted.
+  let sameSharing := (← e₁.numObjs) == (← e₂.numObjs)
   for (m, _) in s.mctx.eAssignment.toList do
     let some a := m₁.eAssignment.find? m | throw (.userError "lost assignment")
     let some b := m₂.eAssignment.find? m | throw (.userError "lost assignment")
@@ -94,20 +97,23 @@ unsafe def compare (n : Name) (e : Expr) (complete : Bool) : IO (Nat × Nat) := 
   for (m, _) in s.mctx.lAssignment.toList do
     unless m₁.lAssignment.find? m == m₂.lAssignment.find? m do
       throw (.userError s!"{n}: assignment of {m.name}")
-  return (s.next, s.delayedCount)
+  return (s.next, s.delayedCount, sameSharing)
 
 unsafe def compareAll (env : Environment) (p : Name → Bool) : IO Unit := do
   let mut terms := 0
   let mut mvars := 0
   let mut delayed := 0
+  let mut otherwise := 0
   for (n, c) in env.constants.toList do
     unless p n do continue
     for e in c.type :: (c.value? (allowOpaque := true)).toList do
       if e.approxDepth > 60 || e.approxDepth < 5 then continue
       for complete in [true, false] do
-        let (a, b) ← compare n e complete
+        let (a, b, same) ← compare n e complete
         terms := terms + 1; mvars := mvars + a; delayed := delayed + b
-  IO.println s!"{terms} terms, {mvars} metavariables and variables, {delayed} delayed"
+        unless same do otherwise := otherwise + 1
+  IO.println s!"{terms} terms, {mvars} metavariables and variables, {delayed} delayed; \
+    {otherwise} of them shared otherwise than by Lean"
   if terms = 0 then throw (.userError "nothing compared")
 
 #eval show CoreM Unit from do

@@ -193,7 +193,8 @@ unsafe def levelsEq : List Level → List Level → Bool
   | a :: as, b :: bs => levelEq a b && levelsEq as bs
   | _, _ => false
 
-/-- Below this depth a term is small enough to visit again instead of remembering. -/
+/-- Below this depth a term is small enough to visit again instead of remembering. Only for
+comparing and searching, whose answers do not depend on what is remembered. -/
 def shallow : UInt32 := 6
 
 abbrev PairSet := Std.HashSet (USize × USize)
@@ -404,11 +405,10 @@ replacement. Both are given the number of binders crossed. -/
 @[specialize] unsafe def replaceAux (skip : Expr → Nat → Bool) (leaf : Expr → Nat → Option Expr)
     (e : @& Expr) (o : Nat) : StateM Cache Expr := do
   if skip e o then return e
-  if let some r := leaf e o then return r
-  let deep := e.approxDepth ≥ shallow
-  if deep then
-    if let some r := (← get)[(ptrAddrUnsafe e, o)]? then return r
-  let r ← match e with
+  -- As `replace_rec_fn` does: a term met again gives the same result, the same object, so what
+  -- Lean's code later compares by address is the same as with Lean's runtime.
+  if let some r := (← get)[(ptrAddrUnsafe e, o)]? then return r
+  let r ← if let some r := leaf e o then pure r else match e with
     | .app f a => pure <| e.updateApp! (← replaceAux skip leaf f o) (← replaceAux skip leaf a o)
     | .lam _ d b _ =>
       pure <| e.updateLambdaE! (← replaceAux skip leaf d o) (← replaceAux skip leaf b (o + 1))
@@ -420,7 +420,7 @@ replacement. Both are given the number of binders crossed. -/
     | .mdata _ b => pure <| e.updateMData! (← replaceAux skip leaf b o)
     | .proj _ _ b => pure <| e.updateProj! (← replaceAux skip leaf b o)
     | _ => pure e
-  if deep then modify (·.insert (ptrAddrUnsafe e, o) r)
+  modify (·.insert (ptrAddrUnsafe e, o) r)
   return r
 
 unsafe def liftBVars (e : @& Expr) (s d : @& Nat) : Expr :=

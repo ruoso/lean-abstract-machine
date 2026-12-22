@@ -93,4 +93,47 @@ unsafe def compareAll (env : Environment) (p : Name → Bool) : IO Unit := do
 #eval show CoreM Unit from do
   unsafe compareAll (← getEnv) fun n => n.hash % 300 == 0
 
+/-! ## Sharing
+
+`instantiate`, `abstract` and `replace` of Lean's runtime give a term met twice the same result
+object, and Lean's code later compares results by address. The machine's versions must give
+results made of as many objects. -/
+
+unsafe def sameSharing (what : String) (n : Name) (a b : Expr) : IO Unit := do
+  unless a.equal b do throw (.userError s!"{n}: {what} gives another term")
+  let (k, l) := (← a.numObjs, ← b.numObjs)
+  unless k == l do throw (.userError s!"{n}: {what} gives {k} objects, but {l} on the machine")
+
+unsafe def compareSharing (env : Environment) (p : Name → Bool) : IO Unit := do
+  let mut terms := 0
+  for (n, c) in env.constants.toList do
+    unless p n do continue
+    let some v := c.value? (allowOpaque := true) | continue
+    if v.approxDepth > 80 then continue
+    let x := Expr.fvar ⟨`x⟩
+    let mut e := v
+    let mut body := false
+    -- Under the binders, where the bound variables are loose.
+    while e.isLambda || e.isForall do
+      let b := e.bindingBody!
+      sameSharing "instantiate1" n (b.instantiate1 x) (Support.instantiate1 b x)
+      let arg := Expr.app (.const `f []) (.bvar 0)
+      sameSharing "instantiate1 with loose variables" n (b.instantiate1 arg) (Support.instantiate1 b arg)
+      e := b
+      body := true
+    if !body then continue
+    let inst := v.instantiate1 x
+    sameSharing "abstract" n (inst.abstract #[x]) (Support.abstract inst #[x])
+    let f : Expr → Option Expr := fun
+      | .const `Nat [] => some (.const `Int [])
+      | .sort .zero => some (.sort (.succ .zero))
+      | _ => none
+    sameSharing "replace" n (v.replace f) (Support.replaceExpr f v)
+    terms := terms + 1
+  IO.println s!"{terms} terms"
+  if terms = 0 then throw (.userError "nothing compared")
+
+#eval show CoreM Unit from do
+  unsafe compareSharing (← getEnv) fun n => n.hash % 200 == 0
+
 end LeanMachine.EqTest
