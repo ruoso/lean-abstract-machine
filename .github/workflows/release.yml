@@ -1,0 +1,76 @@
+# Builds and tests everything, and packages the programs that Lake uses in place of `lean`.
+#
+# On every push to main and every pull request: the Lean build with its checks, the Rust unit tests
+# and tests/run.sh, and in parallel the translated compiler with tests/compiler.sh, a release, and a
+# test of the release from outside the checkout. The release is kept as an artifact of the run.
+# On a tag v*, it is also published as a GitHub release.
+#
+# The runners have 4 cores and 16 GB of memory, so the builds run at most 4 jobs at a time; Lake uses as many as there are cores.
+name: build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  machine:
+    name: the machine, in Lean and in Rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lean
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Lean build, with its checks
+        run: lake build
+      - name: tests/run.sh, with the Rust unit tests
+        run: JOBS=1 BUILD_JOBS=3 bash tests/run.sh
+
+  release:
+    name: the translated compiler, and a release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # For the version, which git describe takes from the tags.
+          fetch-depth: 0
+      - name: Make room
+        # The compiler takes about 15 GB of disk to build; the runner has about 14 free.
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup && df -h /
+      - name: Install Lean
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Lean build
+        run: lake build lean-machine-dev lean-machine-host lean-machine-check
+      - name: tests/compiler.sh, which builds the compiler
+        run: BUILD_JOBS=4 JOBS=2 bash tests/compiler.sh
+      - name: Package
+        run: echo "archive=$(sh scripts/package.sh dist)" >> "$GITHUB_ENV"
+      - name: Test the release from outside the checkout
+        run: bash tests/release.sh "$archive"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/*.tar.zst
+          if-no-files-found: error
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "$archive" --title "$GITHUB_REF_NAME" --generate-notes

@@ -120,6 +120,24 @@ There are no dependencies beyond the Lean version in `lean-toolchain`, and Cargo
 | `lean-machine-dev` | For developers: the machine in Lean, and what writes the programs for the others | `lake build lean-machine-dev` |
 | `lean-machine-interp` | For developers: the interpreter in Rust | Cargo, in `rust` |
 
+### Releases
+
+Each tag `v*` publishes a release, `lean-machine-VERSION-lean-LEAN-linux-x86_64.tar.zst`, which
+`.github/workflows/release.yml` builds and tests; every push to `main` keeps one as an artifact of
+its run. It holds `lean-machine-host`, `lean-machine-check`, the translated compiler and
+`scripts/sysroot.sh`, and works wherever it is unpacked, on Linux with glibc 2.34 or later. It
+needs no Lean source, but it only works with the Lean version that it names, which elan installs
+as for any project:
+
+```
+zstd -dc lean-machine-*.tar.zst | tar -xf -
+lean-machine-*/scripts/sysroot.sh ~/lean-machine-toolchain --read=PROJECT
+cd PROJECT && LEAN_SYSROOT=~/lean-machine-toolchain LAKE_OVERRIDE_LEAN=true lake build
+```
+
+`scripts/package.sh` makes one from a checkout where `tests/compiler.sh` has run, and
+`tests/release.sh` tests one from outside the checkout.
+
 To compile a file and check the result:
 
 ```

@@ -32,7 +32,14 @@ for a in "$@"; do
   esac
 done
 here=$(cd "$(dirname "$0")/.." && pwd)
-real=$(lean --print-prefix)
+# In a release, the programs are in bin and compiler; in a checkout, where the build puts them.
+if [ -x "$here/bin/lean-machine-host" ]; then
+  host=$here/bin/lean-machine-host compiler=$here/compiler
+else
+  host=$here/.lake/build/bin/lean-machine-host compiler=$here/rust/target/compiler
+fi
+# The Lean that the programs were made from, which lean-toolchain names, wherever this runs.
+real=$(cd "$here" && lean --print-prefix)
 [ -x "$real/bin/lean" ] || { echo "$0: no Lean toolchain at $real" >&2; exit 1; }
 mkdir -p "$out/bin"
 out=$(cd "$out" && pwd)
@@ -65,6 +72,6 @@ done
 END
 fi
 cat >> "$out/bin/lean" <<END
-exec "$here/.lake/build/bin/lean-machine-host" --compiler="$here/rust/target/compiler" $threads$reads$sandbox "\$@"
+exec "$host" --compiler="$compiler" $threads$reads$sandbox "\$@"
 END
 chmod +x "$out/bin/lean"
