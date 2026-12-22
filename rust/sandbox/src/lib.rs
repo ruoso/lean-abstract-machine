@@ -78,6 +78,10 @@ fn check(what: &str, r: c_int) -> Result<(), String> {
 /// Give the program namespaces of its own. It must have only one thread. It keeps its user and
 /// group, as the only ones there are. Says whether that worked, and if not, why not.
 pub fn enter() -> Result<(), String> {
+    namespaces().map_err(|e| format!("{e}{}", why(&setting)))
+}
+
+fn namespaces() -> Result<(), String> {
     // SAFETY: these take only flags, and change only this process.
     let (uid, gid) = unsafe { (getuid(), getgid()) };
     let flags = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS;
@@ -87,6 +91,30 @@ pub fn enter() -> Result<(), String> {
     write("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
     write("/proc/self/gid_map", format!("{gid} {gid} 1"))?;
     Ok(())
+}
+
+/// A setting of the kernel, from `/proc/sys`.
+fn setting(name: &str) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/sys/{name}")).ok().map(|s| s.trim().to_string())
+}
+
+/// What in the system's settings keeps the program from having namespaces, if anything does.
+fn why(setting: &dyn Fn(&str) -> Option<String>) -> String {
+    if setting("kernel/apparmor_restrict_unprivileged_userns").as_deref() == Some("1") {
+        return "\nThis system allows user namespaces only to programs that an AppArmor profile lets have \
+            them (kernel.apparmor_restrict_unprivileged_userns is 1), as Ubuntu does since 23.10. \
+            To have all of the sandbox, install one for these programs, which needs root:\n  \
+            scripts/apparmor.sh | sudo tee /etc/apparmor.d/lean-machine && \
+            sudo apparmor_parser -r /etc/apparmor.d/lean-machine"
+            .into();
+    }
+    if setting("user/max_user_namespaces").as_deref() == Some("0") {
+        return "\nThis system allows no user namespaces (user.max_user_namespaces is 0).".into();
+    }
+    if setting("kernel/unprivileged_userns_clone").as_deref() == Some("0") {
+        return "\nThis system allows user namespaces only to root (kernel.unprivileged_userns_clone is 0).".into();
+    }
+    String::new()
 }
 
 fn c(s: &CStr) -> *const c_char {
@@ -391,6 +419,18 @@ mod tests {
             }
         }
         assert_eq!(f.last().map(|i| (i.code, i.k)), Some((RET_K, ALLOW)));
+    }
+
+    #[test]
+    fn the_reason_is_given() {
+        let ubuntu = |n: &str| (n == "kernel/apparmor_restrict_unprivileged_userns").then(|| "1".to_string());
+        assert!(why(&ubuntu).contains("scripts/apparmor.sh"));
+        let none = |n: &str| (n == "user/max_user_namespaces").then(|| "0".to_string());
+        assert!(why(&none).contains("max_user_namespaces"));
+        let open = |_: &str| Some("1".to_string());
+        let open_ = |n: &str| if n.starts_with("kernel/apparmor") { Some("0".into()) } else { open(n) };
+        assert_eq!(why(&open_), "");
+        assert_eq!(why(&|_| None), "");
     }
 
     #[test]

@@ -7,7 +7,7 @@
 #
 #   bin/lean-machine-host, bin/lean-machine-check
 #   compiler/lean-machine-compiler, compiler/functions
-#   scripts/sysroot.sh, lean-toolchain, README.md, LICENSE, LICENSE.Lean4Lean
+#   scripts/sysroot.sh, scripts/apparmor.sh, lean-toolchain, README.md, LICENSE, LICENSE.Lean4Lean
 #
 # After unpacking, scripts/sysroot.sh DIR makes a toolchain, as in a checkout.
 set -eu
@@ -29,7 +29,7 @@ cp "$here/.lake/build/bin/lean-machine-host" "$here/.lake/build/bin/lean-machine
 cp "$here/rust/target/compiler/target/release/lean-machine-compiler" "$here/rust/target/compiler/functions" "$dir/compiler/"
 # Without the tables for debuggers, which are most of their size.
 strip "$dir/bin/"* "$dir/compiler/lean-machine-compiler"
-cp "$here/scripts/sysroot.sh" "$dir/scripts/"
+cp "$here/scripts/sysroot.sh" "$here/scripts/apparmor.sh" "$dir/scripts/"
 cp "$here/lean-toolchain" "$here/README.md" "$dir/"
 cp "$here/LICENSE" "$dir/"
 # The machine's kernel is Lean4Lean's, under its own license.

@@ -28,11 +28,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Lean
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Allow user namespaces
+        # Ubuntu allows them only to programs with an AppArmor profile; the release job tests that.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Lean build, with its checks
         run: lake build
       - name: tests/run.sh, with the Rust unit tests
@@ -45,7 +48,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           # For the version, which git describe takes from the tags.
           fetch-depth: 0
@@ -58,13 +61,17 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Lean build
         run: lake build lean-machine-dev lean-machine-host lean-machine-check
+      - name: Allow user namespaces to the programs, with the profile users would install
+        run: |
+          sh scripts/apparmor.sh | sudo tee /etc/apparmor.d/lean-machine
+          sudo apparmor_parser -r /etc/apparmor.d/lean-machine
       - name: tests/compiler.sh, which builds the compiler
         run: BUILD_JOBS=4 JOBS=2 bash tests/compiler.sh
       - name: Package
         run: echo "archive=$(sh scripts/package.sh dist)" >> "$GITHUB_ENV"
       - name: Test the release from outside the checkout
-        run: bash tests/release.sh "$archive"
-      - uses: actions/upload-artifact@v4
+        run: LEAN_MACHINE_APPARMOR=1 bash tests/release.sh "$archive"
+      - uses: actions/upload-artifact@v5
         with:
           name: release
           path: dist/*.tar.zst

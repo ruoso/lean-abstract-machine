@@ -14,6 +14,11 @@ bad() { echo "FAILED: release: $1"; exit 1; }
 zstd -dc "$archive" | tar -C "$out" -xf - || bad "cannot unpack"
 rel=$(echo "$out"/lean-machine-*)
 [ -x "$rel/bin/lean-machine-host" ] && [ -x "$rel/compiler/lean-machine-compiler" ] || bad "programs missing"
+# Where user namespaces need a profile, as on Ubuntu: install the release's own, as its users would.
+if [ "${LEAN_MACHINE_APPARMOR:-}" = 1 ]; then
+  sh "$rel/scripts/apparmor.sh" | sudo tee /etc/apparmor.d/lean-machine-release > /dev/null &&
+    sudo apparmor_parser -r /etc/apparmor.d/lean-machine-release || bad "the AppArmor profile is not accepted"
+fi
 cp -r tests/project "$out/lean"; cp -r tests/project "$out/machine"
 cp lean-toolchain "$out/lean/"; cp lean-toolchain "$out/machine/"
 echo secret > "$out/secret.txt"

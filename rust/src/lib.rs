@@ -57,6 +57,11 @@ fn sandbox_mode() -> sandbox::Mode {
     })
 }
 
+/// What else can be done, when the system does not allow all of the sandbox.
+const WITHOUT: &str = "\nOr run with less: --sandbox=best has what the system allows, which \
+    can be the filter of system calls alone, and says what it has; --sandbox=off has no sandbox. For Lake, give \
+    the same to scripts/sysroot.sh.";
+
 /// The first step into the sandbox, while there is only one thread: see `rust/sandbox`.
 fn enter_sandbox() {
     let mode = sandbox_mode();
@@ -65,7 +70,7 @@ fn enter_sandbox() {
     }
     let r = sandbox::enter();
     if let (Err(e), sandbox::Mode::Require) = (&r, mode) {
-        fail(&format!("no sandbox: {e}"))
+        fail(&format!("no sandbox: {e}{WITHOUT}"))
     }
     *ENTERED.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
 }
@@ -77,7 +82,7 @@ pub fn lock() {
         return;
     }
     let require = |r: Result<(), String>| match r {
-        Err(e) if mode == sandbox::Mode::Require => fail(&format!("no sandbox: {e}")),
+        Err(e) if mode == sandbox::Mode::Require => fail(&format!("no sandbox: {e}{WITHOUT}")),
         r => r,
     };
     let entered = ENTERED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or(Err("not entered".into()));
@@ -89,7 +94,8 @@ pub fn lock() {
     LOCKED.store(filter.is_ok() || root.is_ok(), std::sync::atomic::Ordering::Relaxed);
     let say = |r: &Result<(), String>, what: &str| match r {
         Ok(()) => what.to_string(),
-        Err(e) => format!("no {what} ({e})"),
+        // Only the error: the advice is for a run that cannot start.
+        Err(e) => format!("no {what} ({})", e.lines().next().unwrap_or_default()),
     };
     eprintln!("sandbox: {}, {}", say(&root, "namespaces and an empty root"), say(&filter, "system calls filtered"));
 }
