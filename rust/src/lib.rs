@@ -99,7 +99,7 @@ fn remove(path: &str) {
     use std::io::Write;
     if LOCKED.load(std::sync::atomic::Ordering::Relaxed) {
         let mut e = std::io::stderr().lock();
-        let _ = write!(e, "\x01remove {}\n", path.len()).and_then(|_| e.write_all(path.as_bytes())).and_then(|_| e.flush());
+        let _ = e.write_all(&frame("remove", path)).and_then(|_| e.flush());
     } else {
         let _ = std::fs::remove_file(path);
     }
@@ -129,24 +129,41 @@ pub fn ask_option(a: &str) -> bool {
 /// A request is the line `\x01ask N` and the N bytes of the path. An answer is a line with a number
 /// N, and N bytes. A host that does not answer ends the program.
 pub fn ask_file(path: &str) -> Vec<u8> {
-    use std::io::{BufRead, Read, Write};
+    use std::io::Write;
     if !ASK.load(std::sync::atomic::Ordering::Relaxed) {
         return vec![0];
     }
     let _turn = ASKING.lock().unwrap_or_else(|e| e.into_inner());
     let asked = {
         let mut e = std::io::stderr().lock();
-        write!(e, "\x01ask {}\n", path.len()).and_then(|_| e.write_all(path.as_bytes())).and_then(|_| e.flush())
+        e.write_all(&frame("ask", path)).and_then(|_| e.flush())
     };
-    let mut input = std::io::stdin().lock();
-    let mut line = vec![];
-    let answer = asked.and_then(|_| input.read_until(b'\n', &mut line)).ok().and_then(|_| {
-        let n: usize = std::str::from_utf8(line.strip_suffix(b"\n")?).ok()?.parse().ok()?;
-        let mut b = vec![0; n];
-        input.read_exact(&mut b).ok()?;
-        Some(b).filter(|b| matches!(b.first(), Some(0 | 1)) && b.len() == 1 || b.first() == Some(&2))
-    });
+    let answer = asked.ok().and_then(|_| read_answer(&mut std::io::stdin().lock()));
     answer.unwrap_or_else(|| fail(&format!("{path}: the host gave no answer")))
+}
+
+/// What the program writes to the host: the line `\x01WHAT N`, then the N bytes of `path`.
+fn frame(what: &str, path: &str) -> Vec<u8> {
+    let mut b = format!("\x01{what} {}\n", path.len()).into_bytes();
+    b.extend_from_slice(path.as_bytes());
+    b
+}
+
+/// An answer of the host, if it is one: a line with a number N, then N bytes, the first of which is 0
+/// or 1 alone, or 2 before the bytes of a file. It reads no more than N says, however large.
+fn read_answer(input: &mut impl std::io::BufRead) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut line = vec![];
+    input.read_until(b'\n', &mut line).ok()?;
+    let n: u64 = std::str::from_utf8(line.strip_suffix(b"\n")?).ok()?.parse().ok()?;
+    let mut b = vec![];
+    input.take(n).read_to_end(&mut b).ok()?;
+    match b.first() {
+        _ if b.len() as u64 != n => None,
+        Some(0 | 1) if n == 1 => Some(b),
+        Some(2) => Some(b),
+        _ => None,
+    }
 }
 
 /// End the program because of something outside of it, such as a bad file, and leave no outputs.
@@ -313,4 +330,126 @@ pub fn with_stack(threads: Option<usize>, f: impl FnOnce() -> i32 + Send + 'stat
         Err(e) => eprintln!("cannot start: {e}"),
     }
     std::process::exit(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn requests_are_framed() {
+        assert_eq!(frame("ask", "a/b.txt"), b"\x01ask 7\na/b.txt");
+        assert_eq!(frame("remove", ""), b"\x01remove 0\n");
+        // The length is in bytes, not characters, and a line break in a path is only data.
+        assert_eq!(frame("ask", "é\nx"), "\x01ask 4\né\nx".as_bytes());
+    }
+
+    fn answer(b: &[u8]) -> Option<Vec<u8>> {
+        read_answer(&mut Cursor::new(b))
+    }
+
+    #[test]
+    fn answers_are_read() {
+        assert_eq!(answer(b"1\n\x00"), Some(vec![0]));
+        assert_eq!(answer(b"1\n\x01"), Some(vec![1]));
+        assert_eq!(answer(b"4\n\x02a\nb"), Some(b"\x02a\nb".to_vec()));
+        assert_eq!(answer(b"1\n\x02"), Some(vec![2]));
+        // What follows is the next answer's.
+        let mut two = Cursor::new(&b"1\n\x002\n\x02z"[..]);
+        assert_eq!(read_answer(&mut two), Some(vec![0]));
+        assert_eq!(read_answer(&mut two), Some(b"\x02z".to_vec()));
+    }
+
+    #[test]
+    fn bad_answers_are_refused() {
+        for bad in [
+            &b""[..],
+            b"\n",
+            b"1",
+            b"x\n\x00",
+            b"-1\n\x00",
+            b"0\n",
+            b"2\n\x00\x00",
+            b"2\n\x01\x01",
+            b"1\n\x03",
+            b"3\n\x02a",
+            b"99999999999999999999\n\x02",
+            b"18446744073709551615\n\x02abc",
+        ] {
+            assert_eq!(answer(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn without_ask_there_is_no_file() {
+        // `ask_option` is never given `--ask` in these tests.
+        assert!(!ask_option("--asks"));
+        assert_eq!(ask_file("/etc/passwd"), vec![0]);
+    }
+
+    #[test]
+    fn sandbox_options() {
+        assert_eq!(sandbox_option("--sandbox=best"), Some(Ok(sandbox::Mode::Best)));
+        assert_eq!(sandbox_option("--sandbox=require"), Some(Ok(sandbox::Mode::Require)));
+        assert_eq!(sandbox_option("--sandbox=off"), Some(Ok(sandbox::Mode::Off)));
+        assert!(matches!(sandbox_option("--sandbox=on"), Some(Err(_))));
+        assert_eq!(sandbox_option("--sandbox"), None);
+        assert_eq!(sandbox_option("--threads=2"), None);
+    }
+
+    #[test]
+    fn output_options() {
+        for a in ["--olean=x.olean", "--ilean=x", "--c=x.c", "--export=x.ndjson"] {
+            assert!(Outputs::is_option(a), "{a}");
+        }
+        for a in ["--olean", "--ask", "--args=x", "x.olean"] {
+            assert!(!Outputs::is_option(a), "{a}");
+        }
+    }
+
+    #[test]
+    fn outputs_are_written_and_the_rest_removed() {
+        let dir = std::env::temp_dir().join(format!("lean-machine-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |f: &str| dir.join(f).to_string_lossy().into_owned();
+        let args = [format!("--olean={}", at("M.olean")), format!("--export={}", at("M.ndjson"))];
+        let (mut out, names) = Outputs::open(&args).unwrap();
+        let mut expected: Vec<String> = OLEAN_PARTS.iter().map(|s| s.to_string()).collect();
+        expected.push("out.export".into());
+        assert_eq!(names, expected);
+        for p in ["M.olean", "M.olean.server", "M.olean.private", "M.ir.sig", "M.ir", "M.ndjson"] {
+            assert!(dir.join(p).exists(), "{p} is opened at the start");
+        }
+        let bytes = |b: &[u8]| Val::Bytes(val::Rc::new(b.to_vec()));
+        // The export is the last name; writes may come out of order.
+        out.write(&Val::Nat(5), &Val::Nat(3), &bytes(b"def")).unwrap();
+        out.write(&Val::Nat(5), &Val::Nat(0), &bytes(b"abc")).unwrap();
+        out.write(&Val::Nat(0), &Val::Nat(0), &bytes(b"olean")).unwrap();
+        assert!(out.write(&Val::Nat(6), &Val::Nat(0), &bytes(b"x")).is_err(), "there is no output 6");
+        out.finish(true).unwrap();
+        assert_eq!(std::fs::read(dir.join("M.ndjson")).unwrap(), b"abcdef");
+        assert_eq!(std::fs::read(dir.join("M.olean")).unwrap(), b"olean");
+        for p in ["M.olean.server", "M.olean.private", "M.ir.sig", "M.ir"] {
+            assert!(!dir.join(p).exists(), "{p} was not written, so it is removed");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_run_that_fails_leaves_no_outputs() {
+        let dir = std::env::temp_dir().join(format!("lean-machine-test-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.ilean").to_string_lossy().into_owned();
+        let (mut out, _) = Outputs::open(&[format!("--ilean={path}")]).unwrap();
+        out.write(&Val::Nat(0), &Val::Nat(0), &Val::Bytes(val::Rc::new(b"{}".to_vec()))).unwrap();
+        out.finish(false).unwrap();
+        assert!(!dir.join("x.ilean").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_olean_name_must_end_in_olean() {
+        assert!(Outputs::open(&["--olean=/nonexistent/x.oleans".to_string()]).is_err());
+    }
 }

@@ -288,3 +288,122 @@ pub fn forbidden(what: &str) -> String {
         Err(e) => format!("{what}: failed, but the program goes on: {e}"),
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    /// The verdict of the filter for a call, as the kernel would compute it: `seccomp_data` is the
+    /// number of the call, the architecture, the address of the instruction, and six arguments.
+    fn verdict(f: &[Filter], arch: u32, call: u32, args: [u64; 6]) -> u32 {
+        let mut data = vec![];
+        data.extend_from_slice(&call.to_le_bytes());
+        data.extend_from_slice(&arch.to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes());
+        for a in args {
+            data.extend_from_slice(&a.to_le_bytes());
+        }
+        let (mut pc, mut acc) = (0usize, 0u32);
+        loop {
+            let i = f.get(pc).expect("the filter runs off its end");
+            pc += 1;
+            let jump = |taken: bool| if taken { i.jt as usize } else { i.jf as usize };
+            match i.code {
+                LD_W_ABS => {
+                    let k = i.k as usize;
+                    acc = u32::from_le_bytes(data[k..k + 4].try_into().unwrap());
+                }
+                JEQ_K => pc += jump(acc == i.k),
+                JGE_K => pc += jump(acc >= i.k),
+                JSET_K => pc += jump(acc & i.k != 0),
+                RET_K => return i.k,
+                c => panic!("unknown instruction {c}"),
+            }
+        }
+    }
+
+    fn call(n: u32, args: [u64; 6]) -> u32 {
+        verdict(&filter(), nr::ARCH, n, args)
+    }
+
+    const OPENAT: u32 = 257;
+    const SOCKET: u32 = 41;
+    const EXECVE: u32 = 59;
+    const CONNECT: u32 = 42;
+    const PTRACE: u32 = 101;
+    const UNLINK: u32 = 87;
+    const PRCTL: u32 = 157;
+
+    #[test]
+    fn allowed_calls_are_allowed() {
+        for &n in ALLOWED {
+            assert_eq!(call(n, [0; 6]), ALLOW, "call {n}");
+        }
+    }
+
+    #[test]
+    fn other_calls_end_the_program() {
+        for n in [OPENAT, SOCKET, EXECVE, CONNECT, PTRACE, UNLINK, PRCTL, 2, 200, 400, 0x3fff_ffff] {
+            assert_eq!(call(n, [0; 6]), KILL, "call {n}");
+        }
+    }
+
+    #[test]
+    fn clone_only_starts_threads() {
+        // As glibc starts a thread, and as `fork` calls it.
+        let thread = 0x3d0f00u64;
+        assert_eq!(call(nr::CLONE, [thread, 1, 2, 3, 4, 5]), ALLOW);
+        assert_eq!(call(nr::CLONE, [17, 0, 0, 0, 0, 0]), KILL);
+        assert_eq!(call(nr::CLONE, [0, 0, 0, 0, 0, 0]), KILL);
+        // Only the low half of the flags is looked at, where CLONE_THREAD is.
+        assert_eq!(call(nr::CLONE, [1 << 40 | 17, 0, 0, 0, 0, 0]), KILL);
+    }
+
+    #[test]
+    fn fstatat_only_as_fstat() {
+        assert_eq!(call(nr::NEWFSTATAT, [3, 0, 0, AT_EMPTY_PATH as u64, 0, 0]), ALLOW);
+        assert_eq!(call(nr::NEWFSTATAT, [3, 0, 0, 0, 0, 0]), KILL);
+        assert_eq!(call(nr::NEWFSTATAT, [3, 0, 0, AT_EMPTY_PATH as u64 | 0x100, 0, 0]), KILL);
+    }
+
+    #[test]
+    fn newer_calls_fail_as_on_an_older_system() {
+        assert_eq!(call(nr::CLONE3, [0; 6]), ERRNO | ENOSYS);
+        assert_eq!(call(nr::STATX, [0; 6]), ERRNO | ENOSYS);
+    }
+
+    #[test]
+    fn other_architectures_and_x32_end_the_program() {
+        let f = filter();
+        // i386, where the numbers mean other calls, and AArch64.
+        assert_eq!(verdict(&f, 0x4000_0003, nr::READ, [0; 6]), KILL);
+        assert_eq!(verdict(&f, 0xc000_00b7, nr::READ, [0; 6]), KILL);
+        assert_eq!(verdict(&f, nr::ARCH, 0x4000_0000 | nr::READ, [0; 6]), KILL);
+    }
+
+    #[test]
+    fn every_jump_lands_in_the_filter() {
+        let f = filter();
+        assert!(f.len() <= u16::MAX as usize && ALLOWED.len() < 256);
+        for (i, ins) in f.iter().enumerate() {
+            if ins.code != RET_K && ins.code != LD_W_ABS {
+                assert!(i + 1 + (ins.jt.max(ins.jf) as usize) < f.len(), "jump at {i}");
+            }
+        }
+        assert_eq!(f.last().map(|i| (i.code, i.k)), Some((RET_K, ALLOW)));
+    }
+
+    #[test]
+    fn modes() {
+        assert_eq!(Mode::parse("off"), Some(Mode::Off));
+        assert_eq!(Mode::parse("best"), Some(Mode::Best));
+        assert_eq!(Mode::parse("require"), Some(Mode::Require));
+        assert_eq!(Mode::parse("on"), None);
+        assert_eq!(Mode::parse(""), None);
+    }
+
+    #[test]
+    fn unknown_self_tests_are_reported() {
+        assert_eq!(forbidden("nothing"), "nothing: no such test");
+    }
+}

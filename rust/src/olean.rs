@@ -352,3 +352,87 @@ pub fn files(groups: &[Vec<(String, String)>], ids: &mut u64, threads: usize) ->
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The start of a compiled file: its kind, its version, where its objects start in memory and
+    /// how many bytes they take, and where its root is.
+    fn header(version: u8, base: u64, objects: u64) -> Vec<u8> {
+        let mut b = vec![0; START];
+        b[..5].copy_from_slice(b"olean");
+        b[5] = version;
+        b[80..88].copy_from_slice(&base.to_le_bytes());
+        b[88..96].copy_from_slice(&objects.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn headers() {
+        let h = header(4, 0x1000, 50);
+        assert_eq!(bounds(&h, 200), Ok((0x1000, 146)));
+        assert_eq!(bounds(&h, 146), Ok((0x1000, 146)));
+        assert_eq!(bounds(&h, 145), Err("the file is too short".into()));
+        assert_eq!(bounds(&h[..START - 1], 200), Err("not a compiled Lean file".into()));
+        let mut other = h.clone();
+        other[..5].copy_from_slice(b"oleon");
+        assert_eq!(bounds(&other, 200), Err("not a compiled Lean file".into()));
+        assert_eq!(bounds(&header(3, 0, 0), 200), Err("unsupported file version 3".into()));
+        // A length that overflows.
+        assert!(bounds(&header(4, 0, u64::MAX), usize::MAX).is_err());
+    }
+
+    /// An object: its header word, then the word after it.
+    fn object(tag: u64, other: u64, length: u64, n: u64) -> Vec<u8> {
+        let mut b = (tag << 56 | other << 48 | length << 32).to_le_bytes().to_vec();
+        b.extend_from_slice(&n.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn constructors() {
+        // Two fields and 8 bytes of scalars: 8 + 16 + 8.
+        let s = shape(&object(3, 2, 32, 0), 0, 32).unwrap();
+        assert_eq!((s.tag, s.other, s.length), (3, 2, 32));
+        assert!(shape(&object(3, 2, 16, 0), 0, 100).is_err(), "shorter than its fields");
+        assert!(shape(&object(3, 2, 32, 0), 0, 31).is_err(), "longer than the file");
+        assert!(shape(&object(CTOR as u64, 0, 8, 0), 0, 8).is_ok());
+    }
+
+    #[test]
+    fn arrays_strings_and_numbers() {
+        // An array of 3 objects, a byte array of 5, a string of 6 bytes, a number of 2 digits.
+        assert_eq!(shape(&object(246, 0, 0, 3), 0, 100).unwrap().length, 48);
+        assert_eq!(shape(&object(248, 1, 0, 5), 0, 100).unwrap().length, 29);
+        assert_eq!(shape(&object(249, 0, 0, 6), 0, 100).unwrap().length, 38);
+        assert_eq!(shape(&object(250, 0, 0, 2 << 32), 0, 100).unwrap().length, 40);
+        // A negative one has a negative count of digits.
+        assert_eq!(shape(&object(250, 0, 0, (-2i32 as u32 as u64) << 32), 0, 100).unwrap().length, 40);
+        assert!(shape(&object(246, 0, 0, 3), 0, 47).is_err());
+        assert!(shape(&object(246, 0, 0, u64::MAX), 0, usize::MAX).is_err(), "a count that overflows");
+    }
+
+    #[test]
+    fn what_is_not_plain_data_is_refused() {
+        assert!(shape(&object(248, 8, 0, 1), 0, 100).is_err(), "floating-point arrays");
+        for tag in [244, 245, 247, 251, 252, 253, 254, 255] {
+            let e = shape(&object(tag, 0, 0, 0), 0, 100).err().unwrap();
+            assert!(e.contains("not plain data"), "{tag}: {e}");
+        }
+    }
+
+    #[test]
+    fn files_that_are_not_there_or_not_compiled() {
+        let mut ids = 0;
+        let missing = vec![vec![("/nonexistent/X.olean".to_string(), "lib/X.olean".to_string())]];
+        let e = files(&missing, &mut ids, 1).err().unwrap();
+        assert!(e.starts_with("/nonexistent/X.olean: "), "{e}");
+        let path = std::env::temp_dir().join(format!("lean-machine-test-{}.olean", std::process::id()));
+        std::fs::write(&path, b"#!/bin/sh\nnot a compiled file, but long enough to have a header at all, which is 104 bytes or more\n").unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let e = files(&[vec![(p.clone(), "lib/X.olean".to_string())]], &mut ids, 1).err().unwrap();
+        assert!(e.contains("not a compiled Lean file"), "{e}");
+        std::fs::remove_file(&path).unwrap();
+    }
+}

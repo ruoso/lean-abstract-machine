@@ -602,3 +602,70 @@ impl<'a> Reader<'a> {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A natural number as the image writes it: 7 bits a byte, lowest first, with the top bit set
+    /// on all but the last byte.
+    fn enc(mut digits: Vec<u64>) -> Vec<u8> {
+        let mut out = vec![];
+        loop {
+            let low = (digits.first().copied().unwrap_or(0) & 127) as u8;
+            digits = crate::big::shr(&digits, 7);
+            if digits.is_empty() {
+                out.push(low);
+                return out;
+            }
+            out.push(low | 128);
+        }
+    }
+
+    fn nat(b: &[u8]) -> Read<Vec<u64>> {
+        let v = Reader::new(b).nat()?;
+        let mut small = [0];
+        Ok(v.nat_digits(&mut small).map_err(|e| format!("{e:?}"))?.to_vec())
+    }
+
+    #[test]
+    fn numbers_round_trip() {
+        for digits in [vec![], vec![1], vec![127], vec![128], vec![300], vec![u64::MAX], vec![0, 1], vec![5, u64::MAX, 7]] {
+            assert_eq!(nat(&enc(digits.clone())), Ok(digits.clone()), "{digits:?}");
+        }
+        for n in [0u64, 1, 127, 128, 16383, 16384, 1 << 40, u64::MAX] {
+            assert_eq!(Reader::new(&enc(vec![n])).u64(), Ok(n));
+        }
+    }
+
+    #[test]
+    fn a_number_too_large_for_u64_is_refused() {
+        assert!(Reader::new(&enc(vec![0, 1])).u64().is_err());
+    }
+
+    #[test]
+    fn truncated_input_is_refused() {
+        assert!(Reader::new(&[]).byte().is_err());
+        assert!(Reader::new(&[0x80]).nat().is_err());
+        assert!(Reader::new(&[0xff, 0xff]).u64().is_err());
+        // A string of 5 bytes, of which there are 3.
+        assert!(Reader::new(&[5, b'a', b'b', b'c']).str().is_err());
+        // A length that does not fit.
+        assert!(Reader::new(&enc(vec![u64::MAX])).str().is_err());
+    }
+
+    #[test]
+    fn strings() {
+        let mut r = Reader::new(&[2, b'h', b'i', 0, 3, 0xe2, 0x82, 0xac]);
+        assert_eq!(r.str(), Ok("hi"));
+        assert_eq!(r.str(), Ok(""));
+        assert_eq!(r.str(), Ok("€"));
+        assert!(r.byte().is_err(), "all is read");
+        assert!(Reader::new(&[2, 0xc3, 0x28]).str().is_err(), "not UTF-8");
+    }
+
+    #[test]
+    fn an_empty_image_is_refused() {
+        assert!(Reader::new(&[]).image().is_err());
+    }
+}

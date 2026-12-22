@@ -105,7 +105,8 @@ The last two tables, and the times for Mathlib, are from before the Rust impleme
 
 ```
 lake build       # also checks the proofs and runs the quick tests
-tests/run.sh     # compiles files on the machine and compares; several minutes, up to 9 GB of memory
+(cd rust && cargo test --workspace)   # the Rust code's unit tests; seconds
+tests/run.sh     # the unit tests, then compiles files on the machine and compares; several minutes, up to 9 GB of memory
 tests/compiler.sh  # translates the whole compiler to Rust and compiles files with it; 15 minutes, 13 GB of memory, 15 GB of disk
 ```
 

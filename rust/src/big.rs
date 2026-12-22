@@ -204,3 +204,110 @@ pub fn bitwise(a: &[u64], b: &[u64], f: impl Fn(u64, u64) -> u64) -> Big {
     let at = |x: &[u64], i: usize| x.get(i).copied().unwrap_or(0);
     norm((0..a.len().max(b.len())).map(|i| f(at(a, i), at(b, i))).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Numbers that come out the same in every run.
+    struct Gen(u64);
+    impl Gen {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        /// A number of up to `n` digits, often with digits that are all zeros or all ones.
+        fn big(&mut self, n: usize) -> Big {
+            let len = (self.next() % (n as u64 + 1)) as usize;
+            norm((0..len).map(|_| match self.next() % 4 { 0 => 0, 1 => u64::MAX, _ => self.next() }).collect())
+        }
+    }
+
+    fn of(x: u128) -> Big {
+        norm(vec![x as u64, (x >> 64) as u64])
+    }
+    fn to(a: &[u64]) -> u128 {
+        assert!(a.len() <= 2);
+        a.iter().rev().fold(0u128, |x, d| x << 64 | *d as u128)
+    }
+    fn is_norm(a: &[u64]) -> bool {
+        a.last() != Some(&0)
+    }
+
+    #[test]
+    fn small_numbers_agree_with_u128() {
+        let mut g = Gen(0x9e3779b97f4a7c15);
+        for _ in 0..20000 {
+            let (x, y) = (g.next() as u128, g.next() as u128 >> (g.next() % 64));
+            let (a, b) = (of(x), of(y));
+            assert_eq!(to(&add(&a, &b)), x + y);
+            assert_eq!(to(&mul(&a, &b)), x * y);
+            assert_eq!(cmp(&a, &b), x.cmp(&y));
+            if x >= y {
+                assert_eq!(to(&sub(&a, &b)), x - y);
+            }
+            let wide = x << 64 | g.next() as u128;
+            if y > 0 {
+                let (q, r) = divrem(&of(wide), &b);
+                assert_eq!((to(&q), to(&r)), (wide / y, wide % y), "{wide} / {y}");
+            }
+            let n = (g.next() % 63) as usize;
+            assert_eq!(to(&shl(&a, n)), x << n);
+            assert_eq!(to(&shr(&of(wide), n)), wide >> n);
+            assert_eq!(to(&bitwise(&a, &b, |p, q| p & q)), x & y);
+            assert_eq!(to(&bitwise(&a, &b, |p, q| p ^ q)), x ^ y);
+            assert_eq!(bits(&a), 128 - x.leading_zeros() as usize);
+        }
+    }
+
+    #[test]
+    fn large_numbers_satisfy_the_identities() {
+        let mut g = Gen(12345);
+        for _ in 0..2000 {
+            let (a, b, c) = (g.big(9), g.big(9), g.big(4));
+            let s = add(&a, &b);
+            assert!(is_norm(&s));
+            assert_eq!(sub(&s, &b), a);
+            assert_eq!(mul(&a, &b), mul(&b, &a));
+            assert_eq!(mul(&add(&a, &b), &c), add(&mul(&a, &c), &mul(&b, &c)));
+            if !b.is_empty() {
+                let (q, r) = divrem(&a, &b);
+                assert!(is_norm(&q) && is_norm(&r));
+                assert_eq!(cmp(&r, &b), Ordering::Less);
+                assert_eq!(add(&mul(&q, &b), &r), a);
+            }
+            let n = (g.next() % 300) as usize;
+            assert_eq!(shr(&shl(&a, n), n), a);
+            assert_eq!(shl(&a, n), mul(&a, &pow(&[2], n as u64)));
+            let g1 = gcd(&a, &b);
+            if !g1.is_empty() {
+                assert!(divrem(&a, &g1).1.is_empty() && divrem(&b, &g1).1.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn powers() {
+        assert_eq!(pow(&[3], 0), vec![1]);
+        assert_eq!(to(&pow(&[3], 80)), 3u128.pow(80));
+        assert_eq!(pow(&[], 5), Vec::<u64>::new());
+        let mut g = Gen(777);
+        for _ in 0..200 {
+            let (a, m) = (g.big(3), g.big(2));
+            let n = g.next() % 50;
+            let naive = if m.is_empty() { pow(&a, n) } else { divrem(&pow(&a, n), &m).1 };
+            assert_eq!(pow_mod(&a, &of(n as u128), &m), naive);
+        }
+    }
+
+    #[test]
+    fn zero_has_no_digits() {
+        assert_eq!(norm(vec![0, 0, 0]), Vec::<u64>::new());
+        assert_eq!(sub(&[5], &[5]), Vec::<u64>::new());
+        assert_eq!(mul(&[7, 7], &[]), Vec::<u64>::new());
+        assert_eq!(bits(&[]), 0);
+        assert_eq!(gcd(&[], &[12]), vec![12]);
+    }
+}

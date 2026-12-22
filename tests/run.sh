@@ -6,6 +6,11 @@ set -u
 cd "$(dirname "$0")/.."
 lake build lean-machine-dev lean-machine-check LeanMachine LeanMachine.Bench || exit 1
 (cd rust && cargo build --release -j "$(nproc)") || exit 1
+# The unit tests of the Rust code, with the runtime as the interpreter has it and as compiled
+# programs have it.
+(cd rust && cargo test --release -q -j "$(nproc)" --workspace && cargo test --release -q -j "$(nproc)" --lib --features threads) \
+  > "${TMPDIR:-/tmp}/lean-machine-cargo-test.$$" 2>&1 || { cat "${TMPDIR:-/tmp}/lean-machine-cargo-test.$$"; exit 1; }
+grep -hE 'test result: ok\. [1-9]' "${TMPDIR:-/tmp}/lean-machine-cargo-test.$$" | sed 's/^/ok: rust: /'; rm -f "${TMPDIR:-/tmp}/lean-machine-cargo-test.$$"
 exe=.lake/build/bin/lean-machine-dev
 check=.lake/build/bin/lean-machine-check
 rust=rust/target/release/lean-machine-interp

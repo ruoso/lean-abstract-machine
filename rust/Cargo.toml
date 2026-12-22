@@ -7,6 +7,11 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+# The sandbox is a package of its own, for its unsafe code. With it here, `cargo test --workspace`
+# tests both.
+[workspace]
+members = ["sandbox"]
+
 [[bin]]
 name = "lean-machine-interp"
 path = "src/main.rs"
