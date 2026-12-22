@@ -101,7 +101,8 @@ thread runs at a time, its holder waits for something else, and taking it again 
 def mutexNew : BaseIO (IO.Ref Bool) := IO.mkRef false
 unsafe def mutexLock (m : @& IO.Ref Bool) : BaseIO Unit := do
   if ← m.take then panic! "not a lock"
-def mutexUnlock (m : @& IO.Ref Bool) : BaseIO Unit := m.set false
+/-- Puts the value back. `set` would not do: it swaps, and a swap waits for the value to be there. -/
+unsafe def mutexUnlock (m : @& IO.Ref Bool) : BaseIO Unit := ST.Prim.Ref.put m false
 
 unsafe def getOrBlock {α : Type} [Nonempty α] (o : Option α) : α :=
   match o with

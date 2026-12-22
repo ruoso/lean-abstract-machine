@@ -17,3 +17,13 @@ run_cmd do
 
 -- A message, which Lake shows the same as for Lean.
 #check Nat
+
+-- Mathlib's header linter caches what it finds under a lock.
+/-- info: 2 -/
+#guard_msgs in
+run_cmd do
+  let n ← show IO Nat from do
+    let m ← Std.Mutex.new 0
+    for _ in [0, 1] do m.atomically (modify (· + 1))
+    m.atomically get
+  logInfo m!"{n}"
