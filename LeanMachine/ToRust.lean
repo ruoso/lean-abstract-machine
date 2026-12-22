@@ -1148,7 +1148,7 @@ def signatures (prog : Program) (names : Array Name) (decl? : Name → Option Le
 def header : String := "// Written by LeanMachine/ToRust.lean.
 #![forbid(unsafe_code)]
 #![allow(unused, unreachable_code, non_snake_case)]
-use lean_machine::rt::*;
+use lean_machine_runtime::rt::*;
 use std::mem::take;
 
 "
@@ -1381,16 +1381,25 @@ def Plan.path (p : Plan) : Nat := Id.run do
     ends := ends.set! k (p.sizes[k]! + p.uses[k]!.foldl (fun m u => max m ends[u]!) 0)
   return ends.foldl max 0
 
+/-- `target` as a path relative to `base`. Both are absolute, without links. -/
+def relative (base target : System.FilePath) : System.FilePath :=
+  let (a, b) := (base.components, target.components)
+  let common := ((a.zip b).takeWhile fun (x, y) => x == y).length
+  System.mkFilePath (List.replicate (a.length - common) ".." ++ b.drop common)
+
 /-- Writes a program as a Cargo package, with one more package for each crate of the plan. Returns how
-many of those are not as they were. `runtime` is the path of the runtime's package. Closures of the functions in `table` are part of the input. -/
+many of those are not as they were. `runtime` is the path of the runtime's package, without links: the
+manifests name it relative to `dir`, so that the two can be moved together. Closures of the functions in `table` are part of the input. -/
 def writeCrates (dir : System.FilePath) (runtime : String) (prog : Program) (names : Array Name)
     (decl? : Name → Option Lean.IR.Decl) (small : Name → Option Types.Small) (start : FnId) (table : Array FnId)
     (p : Plan) (ids : Array Nat) : IO Nat := do
   let sigs := signatures prog names decl? small
   let closures := prog.foldl (fun s f => closed f.body s) (.ofArray (table.push start))
+  IO.FS.createDirAll dir
+  let runtime := relative (← IO.FS.realPath dir) runtime
   let manifest (name : String) (uses : Array Nat) (up : String) : String :=
     s!"[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n" ++
-    s!"lean-machine = \{ path = \"{runtime}\", features = [\"threads\"] }\n" ++
+    s!"lean-machine-runtime = \{ path = \"{up}{runtime}\", features = [\"threads\"] }\n" ++
     String.join (uses.toList.map fun k => s!"c{k} = \{ path = \"{up}c{k}\" }\n")
   IO.eprintln s!"{(sigs.filter (·.ret matches .out _)).size} functions return constructors as Rust values, {(sigs.filter (·.ret == .ref)).size} references"
   let changed ← IO.mkRef 0
@@ -1402,7 +1411,9 @@ def writeCrates (dir : System.FilePath) (runtime : String) (prog : Program) (nam
     if a || b then changed.modify (· + 1)
   let all := Array.range p.crates.size
   IO.FS.createDirAll (dir / "src")
-  let _ ← write (dir / "Cargo.toml") <| manifest "program" all "" ++
+  -- A workspace of its own: Cargo would otherwise build the runtime once for all the packages of a
+  -- workspace, with the features of all, and the interpreter in it cannot have `threads`.
+  let _ ← write (dir / "Cargo.toml") <| manifest "lean-machine-compiler" all "" ++
     "[workspace]\n[profile.release]\npanic = \"abort\"\n" ++
     -- After a change, the crates that depend on it are built again: this keeps what they compiled.
     -- A full build also takes less time, and the program is as fast.

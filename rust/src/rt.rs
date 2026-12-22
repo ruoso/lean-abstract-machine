@@ -184,7 +184,7 @@ pub struct Rt {
     held: (u32, u32, [Val; OUT]),
 }
 
-const USAGE: &str = "usage: PROGRAM [--threads=N] [--args=IMAGE] [--olean=PATH] [--ilean=PATH] [--c=PATH] [--export=PATH] [--ask] [--sandbox=MODE] [FILE [MODULE]]";
+const USAGE: &str = "usage: lean-machine-compiler [--threads=N] [--args=IMAGE] [--olean=PATH] [--ilean=PATH] [--c=PATH] [--export=PATH] [--ask] [--sandbox=MODE] [FILE [MODULE]]";
 
 /// Run a program, starting with `start`. The image on the command line has no code, only arguments.
 pub fn main_(parts: &'static [&'static Part], start: Entry) -> ! {

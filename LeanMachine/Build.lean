@@ -4,7 +4,7 @@ import Lean.Util.Path
 /-!
 # Building a project
 
-`leanmachine build DIR MODULE... --out=OUT` compiles the given modules from their sources in
+`lean-machine-dev build DIR MODULE... --out=OUT` compiles the given modules from their sources in
 `DIR`, and so the imports of theirs that are there too, each after those it imports. Modules
 whose source isn't in `DIR` must have been compiled already, and are found as Lean finds them.
 
@@ -15,7 +15,7 @@ which is given the files of its imports and the files to write its module to.
 For a module `A.B` it writes, in `OUT`:
 
 * `A/B.olean`, and the other files that Lean writes with it;
-* `A/B.out`: the messages and the export for proof checkers, which `leanmachine check` reads;
+* `A/B.out`: the messages and the export for proof checkers, which `lean-machine-check` reads;
 * `A/B.err`: what the program reported about its run.
 
 The modules that it writes are imported from `OUT` by those after them, before any other

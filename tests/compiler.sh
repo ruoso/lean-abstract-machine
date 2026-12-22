@@ -7,12 +7,13 @@
 # BUILD_JOBS sets how many crates to build at a time, and JOBS how many files to compile.
 set -u
 cd "$(dirname "$0")/.."
-lake build leanmachine LeanMachine || exit 1
+lake build lean-machine-dev lean-machine-host lean-machine-check LeanMachine || exit 1
 (cd rust && cargo build --release -j "${BUILD_JOBS:-$(nproc)}") || exit 1
-exe=.lake/build/bin/leanmachine
-rust=rust/target/release/lean-machine
+exe=.lake/build/bin/lean-machine-dev
+check=.lake/build/bin/lean-machine-check
+rust=rust/target/release/lean-machine-interp
 dir=$PWD/rust/target/compiler
-compiled=$dir/target/release/program
+compiled=$dir/target/release/lean-machine-compiler
 prelude="$(lake env lean --print-prefix)/src/lean/Init/Prelude.lean"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
@@ -88,7 +89,7 @@ project() { # NAME OPTIONS...
     cmp "$out/$name.lean/Proj/$m.out" "$out/$name/Proj/$m.out" || { bad "$name: $m differs from Lean"; return 1; }
     found=$(python3 -I tests/oleans.py "$out/$name.lean/Proj/$m.olean" "$out/$name/Proj/$m.olean") ||
       { bad "$name: $m's compiled module differs: $found"; return 1; }
-    LEAN_PATH="$out/$name" "$exe" check "$out/$name/Proj/$m.out" ${imports//,/ } > "$out/$name.check" 2>&1 ||
+    LEAN_PATH="$out/$name" "$check" "$out/$name/Proj/$m.out" ${imports//,/ } > "$out/$name.check" 2>&1 ||
       { bad "$name: $m rejected"; cat "$out/$name.check"; return 1; }
   done
   ok "$name: 4 modules, the same as Lean, $(grep -oE '^ok: Proj.Top, [0-9]+ ms' "$out/$name.log" | cut -d' ' -f3-) for the last"
@@ -131,7 +132,7 @@ if [ -e "$out/UsesLean.compiled" ]; then
   lean compile tests/UsesLean.lean UsesLean --native --olean="$out/UsesLean.native.olean" > "$out/UsesLean.native" 2> /dev/null
   if cmp "$out/UsesLean.native" "$out/UsesLean.compiled" &&
     found=$(python3 -I tests/oleans.py "$out/UsesLean.native.olean" "$out/UsesLean.compiled.olean") &&
-    "$exe" check "$out/UsesLean.compiled" Lean > "$out/UsesLean.check" 2>&1; then
+    "$check" "$out/UsesLean.compiled" Lean > "$out/UsesLean.check" 2>&1; then
     echo "ok: UsesLean: the same as Lean, $found; $(cat "$out/UsesLean.check")"
   else echo "FAILED: UsesLean: not the same as Lean"; cat "$out/UsesLean.check"; echo UsesLean >> "$out/failures"; fi
 fi
@@ -181,7 +182,7 @@ assert [r["path"] for r in escape] == ["../secret.txt", "Proj/data/link.txt"] an
 END
   for m in Base:Init Left:Proj.Base Right:Proj.Base Top:Proj.Left,Proj.Right Options:Proj.Base InitOption:Lean Reads:Init Escape:Init; do
     f="$d/machine/.lake/build/lib/lean/Proj/${m%%:*}.ndjson"; m=${m#*:}
-    LEAN_PATH="$d/machine/.lake/build/lib/lean" "$exe" check "$f" ${m//,/ } > "$d/check" 2>&1 ||
+    LEAN_PATH="$d/machine/.lake/build/lib/lean" "$check" "$f" ${m//,/ } > "$d/check" 2>&1 ||
       { bad "${f##*/} rejected"; cat "$d/check"; return 1; }
   done
   echo "ok: lake: 8 modules, the same $n files as Lean, exports accepted, files read only in the project"

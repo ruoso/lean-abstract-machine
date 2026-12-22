@@ -37,7 +37,7 @@ one() { # EXPORT: the source is where the package keeps it, next to `.lake`
   # Every module imports `Init` unless it says `prelude`.
   grep -qE '^prelude[ \t]*(--.*)?$' "$src" || imports="Init $imports"
   local log=$out/${key//\//.}
-  if LEAN_PATH="$libs" "$here/.lake/build/bin/leanmachine" check "$f" $imports > "$log.ok" 2>&1; then :
+  if LEAN_PATH="$libs" "$here/.lake/build/bin/lean-machine-check" "$f" $imports > "$log.ok" 2>&1; then :
   elif tail -1 "$log.ok" | grep -q 'nothing to check'; then mv "$log.ok" "$log.empty"
   else mv "$log.ok" "$log.bad"; fi
 }

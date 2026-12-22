@@ -10,7 +10,18 @@ name = "LeanMachine"
 name = "Lean4Lean"
 globs = ["Lean4Lean.+"]
 
+# For developers: the machine in Lean, and what makes the programs for the others (see Main.lean).
 [[lean_exe]]
-name = "leanmachine"
+name = "lean-machine-dev"
 root = "Main"
 supportInterpreter = true
+
+# What Lake runs in place of `lean`, with the compiler translated to Rust (see HostMain.lean).
+[[lean_exe]]
+name = "lean-machine-host"
+root = "HostMain"
+
+# Lean's kernel, on an export for proof checkers (see CheckMain.lean).
+[[lean_exe]]
+name = "lean-machine-check"
+root = "CheckMain"

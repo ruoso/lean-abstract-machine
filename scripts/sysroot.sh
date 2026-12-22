@@ -2,7 +2,7 @@
 # Usage: scripts/sysroot.sh DIR [--threads=N] [--jobs=N] [--read=DIR]... [--sandbox=MODE]
 #
 # Makes DIR a Lean toolchain like the one that `lean` is from, but whose `lean` compiles each file
-# with the abstract machine: with `leanmachine lean`, and the compiler translated to Rust in
+# with the abstract machine: with `lean-machine-host`, and the compiler translated to Rust in
 # rust/target/compiler. Then
 #
 #     LEAN_SYSROOT=DIR LAKE_OVERRIDE_LEAN=true lake build
@@ -65,6 +65,6 @@ done
 END
 fi
 cat >> "$out/bin/lean" <<END
-exec "$here/.lake/build/bin/leanmachine" lean --compiler="$here/rust/target/compiler" $threads$reads$sandbox "\$@"
+exec "$here/.lake/build/bin/lean-machine-host" --compiler="$here/rust/target/compiler" $threads$reads$sandbox "\$@"
 END
 chmod +x "$out/bin/lean"

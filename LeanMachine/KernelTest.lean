@@ -5,7 +5,7 @@ import LeanMachine.Kernel
 # The machine's kernel and Lean's own
 
 Gives copies of the declarations of some modules to both, and compares what they say and what they
-add. Can also make the declarations wrong first. Run it with `leanmachine kernel`. Also makes the
+add. Can also make the declarations wrong first. Run it with `lean-machine-dev kernel`. Also makes the
 definition of `casesOn` again for all of Lean's inductive types.
 -/
 

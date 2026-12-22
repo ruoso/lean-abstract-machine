@@ -1,20 +1,20 @@
 //! A second implementation of the abstract machine, to run the same programs faster.
 //!
-//! The program is an image, which `leanmachine --image=PATH` writes. It can print, and write the
+//! The program is an image, which `lean-machine-dev --image=PATH` writes. It can print, and write the
 //! files that `--olean=PATH` and the like open for it. It has no other contact with the outside, except that the
 //! files it imports are read when it first uses what is in them.
 
 #![forbid(unsafe_code)]
 
-use lean_machine::image::{self, Reader};
-use lean_machine::run::{Cell, Machine, Stop};
-use lean_machine::val::{Rc, Trap, Val};
-use lean_machine::{arguments, fail, olean, input, prim, with_stack, Outputs};
+use lean_machine_runtime::image::{self, Reader};
+use lean_machine_runtime::run::{Cell, Machine, Stop};
+use lean_machine_runtime::val::{Rc, Trap, Val};
+use lean_machine_runtime::{arguments, fail, olean, input, prim, with_stack, Outputs};
 use std::time::Instant;
 
-const USAGE: &str = "usage: lean-machine IMAGE [FILE [MODULE]] [--olean=PATH] [--ilean=PATH] [--c=PATH] [--export=PATH] [--ask] [--sandbox=MODE] [--trace] [--at=N]
-       lean-machine --prims PATH
-       lean-machine --sandbox=MODE --sandbox-test=open|socket|exec|fork";
+const USAGE: &str = "usage: lean-machine-interp IMAGE [FILE [MODULE]] [--olean=PATH] [--ilean=PATH] [--c=PATH] [--export=PATH] [--ask] [--sandbox=MODE] [--trace] [--at=N]
+       lean-machine-interp --prims PATH
+       lean-machine-interp --sandbox=MODE --sandbox-test=open|socket|exec|fork";
 
 fn main() {
     with_stack(None, || {
@@ -32,7 +32,7 @@ fn command(args: &[String]) -> Result<i32, String> {
     }
     // The sandbox must end the program when it tries this.
     if let Some(call) = args.iter().find_map(|a| a.strip_prefix("--sandbox-test=")) {
-        lean_machine::lock();
+        lean_machine_runtime::lock();
         println!("{}", sandbox::forbidden(call));
         return Ok(1);
     }
@@ -41,7 +41,7 @@ fn command(args: &[String]) -> Result<i32, String> {
     for a in args {
         if let Some(n) = a.strip_prefix("--at=") {
             stops.push(n.parse::<u64>().map_err(|e| format!("{a}: {e}"))?);
-        } else if a.starts_with("--") && a != "--trace" && !Outputs::is_option(a) && !lean_machine::ask_option(a) && lean_machine::sandbox_option(a).transpose()?.is_none() {
+        } else if a.starts_with("--") && a != "--trace" && !Outputs::is_option(a) && !lean_machine_runtime::ask_option(a) && lean_machine_runtime::sandbox_option(a).transpose()?.is_none() {
             return Err(USAGE.into());
         }
     }
@@ -59,7 +59,7 @@ fn command(args: &[String]) -> Result<i32, String> {
     let (files, outputs) = Outputs::open(args)?;
     let (args, ids) = arguments(&image, input, None, 1, &outputs)?;
     eprintln!("files opened in {} ms", t.elapsed().as_millis());
-    lean_machine::lock();
+    lean_machine_runtime::lock();
 
     let t = Instant::now();
     let mut m = Machine::new(&prog, ids);

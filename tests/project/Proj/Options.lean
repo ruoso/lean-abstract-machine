@@ -1,7 +1,7 @@
 import Proj.Base
 
 /-! Lake gives the options in the lakefile, where `autoImplicit` is off. Not imported by `Top`, so
-`leanmachine build`, which gives no options, does not compile it. -/
+`lean-machine-dev build`, which gives no options, does not compile it. -/
 
 /--
 error: Unknown identifier `α`

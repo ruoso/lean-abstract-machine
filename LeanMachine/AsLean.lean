@@ -6,12 +6,12 @@ import Lean.Elab.ParseImportsFast
 /-!
 # The machine in place of `lean`, for Lake
 
-`leanmachine lean ARGS...` takes the arguments that Lake gives `lean` to compile a module, and
+`lean-machine-host ARGS...` takes the arguments that Lake gives `lean` to compile a module, and
 compiles it with the compiler translated to Rust instead. It writes the same files, and also the
 export for proof checkers, next to the compiled module, in a file that ends in `.ndjson`. It runs on
 the host, and reads only what Lake says that the module imports, which it gives to the program.
 
-The compiler translated to Rust is in the directory of its Rust package, where `leanmachine
+The compiler translated to Rust is in the directory of its Rust package, where `lean-machine-dev
 compile` also wrote `functions`, the table of what a file can call, which `Functions` describes.
 `scripts/sysroot.sh` makes a toolchain whose `lean` is this.
 -/
@@ -55,7 +55,7 @@ structure Request where
   /-- For the program. -/
   threads? : Option Nat := none
 
-/-- The arguments that Lake passes to `lean`, and those of `leanmachine lean` itself. Others are
+/-- The arguments that Lake passes to `lean`, and those of `lean-machine-host` itself. Others are
 rejected rather than ignored, since they might change the result. -/
 def Request.parse (args : List String) : Except String Request := do
   let mut file? := none

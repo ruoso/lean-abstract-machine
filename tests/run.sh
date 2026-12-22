@@ -4,10 +4,11 @@
 # Takes a few minutes. Up to three runs at a time, of up to 3 GB of memory each.
 set -u
 cd "$(dirname "$0")/.."
-lake build leanmachine LeanMachine LeanMachine.Bench || exit 1
+lake build lean-machine-dev lean-machine-check LeanMachine LeanMachine.Bench || exit 1
 (cd rust && cargo build --release -j "$(nproc)") || exit 1
-exe=.lake/build/bin/leanmachine
-rust=rust/target/release/lean-machine
+exe=.lake/build/bin/lean-machine-dev
+check=.lake/build/bin/lean-machine-check
+rust=rust/target/release/lean-machine-interp
 prelude="$(lake env lean --print-prefix)/src/lean/Init/Prelude.lean"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
@@ -65,7 +66,7 @@ name = "gen"
 version = "0.1.0"
 edition = "2021"
 [dependencies]
-lean-machine = { path = "$PWD/rust", features = ["threads"] }
+lean-machine-runtime = { path = "$PWD/rust", features = ["threads"] }
 [profile.release]
 panic = "abort"
 T
@@ -120,7 +121,7 @@ compare() { # NAME FILE MODULE [IMPORTS...]
   local found; found=$(python3 -I tests/oleans.py "$out/$1.native.olean" "$out/$1.machine.olean") ||
     { bad "$1: the compiled module differs: $found"; return 1; }
   ok "$1: the same compiled module as Lean, $found"
-  "$exe" check "$out/$1.machine" "${@:4}" > "$out/$1.check" 2>&1 || { bad "$1: rejected"; cat "$out/$1.check"; return 1; }
+  "$check" "$out/$1.machine" "${@:4}" > "$out/$1.check" 2>&1 || { bad "$1: rejected"; cat "$out/$1.check"; return 1; }
   ok "$1: $(cat "$out/$1.check")"
   same "$1" compile "$2" "$3"
 }
@@ -166,7 +167,7 @@ chain() {
   LEAN_PATH="$c" "$exe" compile tests/UsesLib.lean UsesLib --native > "$out/chain.stock" 2>&1
   cmp "$out/chain.native" "$out/chain.stock" || { bad "chain: Lean does not take the machine's Lib"; return 1; }
   ok "chain: Lean takes the machine's Lib"
-  LEAN_PATH="$c" "$exe" check "$out/chain.machine" Init Lib > "$out/chain.check" 2>&1 ||
+  LEAN_PATH="$c" "$check" "$out/chain.machine" Init Lib > "$out/chain.check" 2>&1 ||
     { bad "chain: rejected"; cat "$out/chain.check"; return 1; }
   ok "chain: $(cat "$out/chain.check")"
   LEAN_PATH="$c" same chain compile tests/UsesLib.lean UsesLib
@@ -185,7 +186,7 @@ project() { # NAME OPTIONS...
     cmp "$out/$name.lean/Proj/$m.out" "$out/$name/Proj/$m.out" || { bad "$name: $m differs from Lean"; return 1; }
     found=$(python3 -I tests/oleans.py "$out/$name.lean/Proj/$m.olean" "$out/$name/Proj/$m.olean") ||
       { bad "$name: $m's compiled module differs: $found"; return 1; }
-    LEAN_PATH="$out/$name" "$exe" check "$out/$name/Proj/$m.out" ${imports//,/ } > "$out/$name.check" 2>&1 ||
+    LEAN_PATH="$out/$name" "$check" "$out/$name/Proj/$m.out" ${imports//,/ } > "$out/$name.check" 2>&1 ||
       { bad "$name: $m rejected"; cat "$out/$name.check"; return 1; }
   done
   ok "$name: 4 modules, the same as Lean, $(grep -oE '^ok: Proj.Top, [0-9]+ ms' "$out/$name.log" | cut -d' ' -f3-) for the last"
@@ -334,7 +335,7 @@ last["thm"]["value"] = first["thm"]["value"]
 lines[thms[-1]] = json.dumps(last)
 print("\n".join(lines))
 P
-  if "$exe" check "$out/forged" > "$out/forged.out" 2>&1; then bad "forged: accepted"
+  if "$check" "$out/forged" > "$out/forged.out" 2>&1; then bad "forged: accepted"
   elif grep -q 'rejected by the kernel' "$out/forged.out"; then ok "forged: $(head -1 "$out/forged.out")"
   else bad "forged: rejected for another reason"; cat "$out/forged.out"; fi
 fi

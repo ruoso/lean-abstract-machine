@@ -1,8 +1,15 @@
+# The runtime of the machine in Rust, which the compiler translated to Rust uses with the feature
+# `threads`, and without it the interpreter, `lean-machine-interp`. The two must be built in
+# different workspaces: in one, Cargo would build this package once, with the features of both.
 [package]
-name = "lean-machine"
+name = "lean-machine-runtime"
 version = "0.1.0"
 edition = "2021"
 publish = false
+
+[[bin]]
+name = "lean-machine-interp"
+path = "src/main.rs"
 
 [dependencies]
 sandbox = { package = "lean-machine-sandbox", path = "sandbox" }

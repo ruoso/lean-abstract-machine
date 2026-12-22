@@ -11,9 +11,12 @@ import LeanMachine.AsLean
 /-!
 # The runner
 
-`leanmachine MAIN [FILE [MODULE]]` builds a program from Lean's own code and the module
+`lean-machine-dev MAIN [FILE [MODULE]]`, the tool for developers, builds a program from Lean's own code and the module
 `LeanMachine.Compile`, and runs `LeanMachine.Compile.MAIN` on the contents of `FILE`,
 after a line with the name `MODULE` if there is one.
+
+What Lake runs in place of `lean` is another program, `lean-machine-host` (`HostMain.lean`), and
+Lean's kernel on an export a third, `lean-machine-check` (`CheckMain.lean`).
 
 * `--native` runs the same function with Lean itself, for comparison.
 * `--olean=PATH` has `compile` also write the compiled module there, and the files that Lean
@@ -24,8 +27,6 @@ after a line with the name `MODULE` if there is one.
   them there (`LeanMachine.AsLean`). Without it there are none.
 * `--trace` says where the program was when it trapped.
 * `--at=N` says where it is after `N` steps, for any number of such options.
-* `leanmachine check FILE [MODULE...]` has Lean's kernel check what `compile` wrote for a
-  file that imports these modules.
 * `--image=PATH` writes the program to a file instead of running it, for the implementation in
   `rust`. `FILE` then only says what to import.
 * `--rust=PATH` writes a Rust program instead, for the functions in `LeanMachine.Bench`, which are
@@ -33,20 +34,15 @@ after a line with the name `MODULE` if there is one.
 * For other programs, `--rust=DIR` writes a Rust package, and `--args=PATH` what it needs besides a
   file to compile: which files to import, and a table of functions. `--size=N` sets how large its
   crates are.
-* `leanmachine build DIR MODULE... --out=OUT` compiles these modules from their sources in `DIR`,
+* `lean-machine-dev build DIR MODULE... --out=OUT` compiles these modules from their sources in `DIR`,
   and those of their imports that are there too, each after those it imports, with the compiler
   translated to Rust (`--program=PATH` says where it is). `--jobs=N` compiles up to `N` at a time,
   and `--threads=N` gives each that many threads. With `--machine=PATH`, the machine in Rust at
   `PATH` compiles them instead, and with `--native` Lean itself. See `LeanMachine.Build`.
-* `leanmachine lean ARGS...` compiles a module as Lake asks `lean` to, with the compiler translated
-  to Rust, in the Rust package that `--compiler=DIR` names. It answers the program's requests for
-  files in the directories that `--read=DIR` names. The program runs in a sandbox, or with
-  `--sandbox=best` in as much of one as the system allows, or with `--sandbox=off` in none. See
-  `LeanMachine.AsLean`.
-* `leanmachine kernel MODULE...` compares the machine's kernel with Lean's own on the declarations
+* `lean-machine-dev kernel MODULE...` compares the machine's kernel with Lean's own on the declarations
   of these modules, and with `--wrong` on wrong ones made from them.
-* `leanmachine prims PATH` writes the results of many primitive operations, for the same purpose.
-* `leanmachine missing` lists the functions that cannot be translated.
+* `lean-machine-dev prims PATH` writes the results of many primitive operations, for the same purpose.
+* `lean-machine-dev missing` lists the functions that cannot be translated.
 -/
 
 open Lean LeanMachine LeanMachine.Core
@@ -168,15 +164,7 @@ unsafe def main (args : List String) : IO UInt32 := do
   let olean? := args.findSome? fun a => (a.dropPrefix? "--olean=").map (·.toString)
   let options := args
   let args := args.filter (!·.startsWith "--")
-  let mainName :: rest := args | throw (.userError "usage: leanmachine MAIN [FILE [MODULE]]")
-  if mainName == "lean" then
-    let compiler : System.FilePath := ((options.findSome? (·.dropPrefix? "--compiler=")).map (·.toString)).getD "rust/target/compiler"
-    let roots := options.filterMap fun a => (a.dropPrefix? "--read=").map (·.toString : _ → System.FilePath)
-    let sandbox := ((options.findSome? (·.dropPrefix? "--sandbox=")).map (·.toString)).getD "require"
-    let ours (a : String) := a.startsWith "--compiler=" || a.startsWith "--read=" || a.startsWith "--sandbox="
-    let r ← IO.ofExcept (AsLean.Request.parse (options.erase "lean" |>.filter (!ours ·)))
-    let fs ← AsLean.Functions.load (compiler / "functions")
-    return ← AsLean.run r fs (compiler / "target" / "release" / "program") roots.toArray sandbox
+  let mainName :: rest := args | throw (.userError "usage: lean-machine-dev MAIN [FILE [MODULE]]")
   if mainName == "kernel" then
     initSearchPath (← findSysroot)
     let modules := (rest.map (·.toName)).toArray
@@ -185,15 +173,10 @@ unsafe def main (args : List String) : IO UInt32 := do
     return 0
   let input ← if mainName == "build" then pure "" else match rest with
     | [f] => if mainName == "prims" then pure "" else IO.FS.readFile f
-    | f :: m :: _ => if mainName == "check" then IO.FS.readFile f else pure (m ++ "\n" ++ (← IO.FS.readFile f))
+    | f :: m :: _ => pure (m ++ "\n" ++ (← IO.FS.readFile f))
     | [] => pure ""
-  if mainName == "check" then
-    initSearchPath (← findSysroot)
-    let s ← Check.check input (rest.drop 1 |>.map (·.toName)).toArray
-    IO.println s!"{s.checked} declarations checked, {s.skipped} unsafe or partial ones skipped, axioms: {s.axioms}"
-    return 0
   if mainName == "prims" then
-    let some path := rest.head? | throw (.userError "usage: leanmachine prims PATH")
+    let some path := rest.head? | throw (.userError "usage: lean-machine-dev prims PATH")
     let (bytes, n) := Image.primCases ()
     IO.FS.writeBinFile path bytes
     IO.println s!"{n} cases"
@@ -210,14 +193,14 @@ unsafe def main (args : List String) : IO UInt32 := do
     #[{ module := `Lean }, { module := `LeanMachine.Support },
       { module := if bench?.isSome then `LeanMachine.Bench else `LeanMachine.Compile }] {}
   if mainName == "build" then
-    let dir :: roots@(_ :: _) := rest | throw (.userError "usage: leanmachine build DIR MODULE... --out=OUT")
+    let dir :: roots@(_ :: _) := rest | throw (.userError "usage: lean-machine-dev build DIR MODULE... --out=OUT")
     let some out := options.findSome? (·.dropPrefix? "--out=") | throw (.userError "build: no --out=OUT")
     let jobs := (options.findSome? fun a => (a.dropPrefix? "--jobs=").bind (·.toNat?)).getD 1
     let backend ← if native then pure Build.Backend.native
       else if let some m := options.findSome? (·.dropPrefix? "--machine=") then pure (.interpreted m.toString)
       else
         let program := ((options.findSome? (·.dropPrefix? "--program=")).map (·.toString)).getD
-          "rust/target/compiler/target/release/program"
+          "rust/target/compiler/target/release/lean-machine-compiler"
         let built := compileForAll env
         let fs := functions env built
         IO.eprintln s!"{built.program.size} functions, in {(← IO.monoMsNow) - t0} ms"

@@ -30,7 +30,7 @@ The [specification](docs/SPEC.md) defines the machine: its values, its instructi
 
 Time, randomness and platform queries return fixed values. Anything else, Lean's code cannot even express on the machine: an `@[extern]` function outside the list traps. Lean's C++ runtime functions, such as the operations on expressions and metavariable instantiation, are rewritten in Lean and run on the machine like any other code. The kernel that tactics consult while a file is compiled is the type checker of [Lean4Lean](https://github.com/digama0/lean4lean), also on the machine. Nobody has to trust it: the external checker, which sees only the output, still decides.
 
-**Files.** `leanmachine lean` answers the requests for files only under the directories that `--read=DIR` names, such as the project's and its packages', after following links and `..`. A path outside them looks to Lean's code like a file that does not exist. Every request and its answer is written next to the compiled module as `.reads`, so a run can be audited, and repeated: the reference implementation replays such a record.
+**Files.** `lean-machine-host` answers the requests for files only under the directories that `--read=DIR` names, such as the project's and its packages', after following links and `..`. A path outside them looks to Lean's code like a file that does not exist. Every request and its answer is written next to the compiled module as `.reads`, so a run can be audited, and repeated: the reference implementation replays such a record.
 
 **The sandbox.** The machine has no operation that reaches the host, but the program that implements it is ordinary code, and could have a bug. So on Linux it also takes namespaces of its own (users, mounts, network, IPC, host name), opens everything it reads and writes, moves into an empty file system that it cannot write, and installs a seccomp filter that allows only computing, memory, threads, and reading and writing the files already open. Opening a file, making a socket or starting a program then ends it. The tests check that each of these does, and that a module compiled in the sandbox is the same as one compiled without. The system calls are all in [`rust/sandbox`](rust/sandbox/src/lib.rs), the only unsafe code, with no dependencies.
 
@@ -87,7 +87,7 @@ The last two tables, and the times for Mathlib, are from before the Rust impleme
 ## What has been compared
 
 - **Lean's own files.** The tests compile `Init/Prelude.lean` (2351 constants); a file with proofs by `simp`, `omega` and `induction`, recursive definitions, and its own syntax, notation, macros and tactics; a file that imports a user-written module whose macros and `initialize` block then run on the machine; and a file that imports all of `Lean` and defines a command and a term elaborator with its API. The exports and compiled modules are the same as Lean's, and Lean's kernel accepts them. Files with a mistake give the same error messages. For `Init/Prelude.lean` the compiled module holds the same values, but a few objects are in other places: Lean keeps two copies of the number 2^64, and the machine, which has no addresses for numbers, writes it once.
-- **Projects.** `leanmachine build` builds a project module by module on the machine, and the tests build one whose macros, notation, tactics and `initialize` blocks are used by the modules after them. The tests also build a Lake project with Lean and with the machine, and compare every file, the messages, and what the project may and may not read.
+- **Projects.** `lean-machine-dev build` builds a project module by module on the machine, and the tests build one whose macros, notation, tactics and `initialize` blocks are used by the modules after them. The tests also build a Lake project with Lean and with the machine, and compare every file, the messages, and what the project may and may not read.
 - **Mathlib** (for `v4.37.0-rc1`). 76 files tried one by one, 74 of them at random, all give the same output as Lean. Lake then built `Mathlib.Order.Filter.Basic` with `--no-cache`, so that the packages are compiled too and not downloaded: 241 modules of Mathlib and 242 of its packages, with the results above. The project of proofs then built 422 more modules of Mathlib, and the packages that it adds, such as ProofWidgets, whose `include_str` the host answered. `scripts/compare-build.sh` compares a build with another, such as Mathlib's prebuilt files, and `scripts/check-build.sh` gives every export of a build to Lean's kernel. The tests do not include Mathlib.
 
 ## Limits
@@ -109,32 +109,42 @@ tests/run.sh     # compiles files on the machine and compares; several minutes, 
 tests/compiler.sh  # translates the whole compiler to Rust and compiles files with it; 15 minutes, 13 GB of memory, 15 GB of disk
 ```
 
-There are no dependencies beyond the Lean version in `lean-toolchain`, and Cargo for the machine in Rust. To compile a file and check the result:
+There are no dependencies beyond the Lean version in `lean-toolchain`, and Cargo for the machine in Rust. There are five programs:
+
+| Program | What it is | Built by |
+|---|---|---|
+| `lean-machine-host` | What Lake runs in place of `lean`: it gives each module to the compiler, answers its requests for files, and records them | `lake build lean-machine-host` |
+| `lean-machine-compiler` | Lean's compiler translated to Rust, which compiles each module in the sandbox | Cargo, in `rust/target/compiler` |
+| `lean-machine-check` | Lean's kernel, on an export for proof checkers | `lake build lean-machine-check` |
+| `lean-machine-dev` | For developers: the machine in Lean, and what writes the programs for the others | `lake build lean-machine-dev` |
+| `lean-machine-interp` | For developers: the interpreter in Rust | Cargo, in `rust` |
+
+To compile a file and check the result:
 
 ```
 ulimit -s unlimited
-leanmachine=.lake/build/bin/leanmachine
-$leanmachine compile FILE MODULE > out.ndjson   # on the machine; add --native to use Lean
-                                                # --olean=PATH also writes the compiled module there
-$leanmachine check out.ndjson IMPORT...         # with Lean's kernel; name the modules that FILE imports
+dev=.lake/build/bin/lean-machine-dev
+$dev compile FILE MODULE > out.ndjson   # on the machine; add --native to use Lean
+                                        # --olean=PATH also writes the compiled module there
+.lake/build/bin/lean-machine-check out.ndjson IMPORT...   # with Lean's kernel; name the modules that FILE imports
 ```
 
 To use the machine in Rust, write an image first:
 
 ```
 (cd rust && cargo build --release)
-$leanmachine compile FILE MODULE --image=program.img
-rust/target/release/lean-machine program.img FILE MODULE > out.ndjson   # --olean=PATH as above
+$dev compile FILE MODULE --image=program.img
+rust/target/release/lean-machine-interp program.img FILE MODULE > out.ndjson   # --olean=PATH as above
 ```
 
 To use the translated compiler, build it once. Then write its arguments, which say what to import, once for each set of imports:
 
 ```
 mkdir -p rust/target/compiler
-$leanmachine compile FILE MODULE --rust=rust/target/compiler
+$dev compile FILE MODULE --rust=rust/target/compiler
 (cd rust/target/compiler && cargo build --release -j 16)
-$leanmachine compile FILE MODULE --args=program.args
-rust/target/compiler/target/release/program --args=program.args FILE MODULE > out.ndjson   # --olean=PATH as above
+$dev compile FILE MODULE --args=program.args
+rust/target/compiler/target/release/lean-machine-compiler --args=program.args FILE MODULE > out.ndjson   # --olean=PATH as above
 ```
 
 To build a Lake project with the translated compiler in place of `lean`, make a toolchain for it once, and have Lake use it. `--read` names the directories whose files the project may read, such as its own and those of its packages:
@@ -150,7 +160,7 @@ Without `--read`, a file can read nothing besides its imports. Each request, and
 
 `MODULE` is the name that the compiled module is imported by, which Lean also derives its contents from. `lean -o` takes it from the path of `FILE`, so `tests/Lib.lean` is `tests.Lib`.
 
-`check` lists the axioms that FILE itself declares. It doesn't list those that its proofs use from imported modules.
+`lean-machine-check` lists the axioms that FILE itself declares. It doesn't list those that its proofs use from imported modules.
 
 ## Files
 
@@ -160,6 +170,7 @@ Without `--read`, a file can read nothing besides its imports. Each request, and
 | [`Concurrent.lean`](LeanMachine/Concurrent.lean) | Tasks, promises, a shared memo table and scheduling, for any task language |
 | [`Determinism.lean`](LeanMachine/Determinism.lean) | Proofs about the concurrent layer |
 | [`docs/SHARED-STATE.md`](docs/SHARED-STATE.md) | What Lean and Mathlib share between tasks today, and how it fits |
+| [`docs/PRECOMPILE.md`](docs/PRECOMPILE.md) | An idea for later: translating modules beyond Lean's own, such as Mathlib's tactics, which are interpreted today |
 | [`Core.lean`](LeanMachine/Core.lean), [`Value.lean`](LeanMachine/Value.lean), [`Prim.lean`](LeanMachine/Prim.lean) | The instruction set, its values and its primitive operations |
 | [`Run.lean`](LeanMachine/Run.lean) | Runners: several schedules, and a fast one proved to be a run of the machine |
 | [`FromIR.lean`](LeanMachine/FromIR.lean), [`Load.lean`](LeanMachine/Load.lean) | Translation from Lean's compiler IR, and building one program from all of Lean |
@@ -169,9 +180,9 @@ Without `--read`, a file can read nothing besides its imports. Each request, and
 | [`Olean.lean`](LeanMachine/Olean.lean), [`Files.lean`](LeanMachine/Files.lean) | Loads compiled Lean files as input, and gives them to the program |
 | [`Eval.lean`](LeanMachine/Eval.lean) | An interpreter, itself running on the machine, for macros and tactics of the file being compiled |
 | [`Build.lean`](LeanMachine/Build.lean) | Builds a project, one module at a time, each on the machine |
-| [`AsLean.lean`](LeanMachine/AsLean.lean), [`sysroot.sh`](scripts/sysroot.sh) | Compiles a module as Lake asks `lean` to, on the machine, and a toolchain for Lake with that in place of `lean` |
+| [`AsLean.lean`](LeanMachine/AsLean.lean), [`HostMain.lean`](HostMain.lean), [`sysroot.sh`](scripts/sysroot.sh) | Compiles a module as Lake asks `lean` to, on the machine, and a toolchain for Lake with that in place of `lean` |
 | [`Compile.lean`](LeanMachine/Compile.lean), [`Export.lean`](LeanMachine/Export.lean) | The programs that run on the machine: the compiler, and the export |
-| [`Check.lean`](LeanMachine/Check.lean) | Has Lean's kernel check an export, outside the machine |
+| [`Check.lean`](LeanMachine/Check.lean), [`CheckMain.lean`](CheckMain.lean) | Has Lean's kernel check an export, outside the machine: `lean-machine-check` |
 | [`IRTest.lean`](LeanMachine/IRTest.lean), [`KernelTest.lean`](LeanMachine/KernelTest.lean), [`MVarTest.lean`](LeanMachine/MVarTest.lean), [`LinkTest.lean`](LeanMachine/LinkTest.lean) | Comparisons with Lean: compiled functions, the kernel's verdicts and what it adds, metavariables, types of replaced functions |
 | [`ToRust.lean`](LeanMachine/ToRust.lean), [`Types.lean`](LeanMachine/Types.lean), [`Bench.lean`](LeanMachine/Bench.lean) | Translation to Rust, what Lean's types say for it, and programs to try it with. The translated code uses [`rt.rs`](rust/src/rt.rs) and [`threads.rs`](rust/src/threads.rs) |
 | [`Test.lean`](LeanMachine/Test.lean) | Tests, checked during the build |
