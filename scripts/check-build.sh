@@ -6,7 +6,21 @@
 # rejected; fails if any is.
 here=$(cd "$(dirname "$0")/.." && pwd)
 root=$(cd "${1:?usage: $0 PROJECT [JOBS]}" && pwd); jobs=${2:-4}
-libs=$(ls -d "$root/.lake/build/lib/lean" "$root"/.lake/packages/*/.lake/build/lib/lean 2>/dev/null | paste -sd:)
+# The project and its packages: where the manifest says, for one given by its path, or else in
+# .lake/packages.
+dirs=$(python3 -I - "$root" <<'END'
+import json, os, sys
+root = sys.argv[1]
+print(root)
+try: packages = json.load(open(os.path.join(root, "lake-manifest.json")))["packages"]
+except (OSError, KeyError, ValueError): packages = []
+for p in packages:
+    d = p.get("dir") if p.get("type") == "path" else None
+    print(os.path.realpath(os.path.join(root, d) if d else os.path.join(root, ".lake", "packages", p["name"])))
+END
+)
+builds=(); while read -r d; do [ -d "$d/.lake/build/lib/lean" ] && builds+=("$d/.lake/build/lib/lean"); done <<< "$dirs"
+libs=$(printf '%s\n' "${builds[@]}" | paste -sd:)
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 one() { # EXPORT: the source is where the package keeps it, next to `.lake`
   local f=$1 lib=${1%%/.lake/build/lib/lean/*} rel=${1#*/.lake/build/lib/lean/}
@@ -28,7 +42,7 @@ one() { # EXPORT: the source is where the package keeps it, next to `.lake`
   else mv "$log.ok" "$log.bad"; fi
 }
 export -f one; export here libs out
-find "$root/.lake/build/lib/lean" "$root"/.lake/packages/*/.lake/build/lib/lean -name '*.ndjson' 2>/dev/null |
+find "${builds[@]}" -name '*.ndjson' 2>/dev/null |
   sort | xargs -P "$jobs" -I{} bash -c 'one "$@"' _ {}
 for f in "$out"/*.bad; do [ -e "$f" ] && { echo "rejected: ${f##*/}"; tail -3 "$f"; }; done
 cat "$out"/*.ok 2>/dev/null | awk '
