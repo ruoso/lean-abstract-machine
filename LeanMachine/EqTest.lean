@@ -1,0 +1,96 @@
+import LeanMachine.Support
+
+/-!
+# Comparing terms with a budget, compared with Lean's C++ version
+
+Lean's comparison gives up when its budget runs out, and what it has spent by then depends on how
+the terms share their parts. Terms from the library are compared with themselves, with copies that
+share nothing, with copies that differ in one place, and with metadata around them, for budgets
+from none to plenty. Both versions must give the same answer, unknown included.
+-/
+
+namespace LeanMachine.EqTest
+
+open Lean
+
+/-- A copy that shares nothing with `e`, nor within itself. -/
+partial def copy (e : Expr) : Expr :=
+  match e with
+  | .app f a => .app (copy f) (copy a)
+  | .lam n d b i => .lam n (copy d) (copy b) i
+  | .forallE n d b i => .forallE n (copy d) (copy b) i
+  | .letE n t v b nd => .letE n (copy t) (copy v) (copy b) nd
+  | .mdata m b => .mdata m (copy b)
+  | .proj s i b => .proj s i (copy b)
+  | .lit (.strVal s) => .lit (.strVal (String.ofList s.toList))
+  | e => e
+
+/-- The same term with its `k`-th leaf, counted from the left, changed. -/
+partial def change (k : Nat) (e : Expr) : StateM Nat Expr := do
+  match e with
+  | .app f a => return .app (← change k f) (← change k a)
+  | .lam n d b i => return .lam n (← change k d) (← change k b) i
+  | .forallE n d b i => return .forallE n (← change k d) (← change k b) i
+  | .letE n t v b nd => return .letE n (← change k t) (← change k v) (← change k b) nd
+  | .mdata m b => return .mdata m (← change k b)
+  | .proj s i b => return .proj s i (← change k b)
+  | e => modifyGet fun i => (if i == k then .bvar 1000 else e, i + 1)
+
+/-- How many nodes `e` has when nothing is shared, up to `limit`. -/
+partial def treeSize (e : Expr) (limit : Nat) : Nat :=
+  go e 0
+where
+  go (e : Expr) (n : Nat) : Nat :=
+    if n ≥ limit then n else
+    match e with
+    | .app f a => go a (go f (n + 1))
+    | .lam _ d b _ | .forallE _ d b _ => go b (go d (n + 1))
+    | .letE _ t v b _ => go b (go v (go t (n + 1)))
+    | .mdata _ b | .proj _ _ b => go b (n + 1)
+    | _ => n + 1
+
+def annotate (e : Expr) (i : Nat) : Expr :=
+  let stx := Syntax.node .none `x #[Syntax.atom .none "a", Syntax.ident .none "b".toRawSubstring `b []]
+  let m : KVMap := match i % 3 with
+    | 0 => KVMap.empty.insert `s (.ofString "some text")
+    | 1 => KVMap.empty.insert `n (.ofNat 12) |>.insert `t (.ofSyntax stx)
+    | _ => KVMap.empty.insert `b (.ofBool true) |>.insert `s (.ofString "x")
+  .mdata m e
+
+def lbool : LBool → String
+  | .true => "true" | .false => "false" | .undef => "unknown"
+
+unsafe def compareAll (env : Environment) (p : Name → Bool) : IO Unit := do
+  let budgets : List USize := [0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 1000, 100000]
+  let mut pairs := 0
+  let mut undef := 0
+  for (n, c) in env.constants.toList do
+    unless p n do continue
+    let mut i := 0
+    for e in c.type :: (c.value? (allowOpaque := true)).toList do
+      i := i + 1
+      let size := treeSize e 3000
+      if size ≥ 3000 || size < 3 then continue
+      let k := n.hash.toNat % size
+      let changed := (change k (copy e)).run' 0
+      let candidates := [(e, e), (e, copy e), (copy e, e), (e, changed), (changed, copy e),
+        (annotate e i, annotate (copy e) i), (annotate e i, annotate e (i + 1)),
+        (.app e e, .app (copy e) e)]
+      for (a, b) in candidates do
+        for budget in budgets do
+          for binders in [true, false] do
+            let lean ← if binders then a.equalBudgeted b budget else a.eqvBudgeted b budget
+            let ours ← if binders then Support.exprEqualBudgeted a b budget
+              else Support.exprEqvBudgeted a b budget
+            pairs := pairs + 1
+            if lean == .undef then undef := undef + 1
+            unless lean == ours do
+              throw (.userError s!"{n}: with budget {budget}, Lean says {lbool lean}, the machine \
+                {lbool ours}, comparing{if binders then "" else " without binders"}:\n{a}\nwith\n{b}")
+  IO.println s!"{pairs} comparisons, {undef} of them unknown"
+  if pairs = 0 || undef = 0 then throw (.userError "nothing compared, or no budget ran out")
+
+#eval show CoreM Unit from do
+  unsafe compareAll (← getEnv) fun n => n.hash % 300 == 0
+
+end LeanMachine.EqTest

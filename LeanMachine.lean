@@ -8,6 +8,7 @@ import LeanMachine.Load
 import LeanMachine.IRTest
 import LeanMachine.KernelTest
 import LeanMachine.MVarTest
+import LeanMachine.EqTest
 import LeanMachine.Compile
 import LeanMachine.LinkTest
 import LeanMachine.ToRust

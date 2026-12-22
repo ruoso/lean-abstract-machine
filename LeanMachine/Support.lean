@@ -1,6 +1,7 @@
 import LeanMachine.Kernel
 import Lean4Lean.Environment
 import LeanMachine.InstantiateMVars
+import LeanMachine.Files
 
 /-!
 # Lean replacements for C functions
@@ -226,9 +227,6 @@ unsafe def exprEqAux (binders : Bool) (a b : Expr) : StateM PairSet Bool := do
 
 unsafe def exprEqv (a b : @& Expr) : Bool := (exprEqAux false a b).run' {}
 unsafe def exprEqual (a b : @& Expr) : Bool := (exprEqAux true a b).run' {}
-/-- Never runs out, so the budget is ignored. The answers are 0 for no and 1 for yes. -/
-unsafe def exprEqualBudgeted (a b : @& Expr) (_ : USize) : BaseIO Bool := return exprEqual a b
-unsafe def exprEqvBudgeted (a b : @& Expr) (_ : USize) : BaseIO Bool := return exprEqv a b
 
 def levelKind : Level → Nat
   | .zero => 0 | .succ _ => 1 | .max .. => 2 | .imax .. => 3 | .param _ => 4 | .mvar _ => 5
@@ -257,6 +255,116 @@ unsafe def levelsLt (useHash : Bool) : List Level → List Level → Bool
 def exprKind : Expr → Nat
   | .bvar _ => 0 | .fvar _ => 1 | .mvar _ => 2 | .sort _ => 3 | .const .. => 4 | .app .. => 5
   | .lam .. => 6 | .forallE .. => 7 | .letE .. => 8 | .lit _ => 9 | .mdata .. => 10 | .proj .. => 11
+
+/-! ### Comparing with a budget
+
+`budgeted_expr_eq_fn` of `kernel/expr_eq_fn.cpp`, rewritten. The comparison gives up when it has
+spent its budget, and Lean then takes the answer as unknown: its cache of inferred types evicts the
+entry and infers the type again, which takes fresh names. So when the budget runs out changes what
+Lean does next, and the accounting is Lean's, step by step and in the same order.
+
+Lean remembers pairs of terms only when both are shared, and a pair met twice is one whose terms are
+shared, so this remembers every pair. A string has no address of its own in the machine, so two
+strings are never the same object here, and comparing equal ones always costs their bytes. -/
+
+structure Budget where
+  left : Nat
+  exhausted : Bool := false
+  seen : PairSet := {}
+
+abbrev BudgetM := StateM Budget
+
+def spend (n : Nat := 1) : BudgetM Bool := modifyGet fun s =>
+  if n > s.left then (false, { s with exhausted := true }) else (true, { s with left := s.left - n })
+
+unsafe def stringEqBudgeted (a b : String) : BudgetM Bool := do
+  if ptrEq a b then return true
+  let n := a.utf8ByteSize
+  if n != b.utf8ByteSize then return false
+  spend n <&&> return a == b
+
+/-- What a value of syntax costs: one for each field and element, and the bytes of strings and of
+large numbers. Anything else, such as a closure, spends the whole budget. -/
+unsafe def charge (o : Obj) : BudgetM Bool := do
+  match Files.shape o with
+  | .box _ => return true
+  | .ctor _ fields _ =>
+    unless ← spend fields.size do return false
+    fields.allM charge
+  | .array xs =>
+    unless ← spend xs.size do return false
+    xs.allM charge
+  | .str s => spend s.utf8ByteSize
+  | .nat n | .neg n => spend (8 * ((n.log2 + 64) / 64))
+  | .bytes _ | .other _ =>
+    modify fun s => { s with exhausted := true }
+    return false
+
+unsafe def dataValueEqBudgeted (a b : DataValue) : BudgetM Bool := do
+  if ptrEq a b then return true
+  match a, b with
+  | .ofString s, .ofString t => stringEqBudgeted s t
+  | .ofSyntax _, .ofSyntax _ => charge (unsafeCast a) <&&> charge (unsafeCast b) <&&> return a == b
+  | _, _ => return a == b
+
+unsafe def mdataEqBudgeted : List (Name × DataValue) → List (Name × DataValue) → BudgetM Bool
+  | l@(a :: as), m@(b :: bs) => do
+    if ptrEq l m then return true
+    unless ← spend do return false
+    if a.1 != b.1 then return false
+    unless ← dataValueEqBudgeted a.2 b.2 do return false
+    mdataEqBudgeted as bs
+  | [], [] => return true
+  | _, _ => return false
+
+unsafe def exprEqBudgetedAux (binders : Bool) (a b : Expr) (root : Bool := false) : BudgetM Bool := do
+  if ptrEq a b then return true
+  if a.hash != b.hash then return false
+  if exprKind a != exprKind b then return false
+  match a, b with
+  | .bvar i, .bvar j => return i == j
+  | .lit (.natVal n), .lit (.natVal m) => return n == m
+  | .lit (.strVal s), .lit (.strVal t) => stringEqBudgeted s t
+  | .lit _, .lit _ => return false
+  | .mvar i, .mvar j => return i.name == j.name
+  | .fvar i, .fvar j => return i.name == j.name
+  | .sort u, .sort v => return levelEq u v
+  | _, _ =>
+  if !root then
+    let k := (ptrAddrUnsafe a, ptrAddrUnsafe b)
+    if (← get).seen.contains k then return true
+    modify fun s => { s with seen := s.seen.insert k }
+  unless ← spend do return false
+  let go := exprEqBudgetedAux binders
+  match a, b with
+  | .mdata m e, .mdata m' e' => go e e' <&&> mdataEqBudgeted m.entries m'.entries
+  | .proj s i e, .proj s' i' e' => go e e' <&&> return s == s' && i == i'
+  | .const n us, .const m vs => return n == m && levelsEq us vs
+  | .app f x, .app g y => do
+    unless ← go x y do return false
+    let mut f := f
+    let mut g := g
+    while f.isApp do
+      unless g.isApp do return false
+      unless ← spend do return false
+      unless ← go f.appArg! g.appArg! do return false
+      f := f.appFn!
+      g := g.appFn!
+    go f g
+  | .lam n d e i, .lam n' d' e' i' | .forallE n d e i, .forallE n' d' e' i' =>
+    go d d' <&&> go e e' <&&> return !binders || n == n' && i == i'
+  | .letE n t v e nd, .letE n' t' v' e' nd' =>
+    go t t' <&&> go v v' <&&> go e e' <&&> return nd == nd' && (!binders || n == n')
+  | _, _ => return false
+
+unsafe def exprEqBudgeted (binders : Bool) (a b : Expr) (budget : USize) : LBool :=
+  let (r, s) := (exprEqBudgetedAux binders a b (root := true)).run { left := budget.toNat }
+  if r then .true else if s.exhausted then .undef else .false
+
+unsafe def exprEqualBudgeted (a b : @& Expr) (budget : USize) : BaseIO LBool :=
+  return exprEqBudgeted true a b budget
+unsafe def exprEqvBudgeted (a b : @& Expr) (budget : USize) : BaseIO LBool :=
+  return exprEqBudgeted false a b budget
 
 unsafe def exprLtAux (h : Bool) (a b : Expr) : Bool :=
   if ptrEq a b then false
