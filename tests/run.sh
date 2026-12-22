@@ -144,6 +144,17 @@ chain() {
   machine compile tests/Lib.lean Lib --olean="$c/Lib.olean" > /dev/null 2> "$out/chain.lib.err" ||
     { bad "chain: the machine fails on Lib"; tail -5 "$out/chain.lib.err"; return 1; }
   found=$(python3 -I tests/oleans.py "$n/Lib.olean" "$c/Lib.olean") || { bad "chain: Lib differs: $found"; return 1; }
+  # Names may also differ in their numbers alone, with `--renumbered`: see the README.
+  local r="$out/renumber" k
+  python3 -I tests/renumber.py "$n/Lib.olean" "$r" || { bad "renumbered: no files"; return 1; }
+  python3 -I tests/oleans.py --renumbered "$n/Lib.olean" "$r/renumbered/Lib.olean" > /dev/null &&
+    ! python3 -I tests/oleans.py "$n/Lib.olean" "$r/renumbered/Lib.olean" > /dev/null ||
+    { bad "renumbered: a renumbered name is not told apart"; return 1; }
+  for k in merged literal; do
+    ! python3 -I tests/oleans.py --renumbered "$n/Lib.olean" "$r/$k/Lib.olean" > /dev/null ||
+      { bad "renumbered: $k taken for the same"; return 1; }
+  done
+  ok "renumbered: a renumbered name is the same only with --renumbered, two names made one and a changed number are not"
   LEAN_PATH="$n" "$exe" compile tests/UsesLib.lean UsesLib --native --olean="$n/UsesLib.olean" > "$out/chain.native" 2>&1 &&
     test -s "$out/chain.native" || { bad "chain: Lean fails on UsesLib"; return 1; }
   LEAN_PATH="$c" machine compile tests/UsesLib.lean UsesLib --olean="$out/chain.machine.olean" > "$out/chain.machine" 2> "$out/chain.err" ||
