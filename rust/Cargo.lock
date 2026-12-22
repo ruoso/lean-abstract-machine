@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "lean-machine"
 version = "0.1.0"
+dependencies = [
+ "lean-machine-sandbox",
+]
+
+[[package]]
+name = "lean-machine-sandbox"
+version = "0.1.0"

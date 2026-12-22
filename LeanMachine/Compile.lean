@@ -99,6 +99,20 @@ unsafe def compileFile (input : String) (out : Outputs := {}) : IO Export.State 
 
 unsafe def compile (input : String) : IO Unit := discard (compileFile input)
 
+/-- For the tests: each line of the input is a path, and this says what Lean's functions for files
+find there, which on the machine are the host's answers. -/
+def reads (input : String) : IO Unit := do
+  for p in input.splitOn "\n" do
+    if p.isEmpty then continue
+    let r ← try
+        let m ← (p : System.FilePath).metadata
+        if m.type == .dir then pure "a directory" else
+        let s ← IO.FS.readFile p
+        let ls ← IO.FS.lines p
+        pure s!"{m.byteSize} bytes, {s.length} characters, {ls.size} lines"
+      catch e => pure s!"{e}"
+    IO.println s!"{p}: {r}"
+
 /-- The same, with Lean itself writing the compiled module. -/
 unsafe def compileTo (olean : System.FilePath) (input : String) : IO Unit :=
   discard (compileFile input { olean? := olean })

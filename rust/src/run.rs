@@ -420,6 +420,7 @@ impl<'p> Machine<'p> {
                 let _ = self.out.write_all(x.as_str()?.as_bytes());
                 Val::UNIT
             }
+            (Sys::AskFile, 1) => Val::Bytes(Rc::new(crate::ask_file(x.as_str()?))),
             (Sys::WriteFile, 3) => {
                 self.files.write(&x, &y, &z)?;
                 Val::UNIT

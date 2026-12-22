@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: scripts/sysroot.sh DIR [--threads=N] [--jobs=N]
+# Usage: scripts/sysroot.sh DIR [--threads=N] [--jobs=N] [--read=DIR]... [--sandbox=MODE]
 #
 # Makes DIR a Lean toolchain like the one that `lean` is from, but whose `lean` compiles each file
 # with the abstract machine: with `leanmachine lean`, and the compiler translated to Rust in
@@ -11,14 +11,22 @@
 # other programs of the toolchain are Lean's. With --threads=N, each file is compiled with up to N
 # threads. Lake compiles as many files at a time as there are processors, and has no option to
 # compile fewer; with --jobs=N, at most N of them run on the machine at a time, and the others wait.
+#
+# A file can read other files than its imports only in the directories that --read names, such as
+# the project's own: include_str does, and some linters. Without it, it can read none. Each runs in
+# a sandbox (see docs/SPEC.md); with --sandbox=best in what the system allows, or none with
+# --sandbox=off.
 set -eu
-[ $# -ge 1 ] || { echo "usage: $0 DIR [--threads=N] [--jobs=N]" >&2; exit 2; }
+[ $# -ge 1 ] || { echo "usage: $0 DIR [--threads=N] [--jobs=N] [--read=DIR]... [--sandbox=MODE]" >&2; exit 2; }
 out=$1
 shift
-threads= jobs=
+threads= jobs= reads= sandbox=
 for a in "$@"; do
   case $a in
     --threads=*) threads=$a;;
+    --sandbox=off|--sandbox=best|--sandbox=require) sandbox=" $a";;
+    --read=*) d=${a#--read=}; [ -d "$d" ] || { echo "$0: $d is not a directory" >&2; exit 2; }
+      reads="$reads '--read=$(cd "$d" && pwd)'";;
     --jobs=*) jobs=${a#--jobs=};;
     *) echo "$0: unknown option $a" >&2; exit 2;;
   esac
@@ -57,6 +65,6 @@ done
 END
 fi
 cat >> "$out/bin/lean" <<END
-exec "$here/.lake/build/bin/leanmachine" lean --compiler="$here/rust/target/compiler" $threads "\$@"
+exec "$here/.lake/build/bin/leanmachine" lean --compiler="$here/rust/target/compiler" $threads$reads$sandbox "\$@"
 END
 chmod +x "$out/bin/lean"

@@ -85,12 +85,95 @@ def Request.parse (args : List String) : Except String Request := do
   let some setup := setup? | throw "no --setup: the abstract machine compiles a file only as Lake asks it to"
   return { r with file, setup }
 
+/-! ## Reading other files
+
+Lean's code reads some files besides the imports: `include_str` reads one named relative to the
+source, and some of Mathlib's linters read files of the project. The program asks for them, and
+this answers, for files in the directories that `--read=DIR` names, and only those. A path is
+taken as Lean would take it, relative to the directory that Lake runs `lean` in, and the links in it
+and `..` are followed before it is looked for in them. The answers are recorded next to the
+outputs, so that a run can be checked or repeated. -/
+
+/-- The answer of `Files.askFile`: none, a directory, or a file. -/
+def answer (roots : Array FilePath) (p : String) : IO ByteArray := do
+  let none' : ByteArray := ⟨#[0]⟩
+  let path : FilePath := p
+  let path ← if path.isAbsolute then pure path else pure ((← IO.currentDir) / path)
+  let real ← try IO.FS.realPath path catch _ => return none'
+  let under (root : FilePath) := root.components.isPrefixOf real.components
+  if !roots.any under then return none'
+  match (← real.metadata).type with
+  | .dir => return ⟨#[1]⟩
+  | .file => return ⟨#[2]⟩ ++ (← IO.FS.readBinFile real)
+  | _ => return none'
+
+/-- One request in the record, and its answer. -/
+def recordAnswer (path : String) (b : ByteArray) : Json :=
+  let data := b.extract 1 b.size
+  Json.mkObj <| ("path", toJson path) :: match (b[0]? : Option UInt8).map (·.toNat) with
+    | some 1 => [("dir", true)]
+    | some 2 => match String.fromUTF8? data with
+      | some t => [("text", toJson t)]
+      | none => [("hex", toJson (String.join (data.toList.map fun x => (Nat.toDigits 16 (x.toNat + 256)).drop 1 |> String.ofList)))]
+    | _ => []
+
+/-- The requests and answers of a record. -/
+def readRecord (text : String) : Except String (Array (String × ByteArray)) := do
+  let mut out := #[]
+  for line in text.splitOn "\n" do
+    if line.isEmpty then continue
+    let j ← Json.parse line
+    let path ← j.getObjValAs? String "path"
+    let b : ByteArray ←
+      if (j.getObjValAs? Bool "dir").toOption == some true then pure ⟨#[1]⟩
+      else if let .ok t := j.getObjValAs? String "text" then pure (⟨#[2]⟩ ++ t.toUTF8)
+      else if let .ok h := j.getObjValAs? String "hex" then
+        let digit (c : Char) : Nat := if c.isDigit then c.toNat - '0'.toNat else c.toNat - 'a'.toNat + 10
+        let cs := h.toList.toArray
+        pure ⟨#[(2 : UInt8)] ++ (Array.range (cs.size / 2)).map fun i => (16 * digit cs[2 * i]! + digit cs[2 * i + 1]!).toUInt8⟩
+      else pure ⟨#[0]⟩
+    out := out.push (path, b)
+  return out
+
+/-- Exactly `n` bytes, or fewer at the end. -/
+partial def readExactly (h : IO.FS.Handle) (n : Nat) (acc : ByteArray := .empty) : IO ByteArray := do
+  if acc.size ≥ n then return acc
+  let b ← h.read (n - acc.size).toUSize
+  if b.isEmpty then return acc
+  readExactly h n (acc ++ b)
+
+/-- Answer what the program asks on its standard error, and show the rest of what it writes there,
+until it ends. The requests and answers, in order. A program in a sandbox cannot remove files, so it
+also says which of its outputs to remove, of those in `outputs`. -/
+partial def serve (err stdin : IO.FS.Handle) (answer : String → IO ByteArray) (outputs : Array FilePath)
+    (done : Array Json := #[]) : IO (Array Json) := do
+  let line ← err.getLine
+  if line.isEmpty then return done
+  let number (p : String) := (line.dropPrefix? p).bind (·.toString.trimAsciiEnd.toString.toNat?)
+  if let some n := number "\x01ask " then
+    let path := String.fromUTF8! (← readExactly err n)
+    let b ← answer path
+    stdin.putStr s!"{b.size}\n"
+    stdin.write b
+    stdin.flush
+    return ← serve err stdin answer outputs (done.push (recordAnswer path b))
+  if let some n := number "\x01remove " then
+    let path : FilePath := String.fromUTF8! (← readExactly err n)
+    if outputs.contains path && (← path.pathExists) then IO.FS.removeFile path
+    return ← serve err stdin answer outputs done
+  -- How it went, which Lake would show as information about each file.
+  let line := line.trimAsciiEnd.toString
+  if !line.isEmpty && !line.startsWith "finished, " then IO.eprintln line
+  serve err stdin answer outputs done
+
 /-- What a compiled file is, from the end of its name, of those in `Olean.groups`. -/
 def extension (p : FilePath) : Option String :=
   ["olean.server", "olean.private", "olean", "ir.sig", "ir"].find? (p.toString.endsWith s!".{·}")
 
 /-- Compile the file with the program, and return its exit code. -/
-def run (r : Request) (fs : Functions) (program : FilePath) : IO UInt32 := do
+def run (r : Request) (fs : Functions) (program : FilePath) (roots : Array FilePath := #[])
+    (sandbox := "require") : IO UInt32 := do
+  let roots ← roots.mapM IO.FS.realPath
   let setup ← ModuleSetup.load r.setup
   -- All that it imports. Lake leaves out Lean's own modules, which are found as Lean finds them.
   let imports ← match setup.imports? with
@@ -129,18 +212,27 @@ def run (r : Request) (fs : Functions) (program : FilePath) : IO UInt32 := do
   let (h, input) ← IO.FS.createTempFile
   h.putStr (header.compress ++ "\n" ++ (← IO.FS.readFile r.file))
   h.flush
+  let export? := r.olean?.map (·.withExtension "ndjson")
   let outputs := #[r.olean?.map (s!"--olean={·}"), r.ilean?.map (s!"--ilean={·}"), r.c?.map (s!"--c={·}"),
-    r.olean?.map fun o => s!"--export={o.withExtension "ndjson"}"].filterMap id
+    export?.map (s!"--export={·}")].filterMap id
+  -- All the files that it may write, as `Outputs::open` in `rust/src/lib.rs` names them.
+  let parts := ["olean", "olean.server", "olean.private", "ir.sig", "ir"]
+  let written := (r.olean?.map fun o => parts.toArray.map (o.withExtension ·)).getD #[] ++
+    #[r.ilean?, r.c?, export?].filterMap id
   let threads := r.threads?.map (s!"--threads={·}") |>.toArray
   try
-    let argv := threads ++ #[s!"--args={args}"] ++ outputs ++ #[input.toString]
+    let argv := threads ++ #[s!"--args={args}", "--ask", s!"--sandbox={sandbox}"] ++ outputs ++ #[input.toString]
     let child ← IO.Process.spawn
-      { cmd := program.toString, args := argv, stdin := .null, stdout := .inherit, stderr := .piped }
-    let err ← child.stderr.readToEnd
+      { cmd := program.toString, args := argv, stdin := .piped, stdout := .inherit, stderr := .piped }
+    let (stdin, child) ← child.takeStdin
+    let asked ← serve child.stderr stdin (answer roots) written
     let code ← child.wait
-    -- How it went, which Lake would show as information about each file.
-    for line in err.splitOn "\n" do
-      if !line.isEmpty && !line.startsWith "finished, " then IO.eprintln line
+    -- Also if it was ended, and could not say.
+    if code != 0 then
+      for p in written do
+        if ← p.pathExists then IO.FS.removeFile p
+    if let some o := r.olean? then
+      IO.FS.writeFile (o.withExtension "reads") (String.join (asked.toList.map (·.compress ++ "\n")))
     return code
   finally
     IO.FS.removeFile args

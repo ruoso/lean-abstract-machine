@@ -6,6 +6,11 @@ import Lean
 There is no file system. A run gets a fixed list of compiled Lean files as part of its
 input, already in the form of values, and Lean's functions for files look there.
 
+For any other file it asks the host, which answers with the file's bytes, says that it is a
+directory, or has no answer. Which paths it answers is the host's choice: without one, none
+(`askFile`). Lean's code reads such files, for `include_str` and some linters, but cannot write
+them.
+
 It can also write compiled files, but only those that the host opened for it before the run.
 It names them by number, and `outputs` says which name Lean's code uses for each.
 This code runs on the machine.
@@ -44,14 +49,40 @@ def install (files : Array File) : BaseIO Unit := do
   dirsRef.set dirs
 
 def noFile {α : Type} (p : String) : IO α :=
-  throw (.noFileOrDirectory p 2 "no such file in the abstract machine")
+  throw (.noFileOrDirectory p 2 "")
+
+/-- Ask the host for a file. The first byte of the answer is 0 for none, 1 for a directory, and 2
+for a file, whose bytes follow. -/
+@[extern "lean_machine_ask_file"]
+opaque askFile (path : @& String) : BaseIO ByteArray
+
+inductive Answer where
+  | none
+  | dir
+  | file (bytes : ByteArray)
+
+/-- What the host answered, so that it is asked about each path once. -/
+initialize answersRef : IO.Ref (Std.HashMap String Answer) ← IO.mkRef {}
+
+def ask (p : String) : BaseIO Answer := do
+  if let some a := (← answersRef.get)[p]? then return a
+  let b ← askFile p
+  let a := match (b[0]? : Option UInt8).map (·.toNat) with
+    | some 1 => .dir
+    | some 2 => .file (b.extract 1 b.size)
+    | _ => .none
+  answersRef.modify (·.insert p a)
+  return a
 
 def metadata (p : @& System.FilePath) : IO IO.FS.Metadata := do
   let info (type : IO.FS.FileType) (size : Nat) : IO.FS.Metadata :=
     { accessed := ⟨0, 0⟩, modified := ⟨0, 0⟩, byteSize := size.toUInt64, type, numLinks := 1 }
   if let some f := (← filesRef.get)[p.toString]? then return info .file f.size
   if (← dirsRef.get).contains p.toString then return info .dir 0
-  noFile p.toString
+  match ← ask p.toString with
+  | .file b => return info .file b.size
+  | .dir => return info .dir 0
+  | .none => noFile p.toString
 
 /-- The same as `Lean.CompactedRegion`, whose fields are private. -/
 structure Region where
@@ -99,26 +130,57 @@ initialize outputsRef : IO.Ref (Array String) ← IO.mkRef #[]
 
 def installOutputs (names : Array String) : BaseIO Unit := outputsRef.set names
 
-/-- A file that the host opened, as Lean's code sees it when it opens the file itself, to write it
-from the start. -/
-structure Output where
+/-- A file as Lean's code sees it when it opens one itself: one that the host opened, to write it
+from the start, or one that the host answered for, to read it. -/
+structure Handle where
   file : Nat
   pos : IO.Ref Nat
+  /-- The bytes of a file to read. -/
+  data? : Option ByteArray := none
 
-/-- Open a file. Only those that the host opened for the program can be opened, and only to be
-written. -/
-def openFile (p : @& String) (mode : UInt8) : IO Output := do
+/-- Open a file. To write, only those that the host opened for the program; to read, those that it
+answers for. -/
+def openFile (p : @& String) (mode : UInt8) : IO Handle := do
+  -- `IO.FS.Mode.read`.
+  if mode == 0 then
+    match ← ask p with
+    | .file b => return { file := 0, pos := ← IO.mkRef 0, data? := some b }
+    | .dir => throw (.inappropriateType (some p) 21 "is a directory")
+    | .none => noFile p
   -- `IO.FS.Mode.write` and `writeNew`.
-  let some file := (← outputsRef.get).idxOf? p | throw (.noFileOrDirectory p 2 "no files in the abstract machine")
+  let some file := (← outputsRef.get).idxOf? p | throw (.permissionDenied (some p) 13 "the abstract machine cannot write this file")
   if mode != 1 && mode != 2 then throw (.permissionDenied (some p) 13 "the abstract machine can only write this file")
   return { file, pos := ← IO.mkRef 0 }
 
-def Output.write (h : @& Output) (b : @& ByteArray) : IO Unit := do
+def notWritable {α : Type} : IO α := throw (.permissionDenied none 9 "the abstract machine only reads this file")
+def notReadable {α : Type} : IO α := throw (.permissionDenied none 9 "the abstract machine only writes this file")
+
+def Handle.write (h : @& Handle) (b : @& ByteArray) : IO Unit := do
+  if h.data?.isSome then notWritable
   let pos ← h.pos.modifyGet fun n => (n, n + b.size)
   Files.write h.file pos b
 
-def Output.putStr (h : @& Output) (s : @& String) : IO Unit := h.write s.toUTF8
-def Output.flush (_ : @& Output) : IO Unit := return
+def Handle.putStr (h : @& Handle) (s : @& String) : IO Unit := h.write s.toUTF8
+def Handle.flush (_ : @& Handle) : IO Unit := return
+
+/-- Up to `n` bytes from where the last read stopped; none at the end. -/
+def Handle.read (h : @& Handle) (n : USize) : IO ByteArray := do
+  let some d := h.data? | notReadable
+  let pos ← h.pos.modifyGet fun i => (i, min d.size (i + n.toNat))
+  return d.extract pos (min d.size (pos + n.toNat))
+
+/-- The next line, with its line break if it has one; the empty string at the end. -/
+def Handle.getLine (h : @& Handle) : IO String := do
+  let some d := h.data? | notReadable
+  let pos ← h.pos.get
+  let mut i := pos
+  while i < d.size && d[i]! != 10 do
+    i := i + 1
+  let stop := if i < d.size then i + 1 else i
+  h.pos.set stop
+  match String.fromUTF8? (d.extract pos stop) with
+  | some s => return s
+  | none => throw (.userError "the file is not text in UTF-8")
 
 /-- What a compiled file says about the Lean that wrote it, which reads only its own. -/
 def leanVersion : String := "4.37.0-rc1"

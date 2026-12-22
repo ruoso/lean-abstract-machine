@@ -20,6 +20,8 @@ const BLOCK: usize = 4096;
 /// A file, and what has been read of it.
 pub struct Region {
     path: String,
+    /// Open from the start of the run.
+    file: File,
     /// When the file was last changed, to notice if it is while the program runs.
     changed: Option<SystemTime>,
     base: u64,
@@ -160,6 +162,7 @@ impl Region {
         }
         Ok(Region {
             path: path.into(),
+            file,
             changed: about.modified().ok(),
             base,
             size,
@@ -173,9 +176,9 @@ impl Region {
         })
     }
 
-    /// Read from the file. It isn't kept open, because there can be more files than may be open.
+    /// Read from the file, which stays open from the start, so that nothing is opened later.
     fn read(&self, to: &mut [u8], at: usize) -> Result<(), String> {
-        let file = File::open(&self.path).map_err(|e| e.to_string())?;
+        let file = &self.file;
         let about = file.metadata().map_err(|e| e.to_string())?;
         if about.len() != self.size as u64 || about.modified().ok() != self.changed {
             return Err("changed while the program ran".into());

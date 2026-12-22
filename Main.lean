@@ -20,6 +20,8 @@ after a line with the name `MODULE` if there is one.
   writes with it. `--ilean=PATH` and `--c=PATH` have it write what `lean -i` and `lean -c` write,
   and `--export=PATH` the export for proof checkers, instead of to the standard output. The
   program can write only these files, which are opened before it starts.
+* `--answers=PATH` answers the program's requests for files as the host did in a run that recorded
+  them there (`LeanMachine.AsLean`). Without it there are none.
 * `--trace` says where the program was when it trapped.
 * `--at=N` says where it is after `N` steps, for any number of such options.
 * `leanmachine check FILE [MODULE...]` has Lean's kernel check what `compile` wrote for a
@@ -37,7 +39,10 @@ after a line with the name `MODULE` if there is one.
   and `--threads=N` gives each that many threads. With `--machine=PATH`, the machine in Rust at
   `PATH` compiles them instead, and with `--native` Lean itself. See `LeanMachine.Build`.
 * `leanmachine lean ARGS...` compiles a module as Lake asks `lean` to, with the compiler translated
-  to Rust, in the Rust package that `--compiler=DIR` names. See `LeanMachine.AsLean`.
+  to Rust, in the Rust package that `--compiler=DIR` names. It answers the program's requests for
+  files in the directories that `--read=DIR` names. The program runs in a sandbox, or with
+  `--sandbox=best` in as much of one as the system allows, or with `--sandbox=off` in none. See
+  `LeanMachine.AsLean`.
 * `leanmachine kernel MODULE...` compares the machine's kernel with Lean's own on the declarations
   of these modules, and with `--wrong` on wrong ones made from them.
 * `leanmachine prims PATH` writes the results of many primitive operations, for the same purpose.
@@ -166,9 +171,12 @@ unsafe def main (args : List String) : IO UInt32 := do
   let mainName :: rest := args | throw (.userError "usage: leanmachine MAIN [FILE [MODULE]]")
   if mainName == "lean" then
     let compiler : System.FilePath := ((options.findSome? (·.dropPrefix? "--compiler=")).map (·.toString)).getD "rust/target/compiler"
-    let r ← IO.ofExcept (AsLean.Request.parse (options.erase "lean" |>.filter (!·.startsWith "--compiler=")))
+    let roots := options.filterMap fun a => (a.dropPrefix? "--read=").map (·.toString : _ → System.FilePath)
+    let sandbox := ((options.findSome? (·.dropPrefix? "--sandbox=")).map (·.toString)).getD "require"
+    let ours (a : String) := a.startsWith "--compiler=" || a.startsWith "--read=" || a.startsWith "--sandbox="
+    let r ← IO.ofExcept (AsLean.Request.parse (options.erase "lean" |>.filter (!ours ·)))
     let fs ← AsLean.Functions.load (compiler / "functions")
-    return ← AsLean.run r fs (compiler / "target" / "release" / "program")
+    return ← AsLean.run r fs (compiler / "target" / "release" / "program") roots.toArray sandbox
   if mainName == "kernel" then
     initSearchPath (← findSysroot)
     let modules := (rest.map (·.toName)).toArray
@@ -291,13 +299,16 @@ unsafe def main (args : List String) : IO UInt32 := do
   let t2 ← IO.monoMsNow
   if modules.size > 0 then
     IO.eprintln s!"loaded {modules.size} modules, {ids} objects, {built.table.size} functions to call in {t2 - t1} ms"
+  let answers ← match options.findSome? (·.dropPrefix? "--answers=") with
+    | some p => IO.ofExcept (AsLean.readRecord (← IO.FS.readFile p.toString))
+    | none => pure #[]
   let wanted ← IO.ofExcept (Olean.outputFiles options)
   let outputs ← Olean.Outputs.open wanted
   let names := wanted.map (·.1)
   let args := if compiling then #[.str input, .array files, table, .array (names.map .str)] else #[.str input]
   let t1 := t2
   let initial : Unit → Cfg := fun _ =>
-    { control := .apply (.clo built.start #[]) args, ids, heap := { inputIds := ids, files := names.size } }
+    { control := .apply (.clo built.start #[]) args, ids, heap := { inputIds := ids, files := names.size, answers } }
   let rec go (n report : Nat) (shown : Nat) (outputs : Olean.Outputs) (c : Cfg) : IO UInt32 := do
     let (n, a) := loop prog report shown n c
     match a with

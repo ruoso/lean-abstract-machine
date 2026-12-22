@@ -12,8 +12,9 @@ use lean_machine::val::{Rc, Trap, Val};
 use lean_machine::{arguments, fail, olean, input, prim, with_stack, Outputs};
 use std::time::Instant;
 
-const USAGE: &str = "usage: lean-machine IMAGE [FILE [MODULE]] [--olean=PATH] [--ilean=PATH] [--c=PATH] [--export=PATH] [--trace] [--at=N]
-       lean-machine --prims PATH";
+const USAGE: &str = "usage: lean-machine IMAGE [FILE [MODULE]] [--olean=PATH] [--ilean=PATH] [--c=PATH] [--export=PATH] [--ask] [--sandbox=MODE] [--trace] [--at=N]
+       lean-machine --prims PATH
+       lean-machine --sandbox=MODE --sandbox-test=open|socket|exec|fork";
 
 fn main() {
     with_stack(None, || {
@@ -29,12 +30,18 @@ fn command(args: &[String]) -> Result<i32, String> {
             return prims(&read(path)?);
         }
     }
+    // The sandbox must end the program when it tries this.
+    if let Some(call) = args.iter().find_map(|a| a.strip_prefix("--sandbox-test=")) {
+        lean_machine::lock();
+        println!("{}", sandbox::forbidden(call));
+        return Ok(1);
+    }
     let trace = args.iter().any(|a| a == "--trace");
     let mut stops = vec![];
     for a in args {
         if let Some(n) = a.strip_prefix("--at=") {
             stops.push(n.parse::<u64>().map_err(|e| format!("{a}: {e}"))?);
-        } else if a.starts_with("--") && a != "--trace" && !Outputs::is_option(a) {
+        } else if a.starts_with("--") && a != "--trace" && !Outputs::is_option(a) && !lean_machine::ask_option(a) && lean_machine::sandbox_option(a).transpose()?.is_none() {
             return Err(USAGE.into());
         }
     }
@@ -52,6 +59,7 @@ fn command(args: &[String]) -> Result<i32, String> {
     let (files, outputs) = Outputs::open(args)?;
     let (args, ids) = arguments(&image, input, None, 1, &outputs)?;
     eprintln!("files opened in {} ms", t.elapsed().as_millis());
+    lean_machine::lock();
 
     let t = Instant::now();
     let mut m = Machine::new(&prog, ids);

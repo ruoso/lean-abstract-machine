@@ -142,7 +142,11 @@ lakeBuild() {
   local d="$out/lake" f m n=0 found
   bad() { echo "FAILED: lake: $1"; return 1; }
   mkdir -p "$d"; cp -r tests/project "$d/lean"; cp -r tests/project "$d/machine"
-  sh scripts/sysroot.sh "$d/toolchain" > "$d/sysroot.log" 2>&1 || { bad "no toolchain"; cat "$d/sysroot.log"; return 1; }
+  cp lean-toolchain "$d/lean/"; cp lean-toolchain "$d/machine/"
+  # Outside the projects, which Proj/Escape.lean reads, directly and by a link in the project.
+  echo secret > "$d/secret.txt"
+  for p in lean machine; do ln -s ../../../secret.txt "$d/$p/Proj/data/link.txt"; done
+  sh scripts/sysroot.sh "$d/toolchain" --read="$d/machine" > "$d/sysroot.log" 2>&1 || { bad "no toolchain"; cat "$d/sysroot.log"; return 1; }
   (cd "$d/lean" && lake build) > "$d/lean.log" 2>&1 || { bad "Lean fails"; cat "$d/lean.log"; return 1; }
   (cd "$d/machine" && LEAN_SYSROOT="$d/toolchain" LAKE_OVERRIDE_LEAN=true lake build) > "$d/machine.log" 2>&1 ||
     { bad "not built"; cat "$d/machine.log"; return 1; }
@@ -152,17 +156,35 @@ lakeBuild() {
   done
   [ "$n" -gt 0 ] || { bad "no files"; return 1; }
   # Lake shows the same messages as for Lean.
-  local msg="InitOption.lean:"
-  grep -F "$msg" "$d/lean.log" | sed "s|$d/lean|DIR|g" > "$d/lean.msgs"
-  grep -F "$msg" "$d/machine.log" | sed "s|$d/machine|DIR|g" > "$d/machine.msgs"
+  local msg="(InitOption|Reads).lean:"
+  grep -E "$msg" "$d/lean.log" | sed "s|$d/lean|DIR|g" > "$d/lean.msgs"
+  grep -E "$msg" "$d/machine.log" | sed "s|$d/machine|DIR|g" > "$d/machine.msgs"
   [ -s "$d/lean.msgs" ] && cmp -s "$d/lean.msgs" "$d/machine.msgs" ||
     { bad "other messages than Lean's"; diff "$d/lean.msgs" "$d/machine.msgs"; return 1; }
-  for m in Base:Init Left:Proj.Base Right:Proj.Base Top:Proj.Left,Proj.Right Options:Proj.Base InitOption:Lean; do
+  # Lean reads the file outside the project, and the machine does not.
+  [ "$(grep -cF 'Escape.lean:' "$d/lean.log")" = 2 ] && ! grep -F 'Escape.lean:' "$d/lean.log" | grep -qv secret ||
+    { bad "Lean does not read the file outside"; grep -F Escape.lean: "$d/lean.log"; return 1; }
+  [ "$(grep -cF 'Escape.lean:' "$d/machine.log")" = 2 ] && ! grep -F 'Escape.lean:' "$d/machine.log" | grep -qv refused ||
+    { bad "the machine reads the file outside"; grep -F Escape.lean: "$d/machine.log"; return 1; }
+  # Each request is recorded, with its answer.
+  local reads="$d/machine/.lake/build/lib/lean/Proj"
+  python3 -I - "$reads/Reads.reads" "$reads/Escape.reads" "$d/machine" <<'END' || { bad "not the reads expected"; cat "$reads"/*.reads; return 1; }
+import json, sys
+reads, escape = ([json.loads(l) for l in open(p)] for p in sys.argv[1:3])
+root = sys.argv[3]
+seen = {r["path"]: r for r in reads}
+assert seen[root + "/Proj/data/note.txt"]["text"] == "first line\nsecond line\n", seen
+assert seen["Proj/data/note.txt"]["text"] == "first line\nsecond line\n", seen
+assert seen["Proj/data"] == {"path": "Proj/data", "dir": True}, seen
+assert seen["Proj/data/missing.txt"] == {"path": "Proj/data/missing.txt"}, seen
+assert [r["path"] for r in escape] == ["../secret.txt", "Proj/data/link.txt"] and all(len(r) == 1 for r in escape), escape
+END
+  for m in Base:Init Left:Proj.Base Right:Proj.Base Top:Proj.Left,Proj.Right Options:Proj.Base InitOption:Lean Reads:Init Escape:Init; do
     f="$d/machine/.lake/build/lib/lean/Proj/${m%%:*}.ndjson"; m=${m#*:}
     LEAN_PATH="$d/machine/.lake/build/lib/lean" "$exe" check "$f" ${m//,/ } > "$d/check" 2>&1 ||
       { bad "${f##*/} rejected"; cat "$d/check"; return 1; }
   done
-  echo "ok: lake: 6 modules, the same $n files as Lean, exports accepted"
+  echo "ok: lake: 8 modules, the same $n files as Lean, exports accepted, files read only in the project"
 }
 lakeBuild || echo lake >> "$out/failures"
 test ! -e "$out/failures"

@@ -61,6 +61,10 @@ inductive Sys where
   | endInit
   /-- Make a constructor, given its tag, an array of fields and the number of scalar bytes. -/
   | mkCtor
+  /-- Ask the host for a file, given its path. The answer is bytes: 0 for none, 1 for a
+  directory, or 2 followed by the file's bytes. Here the answers are part of the input, as the host
+  gave them in a run that it recorded; a path not among them has none. -/
+  | askFile
   deriving Repr, BEq
 
 inductive Expr where
@@ -190,6 +194,8 @@ structure Heap where
   files : Nat := 0
   /-- Writes to them that the host has yet to carry out: file, position and bytes. -/
   writes : Array (Nat × Nat × ByteArray) := #[]
+  /-- What the host answers when asked for a file, by path, as `askFile` gives it. -/
+  answers : Array (String × ByteArray) := #[]
   initialized : Bool := false
   /-- The last allocation number in the input, which is plain data. -/
   inputIds : Nat := 0
@@ -481,6 +487,9 @@ def Sys.eval (t : TaskId) (op : Sys) (args : Array Val) (ids : Nat) (h : Heap) :
     let fs ← fs.array?; let n ← n.nat?
     return (.ctor (← tag.nat?) fs (if n = 0 then .empty else zeros n) (ids + 1), ids + 1, h)
   | .endInit, #[] => .ok (.unit, ids, { h with initialized := true })
+  | .askFile, #[p] => do
+    let p ← p.str?
+    return (.bytes ((h.answers.find? (·.1 == p)).map (·.2) |>.getD ⟨#[0]⟩), ids, h)
   | _, _ => .error .primArity
 
 /-- The thread that a stack belongs to: the cell that will hold its result, plus 1. -/

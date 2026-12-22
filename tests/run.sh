@@ -258,6 +258,55 @@ run compare imports tests/Imports.lean Imports Init
 run compare library tests/UsesLib.lean UsesLib Init Lib
 run compare lib tests/Lib.lean tests.Lib Init
 run chain
+# The host's answers to requests for files, as recorded: the machine finds what Lean finds.
+reads() {
+  printf '%s\n' tests/Lib.lean tests tests/Missing.txt tests/project/Proj/data/note.txt > "$out/reads.in"
+  python3 -I - "$out/reads.in" > "$out/reads.record" <<'END'
+import json, os, sys
+for p in open(sys.argv[1]).read().split():
+    r = {"path": p}
+    if os.path.isdir(p): r["dir"] = True
+    elif os.path.isfile(p): r["text"] = open(p, encoding="utf-8").read()
+    print(json.dumps(r))
+END
+  "$exe" reads "$out/reads.in" --native > "$out/reads.native" 2>/dev/null || { bad "reads: Lean fails"; return 1; }
+  machine reads "$out/reads.in" --answers="$out/reads.record" > "$out/reads.machine" 2> "$out/reads.err" ||
+    { bad "reads: the machine fails"; tail -3 "$out/reads.err"; return 1; }
+  cmp -s "$out/reads.native" "$out/reads.machine" || { bad "reads: not what Lean finds"; diff "$out/reads.native" "$out/reads.machine"; return 1; }
+  # Without answers, there are no files.
+  machine reads "$out/reads.in" > "$out/reads.none" 2> /dev/null
+  [ "$(grep -c 'no such file' "$out/reads.none")" = 4 ] || { bad "reads: files without answers"; cat "$out/reads.none"; return 1; }
+  ok "reads: what Lean finds, from the answers recorded, and nothing without"
+}
+run reads
+# The sandbox ends the program at each call that it does not allow, and a compiler in it does the same.
+sandboxed() {
+  local c code p
+  for c in open socket exec fork; do
+    "$rust" --sandbox=require --sandbox-test=$c > "$out/sandbox.$c" 2>&1; code=$?
+    [ "$code" = 159 ] || { bad "sandbox: $c not stopped ($code): $(cat "$out/sandbox.$c")"; return 1; }
+  done
+  "$exe" compile tests/Lib.lean Lib --image="$out/sandbox.img" 2> /dev/null || { bad "sandbox: no image"; return 1; }
+  for p in free sandbox; do
+    local opt=(); [ $p = sandbox ] && opt=(--sandbox=require)
+    (ulimit -s unlimited; timeout 1800 "$rust" "$out/sandbox.img" tests/Lib.lean Lib --olean="$out/$p.olean" "${opt[@]}") \
+      > "$out/$p.out" 2> "$out/$p.err" || { bad "sandbox: $p: fails"; tail -3 "$out/$p.err"; return 1; }
+  done
+  rm "$out/sandbox.img"
+  grep -q '^sandbox: namespaces and an empty root, system calls filtered$' "$out/sandbox.err" ||
+    { bad "sandbox: not all of it"; grep sandbox: "$out/sandbox.err"; return 1; }
+  # What the program would remove, the host removes.
+  python3 -I - "$out/sandbox.err" <<'END'
+import os, re, sys
+b = open(sys.argv[1], "rb").read()
+for m in re.finditer(rb"\x01remove (\d+)\n", b):
+    os.remove(b[m.end():m.end() + int(m.group(1))].decode())
+END
+  cmp -s "$out/free.out" "$out/sandbox.out" && sameFiles "$out/free.olean" "$out/sandbox.olean" > /dev/null ||
+    { bad "sandbox: not the same as without"; return 1; }
+  ok "sandbox: opening files, sockets, programs and forks end the program, and Lib compiles the same in it"
+}
+run sandboxed
 run corrupted
 run project project --machine="$PWD/$rust"
 run rejected tests/Wrong.lean Wrong 4:38

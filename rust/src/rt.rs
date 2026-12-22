@@ -184,7 +184,7 @@ pub struct Rt {
     held: (u32, u32, [Val; OUT]),
 }
 
-const USAGE: &str = "usage: PROGRAM [--threads=N] [--args=IMAGE] [--olean=PATH] [--ilean=PATH] [--c=PATH] [--export=PATH] [FILE [MODULE]]";
+const USAGE: &str = "usage: PROGRAM [--threads=N] [--args=IMAGE] [--olean=PATH] [--ilean=PATH] [--c=PATH] [--export=PATH] [--ask] [--sandbox=MODE] [FILE [MODULE]]";
 
 /// Run a program, starting with `start`. The image on the command line has no code, only arguments.
 pub fn main_(parts: &'static [&'static Part], start: Entry) -> ! {
@@ -220,6 +220,7 @@ pub fn main_(parts: &'static [&'static Part], start: Entry) -> ! {
         }
         let (files, names) = crate::Outputs::open(&outputs).unwrap_or_else(|e| crate::fail(&e));
         let (mut args, ids) = arguments(&args, image, index, threads, &names).unwrap_or_else(|e| crate::fail(&e));
+        crate::lock();
         // It is there until the program ends.
         let mut m = Rt::new(Box::leak(Box::new(Shared::new(threads, ids, fns, files))));
         m.enter();
@@ -237,6 +238,9 @@ fn options() -> Result<(Vec<String>, Option<String>, usize, Vec<String>), String
             image = Some(path.to_string());
         } else if crate::Outputs::is_option(&a) {
             outputs.push(a);
+        } else if crate::ask_option(&a) {
+        } else if let Some(m) = crate::sandbox_option(&a) {
+            m?;
         } else if let Some(n) = a.strip_prefix("--threads=") {
             threads = Some(n.parse().ok().filter(|n| *n > 0).ok_or(USAGE)?);
         } else if a.starts_with("--") {
@@ -768,6 +772,7 @@ impl Rt {
                 let _ = lock(&self.shared.out).write_all(x.as_str()?.as_bytes());
                 Val::UNIT
             }
+            (Sys::AskFile, 1) => Val::Bytes(Rc::new(crate::ask_file(x.as_str()?))),
             (Sys::WriteFile, 3) => {
                 lock(&self.shared.files).write(&x, &y, &z)?;
                 Val::UNIT
