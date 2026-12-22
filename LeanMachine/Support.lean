@@ -233,7 +233,22 @@ unsafe def exprEqual (a b : @& Expr) : Bool := (exprEqAux true a b).run' {}
 def levelKind : Level → Nat
   | .zero => 0 | .succ _ => 1 | .max .. => 2 | .imax .. => 3 | .param _ => 4 | .mvar _ => 5
 
-def nameLt (a b : Name) : Bool := (Name.cmp a b) == .lt
+/-- The order of names in Lean's runtime: component by component from the root, numbers before
+strings, a name before those it is a prefix of. `Name.lt` compares prefixes first, which differs
+for names of other lengths: `Nat` is before `Mathlib.ArgReorder` for it, and after for the
+runtime. -/
+def nameLt (a b : Name) : Bool :=
+  go a.components b.components
+where
+  go : List Name → List Name → Bool
+    | [], [] => false
+    | [], _ => true
+    | _, [] => false
+    | x :: xs, y :: ys => match x, y with
+      | .str _ s, .str _ t => if s < t then true else if t < s then false else go xs ys
+      | .num _ i, .num _ j => if i < j then true else if j < i then false else go xs ys
+      | .num .., _ => true
+      | _, _ => false
 
 unsafe def levelLt (useHash : Bool) (a b : Level) : Bool :=
   if ptrEq a b then false

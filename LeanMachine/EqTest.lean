@@ -136,4 +136,33 @@ unsafe def compareSharing (env : Environment) (p : Name → Bool) : IO Unit := d
 #eval show CoreM Unit from do
   unsafe compareSharing (← getEnv) fun n => n.hash % 200 == 0
 
+/-! ## Order
+
+`Expr.lt` and `Expr.quickLt` sort terms, for example the atoms of a sum that `grind` normalizes,
+so the order shows in proofs. Lean's runtime compares names component by component from the root,
+which is not the order of `Name.lt`. Terms from the library, and constants, free variables and
+metavariables named after them, are compared with each other. -/
+
+unsafe def compareOrder (env : Environment) (p : Name → Bool) : IO Unit := do
+  let mut terms : Array Expr := #[]
+  for (n, c) in env.constants.toList do
+    unless p n do continue
+    terms := terms.push (.const n []) |>.push (.fvar ⟨n⟩) |>.push (.mvar ⟨n⟩)
+    let mut e := c.type
+    for _ in [0:3] do
+      terms := terms.push e
+      e := match e with | .forallE _ d _ _ => d | .app f _ => f | _ => e
+  let mut pairs := 0
+  for a in terms do
+    for b in terms do
+      pairs := pairs + 1
+      if Support.exprLt a b != a.lt b then
+        throw (.userError s!"lt differs on {a} and {b}: Lean {a.lt b}")
+      if Support.exprQuickLt a b != a.quickLt b then
+        throw (.userError s!"quickLt differs on {a} and {b}: Lean {a.quickLt b}")
+  IO.println s!"order: {terms.size} terms, {pairs} pairs, the same as Lean"
+
+#eval show CoreM Unit from do
+  unsafe compareOrder (← getEnv) fun n => n.hash % 2000 == 0
+
 end LeanMachine.EqTest
