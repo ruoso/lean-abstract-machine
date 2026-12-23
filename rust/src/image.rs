@@ -162,6 +162,16 @@ impl<'a> Reader<'a> {
         Ok(b)
     }
     pub fn nat(&mut self) -> Read<Val> {
+        // Numbers of up to 63 bits, which is nearly all of them, without allocating.
+        let (start, mut x) = (self.p, 0u64);
+        for k in 0..9 {
+            let b = self.byte()?;
+            x |= ((b & 127) as u64) << (7 * k);
+            if b < 128 {
+                return Ok(Val::Nat(x));
+            }
+        }
+        self.p = start;
         let (mut digits, mut bit) = (vec![0u64], 0usize);
         loop {
             let b = self.byte()?;
@@ -234,15 +244,22 @@ impl<'a> Reader<'a> {
             5 => {
                 let tag: u16 = self.small()?;
                 let id = self.u64()?;
-                let fields = self.all(Self::val)?;
+                // Up to 8 fields, which `Val::ctor` keeps in place, are read without a vector.
+                let n: usize = self.small()?;
+                let mut few: [Val; 8] = Default::default();
+                let mut many = vec![];
+                for i in 0..n {
+                    let v = self.val()?;
+                    if n <= few.len() { few[i] = v } else { many.push(v) }
+                }
                 let scalars = self.raw()?;
-                if fields.is_empty() && scalars.is_empty() && id == 0 {
+                if n == 0 && scalars.is_empty() && id == 0 {
                     return Ok(Val::Enum(tag as u64));
                 }
                 let number = if id == 0 { 0 } else { id + self.ids };
-                let mut it = fields.into_iter();
                 let head = Head::new(tag as u32, number, Scalars::of(scalars));
-                let v = Val::ctor(head, it.len(), |_| it.next().unwrap_or_default());
+                let mut many = many.into_iter();
+                let v = Val::ctor(head, n, |i| if n <= few.len() { std::mem::take(&mut few[i]) } else { many.next().unwrap_or_default() });
                 if id != 0 {
                     self.seen.insert(id, v.clone());
                 }
@@ -630,11 +647,23 @@ mod tests {
 
     #[test]
     fn numbers_round_trip() {
-        for digits in [vec![], vec![1], vec![127], vec![128], vec![300], vec![u64::MAX], vec![0, 1], vec![5, u64::MAX, 7]] {
+        for digits in [vec![], vec![1], vec![127], vec![128], vec![300], vec![u64::MAX], vec![0, 1], vec![5, u64::MAX, 7],
+            vec![(1 << 62) - 1], vec![1 << 62], vec![(1 << 63) - 1], vec![1 << 63]] {
             assert_eq!(nat(&enc(digits.clone())), Ok(digits.clone()), "{digits:?}");
         }
         for n in [0u64, 1, 127, 128, 16383, 16384, 1 << 40, u64::MAX] {
             assert_eq!(Reader::new(&enc(vec![n])).u64(), Ok(n));
+        }
+    }
+
+    #[test]
+    fn numbers_written_with_more_bytes_than_needed() {
+        // Zeros in the high digits, past the bytes that small numbers take, and before.
+        let mut long = vec![0x85];
+        long.extend([0x80; 10]);
+        long.push(0);
+        for (b, n) in [(&[0x80, 0][..], vec![]), (&[0x81, 0x80, 0], vec![1]), (&long, vec![5])] {
+            assert_eq!(nat(b), Ok(n.clone()), "{b:?}");
         }
     }
 
