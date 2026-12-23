@@ -221,7 +221,8 @@ unsafe def exprEqAux (binders : Bool) (a b : Expr) : StateM PairSet Bool := do
   | .letE n t v b nd, .letE n' t' v' b' nd' =>
     if nd != nd' || binders && n != n' then return false
     exprEqAux binders t t' <&&> exprEqAux binders v v' <&&> exprEqAux binders b b'
-  | .mdata m e, .mdata m' e' => exprEqAux binders e e' <&&> return m == m'
+  -- In order, as `expr_eq_fn.cpp` compares them, not with `KVMap`'s `==`, which ignores it.
+  | .mdata m e, .mdata m' e' => exprEqAux binders e e' <&&> return m.entries == m'.entries
   | .proj s i e, .proj s' i' e' =>
     if i != i' || s != s' then return false
     exprEqAux binders e e'
@@ -229,6 +230,17 @@ unsafe def exprEqAux (binders : Bool) (a b : Expr) : StateM PairSet Bool := do
 
 unsafe def exprEqv (a b : @& Expr) : Bool := (exprEqAux false a b).run' {}
 unsafe def exprEqual (a b : @& Expr) : Bool := (exprEqAux true a b).run' {}
+
+/-- The machine's operation `exprEq`: `1` if equal, `0` if not, `2` if it cannot tell. Only on the
+machine, which is why `exprEqv` above stays, for Lean's own runtime. -/
+@[extern "lean_machine_expr_eqv"] opaque exprEqvPrim (a b : @& Expr) : UInt8
+@[extern "lean_machine_expr_equal"] opaque exprEqualPrim (a b : @& Expr) : UInt8
+
+/-- `exprEqv` and `exprEqual`, by the machine's operation, and by them where it cannot tell. -/
+unsafe def exprEqvFast (a b : @& Expr) : Bool :=
+  match exprEqvPrim a b with | 0 => false | 1 => true | _ => exprEqv a b
+unsafe def exprEqualFast (a b : @& Expr) : Bool :=
+  match exprEqualPrim a b with | 0 => false | 1 => true | _ => exprEqual a b
 
 def levelKind : Level → Nat
   | .zero => 0 | .succ _ => 1 | .max .. => 2 | .imax .. => 3 | .param _ => 4 | .mvar _ => 5

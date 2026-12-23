@@ -98,6 +98,7 @@ def prim : Prim → UInt8 × UInt8 × UInt8
   | .objField => (45, 0, 0) | .objSetField => (46, 0, 0) | .objSetTag => (47, 0, 0)
   | .objScalar => (48, 0, 0) | .objSetScalar => (49, 0, 0)
   | .promiseResult => (50, 0, 0) | .firstScalar => (51, 0, 0) | .nameEq => (52, 0, 0)
+  | .exprEq b => (102, if b then 1 else 0, 0)
   | .strOfList => (53, 0, 0) | .strAppend => (54, 0, 0) | .strPush => (55, 0, 0)
   | .strLength => (56, 0, 0) | .strByteSize => (57, 0, 0) | .strEq => (58, 0, 0)
   | .strLt => (59, 0, 0) | .strCompare => (60, 0, 0) | .strHash => (61, 0, 0)

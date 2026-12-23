@@ -94,6 +94,8 @@ pub enum Prim {
     PromiseResult,
     FirstScalar,
     NameEq,
+    /// Equality of Lean's expressions, with that of binders' names and kinds if true.
+    ExprEq(bool),
     StrOfList,
     StrAppend,
     StrPush,
@@ -214,6 +216,7 @@ impl Prim {
             50 => PromiseResult,
             51 => FirstScalar,
             52 => NameEq,
+            102 => ExprEq(a != 0),
             53 => StrOfList,
             54 => StrAppend,
             55 => StrPush,
@@ -611,6 +614,206 @@ pub fn name_eq(a: &Val, b: &Val) -> Res<bool> {
     }
 }
 
+/// Equality of Lean's expressions, as `exprEq` in `LeanMachine/Prim.lean` says: 1 if equal, 0 if
+/// not, 2 if it cannot tell. As in Lean's runtime, it remembers pairs of deep terms that it has
+/// begun to compare, which only saves time: a pair met again has been found equal, or the whole
+/// comparison ended.
+pub fn expr_eq(binders: bool, a: &Val, b: &Val) -> u64 {
+    let mut eq = ExprEq { binders, seen: None };
+    match eq.expr(a, b) {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => 2,
+    }
+}
+
+struct ExprEq {
+    binders: bool,
+    seen: Option<std::collections::HashSet<(u64, u64)>>,
+}
+
+/// A constructor as its tag, scalars, fields and allocation number.
+#[inline(always)]
+fn ctor_view(v: &Val) -> Option<(u32, &[u8], &[Val], u64)> {
+    match v {
+        Val::Enum(t) => Some((*t as u32, &[], &[], 0)),
+        _ => v.parts().map(|(h, fs)| (h.tag(), h.scalars.bytes(), fs, h.id())),
+    }
+}
+
+/// A single-field structure around a name, such as `FVarId`, or the name itself.
+fn unwrap_name(v: &Val) -> &Val {
+    match ctor_view(v) {
+        Some((0, [], [n], _)) => n,
+        _ => v,
+    }
+}
+
+fn is_nil(v: &Val) -> bool {
+    matches!(v, Val::Nat(0)) || matches!(ctor_view(v), Some((0, _, [], _)))
+}
+
+fn nat_eq(x: &Val, y: &Val) -> Option<bool> {
+    match (x.view(), y.view()) {
+        (x @ (Val::Nat(_) | Val::BigNat(_)), y @ (Val::Nat(_) | Val::BigNat(_))) => nat_cmp(x, y).ok().map(|o| o.is_eq()),
+        _ => None
+    }
+}
+
+fn name_eqv(x: &Val, y: &Val) -> Option<bool> {
+    name_eq(unwrap_name(x), unwrap_name(y)).ok()
+}
+
+/// Both have 8 bytes of data first: whether they are the same.
+fn same_data(s: &[u8], t: &[u8]) -> Option<bool> {
+    (s.len() >= 8 && t.len() >= 8).then(|| s[..8] == t[..8])
+}
+
+macro_rules! all {
+    ($($e:expr),+) => {{ $( if !$e? { return Some(false); } )+ Some(true) }};
+}
+
+/// `Level.zero` is a scalar in Lean's runtime, which computes its data when asked; here it may also
+/// be an object without fields. It is the only level with tag 0.
+fn level_zero(v: &Val) -> bool {
+    matches!(v, Val::Nat(0)) || matches!(ctor_view(v), Some((0, _, [], _)))
+}
+
+fn level_eq(a: &Val, b: &Val) -> Option<bool> {
+    match (level_zero(a), level_zero(b)) {
+        (true, true) => return Some(true),
+        (true, false) | (false, true) => return Some(false),
+        _ => {}
+    }
+    let ((s, hs, ps, i), (t, ht, qs, j)) = (ctor_view(a)?, ctor_view(b)?);
+    if i == j && i != 0 {
+        return Some(true);
+    }
+    if !same_data(hs, ht)? || s != t {
+        return Some(false);
+    }
+    match (s, ps, qs) {
+        (0, [], []) => Some(true),
+        (1, [x], [y]) => level_eq(x, y),
+        (2 | 3, [x, x2], [y, y2]) => all!(level_eq(x, y), level_eq(x2, y2)),
+        (4 | 5, [x], [y]) => name_eqv(x, y),
+        _ => None,
+    }
+}
+
+fn levels_eq(mut a: &Val, mut b: &Val) -> Option<bool> {
+    loop {
+        match (is_nil(a), is_nil(b)) {
+            (true, true) => return Some(true),
+            (false, false) => {}
+            _ => return Some(false),
+        }
+        let ((1, _, [x, xs], _), (1, _, [y, ys], _)) = (ctor_view(a)?, ctor_view(b)?) else { return None };
+        if !level_eq(x, y)? {
+            return Some(false);
+        }
+        (a, b) = (xs, ys);
+    }
+}
+
+fn literal_eq(a: &Val, b: &Val) -> Option<bool> {
+    match (ctor_view(a)?, ctor_view(b)?) {
+        ((0, _, [x], _), (0, _, [y], _)) => nat_eq(x, y),
+        ((1, _, [x], _), (1, _, [y], _)) => match (x.view(), y.view()) {
+            (Val::Str(x), Val::Str(y)) => Some(x == y),
+            _ => None,
+        },
+        ((s, ..), (t, ..)) if s != t => Some(false),
+        _ => None,
+    }
+}
+
+/// `DataValue`'s `==`, for strings, booleans, names and numbers.
+fn data_value_eq(a: &Val, b: &Val) -> Option<bool> {
+    match (ctor_view(a)?, ctor_view(b)?) {
+        ((s, ..), (t, ..)) if s != t => Some(false),
+        ((0, _, [x], _), (0, _, [y], _)) => match (x.view(), y.view()) {
+            (Val::Str(x), Val::Str(y)) => Some(x == y),
+            _ => None,
+        },
+        ((1, [x, ..], [], _), (1, [y, ..], [], _)) => Some(x == y),
+        ((2, _, [x], _), (2, _, [y], _)) => name_eq(x, y).ok(),
+        ((3, _, [x], _), (3, _, [y], _)) => nat_eq(x, y),
+        _ => None,
+    }
+}
+
+/// The entries of two `KVMap`s, lists of pairs of a name and a value, the same in order, as
+/// `expr_eq_fn.cpp` compares them.
+fn kvmap_eq(mut a: &Val, mut b: &Val) -> Option<bool> {
+    let mut known = true;
+    loop {
+        match (is_nil(a), is_nil(b)) {
+            (true, true) => return known.then_some(true),
+            (false, false) => {}
+            _ => return Some(false),
+        }
+        let ((1, _, [e, xs], _), (1, _, [e2, ys], _)) = (ctor_view(a)?, ctor_view(b)?) else { return None };
+        let ((0, _, [k, v], _), (0, _, [k2, v2], _)) = (ctor_view(e)?, ctor_view(e2)?) else { return None };
+        match (name_eq(k, k2).ok()?, data_value_eq(v, v2)) {
+            (false, _) | (_, Some(false)) => return Some(false),
+            (_, None) => known = false,
+            _ => {}
+        }
+        (a, b) = (xs, ys);
+    }
+}
+
+impl ExprEq {
+    fn expr(&mut self, a: &Val, b: &Val) -> Option<bool> {
+        let ((s, hs, ps, i), (t, ht, qs, j)) = (ctor_view(a)?, ctor_view(b)?);
+        if i == j && i != 0 {
+            return Some(true);
+        }
+        if !same_data(hs, ht)? || s != t {
+            return Some(false);
+        }
+        // The approximate depth, as `exprEqAux` in `LeanMachine/Support.lean` decides.
+        if hs[4] >= 6 && i != 0 && j != 0 && !self.seen.get_or_insert_with(Default::default).insert((i, j)) {
+            return Some(true);
+        }
+        let byte = |s: &[u8], k: usize| s.get(k).copied();
+        match (s, ps, qs) {
+            (0, [x], [y]) => nat_eq(x, y),
+            (1 | 2, [x], [y]) => name_eqv(x, y),
+            (3, [x], [y]) => level_eq(x, y),
+            (4, [n, us], [m, vs]) => all!(name_eqv(n, m), levels_eq(us, vs)),
+            (5, [f, x], [g, y]) => all!(self.expr(x, y), self.expr(f, g)),
+            (6 | 7, [n, d, e], [n2, d2, e2]) => {
+                if self.binders {
+                    if !(name_eqv(n, n2)? && byte(hs, 8) == byte(ht, 8)) {
+                        return Some(false);
+                    }
+                }
+                all!(self.expr(d, d2), self.expr(e, e2))
+            }
+            (8, [n, ty, v, e], [n2, ty2, v2, e2]) => {
+                if byte(hs, 8) != byte(ht, 8) || self.binders && !name_eqv(n, n2)? {
+                    return Some(false);
+                }
+                all!(self.expr(ty, ty2), self.expr(v, v2), self.expr(e, e2))
+            }
+            (9, [x], [y]) => literal_eq(x, y),
+            (10, [m, e], [m2, e2]) => {
+                if !self.expr(e, e2)? {
+                    return Some(false);
+                }
+                match (ctor_view(m), ctor_view(m2)) {
+                    (Some((.., k)), Some((.., k2))) if k == k2 && k != 0 => Some(true),
+                    _ => kvmap_eq(m, m2),
+                }
+            }
+            (11, [n, x, e], [n2, y, e2]) => all!(name_eqv(n, n2), nat_eq(x, y), self.expr(e, e2)),
+            _ => None
+        }
+    }
+}
+
 /// What Lean reads at a position that is not the start of a character.
 const DEFAULT_CHAR: char = 'A';
 
@@ -859,6 +1062,7 @@ pub fn look2(p: Prim, x: &Val, y: &Val) -> Res<Val> {
         MixHash => Val::num(Ty::U64, mix_hash(x.uint(Ty::U64)?, y.uint(Ty::U64)?)),
         MixHash32 => Val::num(Ty::U32, mix_hash32(x.uint(Ty::U32)? as u32, y.uint(Ty::U32)? as u32) as u64),
         NameEq => Val::bool(name_eq(x, y)?),
+        ExprEq(binders) => Val::num(Ty::U8, expr_eq(binders, x, y)),
         ObjField => ctor_of(x)?.1.get(y.pos()?).cloned().ok_or(Trap::fieldOutOfRange)?,
         StrEq => Val::bool(x.as_str()? == y.as_str()?),
         StrLt => Val::bool(x.as_str()? < y.as_str()?),

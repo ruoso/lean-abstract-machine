@@ -71,7 +71,7 @@ fn command(args: &[String]) -> Result<i32, String> {
                 Stop::Limit => None,
                 s => Some(s),
             };
-            eprintln!("--- after {} steps, {} allocations", m.steps, m.ids);
+            eprintln!("--- after {} steps, {} allocations", m.steps, m.ids - ids);
             m.trace(&m.thread, Some(m.pc));
         }
     }
@@ -87,7 +87,8 @@ fn command(args: &[String]) -> Result<i32, String> {
     match stop {
         Stop::Finish(v) => {
             eprintln!("finished after {steps} steps, {ms} ms: {}", m.show(&v, 3));
-            eprintln!("finished, {} allocations", m.ids);
+            // Those that the program made, not those of its arguments.
+            eprintln!("finished, {} allocations", m.ids - ids);
             // The result of an `IO` action: the first constructor means success.
             Ok(if v.branch() == Ok(0) { 0 } else { 1 })
         }

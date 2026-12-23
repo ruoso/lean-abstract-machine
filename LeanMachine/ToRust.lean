@@ -120,7 +120,7 @@ def primRep : Prim → Option IntTy
   | .uintBin t _ | .uintNot t | .uintNeg t | .uintLog2 t | .uintOfNat t | .uintCast _ t
   | .sintBin t _ | .sintOfInt t => some t
   | .natCmp _ | .intCmp _ | .uintCmp .. | .sintCmp .. | .floatCmp _ | .floatIsNaN | .floatIsInf
-  | .boolAnd | .boolOr | .nameEq | .strEq | .strLt | .strCompare | .strAtEnd | .strIsValidPos
+  | .boolAnd | .boolOr | .nameEq | .exprEq _ | .strEq | .strLt | .strCompare | .strAtEnd | .strIsValidPos
   | .strGetByte _ | .strMemEq | .bytesGet _ | .bytesGetD | .bytesValid => some .u8
   | .strGet | .strGetFast | .mixHash32 | .float32ToBits => some .u32
   | .mixHash | .firstScalar | .strHash | .floatToBits | .floatToU64 => some .u64

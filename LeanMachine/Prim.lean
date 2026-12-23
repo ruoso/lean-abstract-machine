@@ -54,6 +54,11 @@ inductive Prim where
   | firstScalar
   /-- Equality of hierarchical names, which are lists of strings and numbers. -/
   | nameEq
+  /-- Equality of Lean's expressions, as `Expr.eqv` computes it, or with `binders` as `Expr.equal`
+  does, which also compares the names and kinds of binders: `1` if they are equal, `0` if not, and
+  `2` if it cannot tell, when their metadata differ or a value is not an expression. Lean's code
+  then decides (`LeanMachine.Support.exprEqvFast`). See `exprEq`. -/
+  | exprEq (binders : Bool)
   | strOfList | strAppend | strPush | strLength | strByteSize | strEq | strLt | strCompare | strHash
   | strGet | strGet? | strNext | strPrev | strAtEnd | strSet | strExtract | strIsValidPos
   /-- The variants that Lean calls only with a proof that the position is in range. -/
@@ -130,6 +135,136 @@ partial def nameEq (a b : Val) : Except CoreTrap Bool :=
       | #[p, .nat x], #[q, .nat y] => if x == y then nameEq p q else return false
       | _, _ => throw .notCtor
   | _, _ => throw .notCtor
+
+/-! ### Expressions
+
+What `exprEq` compares, in the layout of Lean's runtime: each constructor of `Expr` and of `Level`
+but `Level.zero`, which is a scalar, has the cached `data` of the term in its first 8 bytes of scalars, which include its hash; binders
+have their kind in the next byte, and `letE` whether it is dependent. Single-field structures such as
+`FVarId` may be the name itself or a constructor around it. Anything else makes the answer `none`. -/
+
+/-- A constructor: its tag, scalars, fields and allocation number. -/
+def ctorView? : Val → Option (Nat × ByteArray × Array Val × Nat)
+  | .ctor t fs s i => some (t, s, fs, i)
+  | _ => none
+
+def unwrapName : Val → Val
+  | v@(.ctor 0 #[n] s _) => if s.size == 0 then n else v
+  | v => v
+
+def natValEq : Val → Val → Option Bool
+  | .nat x, .nat y => some (x == y)
+  | _, _ => none
+
+def isNil : Val → Bool
+  | .nat 0 => true
+  | .ctor 0 #[] _ _ => true
+  | _ => false
+
+/-- The same first 8 bytes, or `none` if there are fewer. -/
+def sameData (s t : ByteArray) : Option Bool :=
+  if s.size < 8 || t.size < 8 then none
+  else some ((List.range 8).all fun k => s.get! k == t.get! k)
+
+def byteAt? (s : ByteArray) (k : Nat) : Option UInt8 := if k < s.size then some (s.get! k) else none
+
+def andThen (x : Option Bool) (y : Unit → Option Bool) : Option Bool :=
+  match x with
+  | some true => y ()
+  | r => r
+
+/-- `Level.zero` is a scalar in Lean's runtime, which computes its data when asked; here it may also
+be a constructor without fields. It is the only level with tag 0. -/
+def levelZero : Val → Bool
+  | .nat 0 => true
+  | .ctor 0 #[] _ _ => true
+  | _ => false
+
+partial def levelEqView (a b : Val) : Option Bool := do
+  match levelZero a, levelZero b with
+  | true, true => return true
+  | true, false | false, true => return false
+  | _, _ => pure ()
+  let (s, hs, ps, i) ← ctorView? a
+  let (t, ht, qs, j) ← ctorView? b
+  if i == j && i != 0 then return true
+  if !(← sameData hs ht) || s != t then return false
+  match s, ps, qs with
+  | 0, #[], #[] => return true
+  | 1, #[x], #[y] => levelEqView x y
+  | 2, #[x, x'], #[y, y'] | 3, #[x, x'], #[y, y'] => andThen (levelEqView x y) fun _ => levelEqView x' y'
+  | 4, #[x], #[y] | 5, #[x], #[y] => (nameEq (unwrapName x) (unwrapName y)).toOption
+  | _, _, _ => none
+
+partial def levelsEqView (a b : Val) : Option Bool :=
+  if isNil a && isNil b then some true
+  else if isNil a || isNil b then some false
+  else match a, b with
+    | .ctor 1 #[x, xs] _ _, .ctor 1 #[y, ys] _ _ => andThen (levelEqView x y) fun _ => levelsEqView xs ys
+    | _, _ => none
+
+def literalEq (a b : Val) : Option Bool :=
+  match a, b with
+  | .ctor 0 #[x] _ _, .ctor 0 #[y] _ _ => natValEq x y
+  | .ctor 1 #[.str x] _ _, .ctor 1 #[.str y] _ _ => some (x == y)
+  | .ctor s _ _ _, .ctor t _ _ _ => if s != t then some false else none
+  | _, _ => none
+
+/-- `DataValue`'s `==`, for strings, booleans, names and numbers. -/
+def dataValueEq (a b : Val) : Option Bool := do
+  let (s, hs, ps, _) ← ctorView? a
+  let (t, ht, qs, _) ← ctorView? b
+  if s != t then return false
+  match s, ps, qs with
+  | 0, #[.str x], #[.str y] => return x == y
+  | 1, #[], #[] => return byteAt? hs 0 == byteAt? ht 0
+  | 2, #[x], #[y] => (nameEq x y).toOption
+  | 3, #[x], #[y] => natValEq x y
+  | _, _, _ => none
+
+/-- The entries of two `KVMap`s, lists of pairs of a name and a value, the same in order, as
+`expr_eq_fn.cpp` compares them. `known` is whether all values compared so far could be. -/
+partial def kvMapEq (a b : Val) (known : Bool := true) : Option Bool :=
+  match isNil a, isNil b with
+  | true, true => if known then some true else none
+  | true, false | false, true => some false
+  | false, false => match a, b with
+    | .ctor 1 #[.ctor 0 #[k, v] _ _, xs] _ _, .ctor 1 #[.ctor 0 #[k', v'] _ _, ys] _ _ =>
+      match (nameEq k k').toOption, dataValueEq v v' with
+      | none, _ => none
+      | some false, _ | _, some false => some false
+      | some true, r => kvMapEq xs ys (known && r.isSome)
+    | _, _ => none
+
+partial def exprEq (binders : Bool) (a b : Val) : Option Bool := do
+  let (s, hs, ps, i) ← ctorView? a
+  let (t, ht, qs, j) ← ctorView? b
+  if i == j && i != 0 then return true
+  if !(← sameData hs ht) || s != t then return false
+  let go := exprEq binders
+  let name (x y : Val) : Option Bool := (nameEq (unwrapName x) (unwrapName y)).toOption
+  match s, ps, qs with
+  | 0, #[x], #[y] => natValEq x y
+  | 1, #[x], #[y] | 2, #[x], #[y] => name x y
+  | 3, #[x], #[y] => levelEqView x y
+  | 4, #[n, us], #[m, vs] => andThen (name n m) fun _ => levelsEqView us vs
+  | 5, #[f, x], #[g, y] => andThen (go x y) fun _ => go f g
+  | 6, #[n, d, e], #[n', d', e'] | 7, #[n, d, e], #[n', d', e'] =>
+    let names := if binders then andThen (name n n') fun _ => some (byteAt? hs 8 == byteAt? ht 8)
+      else some true
+    andThen names fun _ => andThen (go d d') fun _ => go e e'
+  | 8, #[n, ty, v, e], #[n', ty', v', e'] =>
+    let names := if binders then name n n' else some true
+    andThen (some (byteAt? hs 8 == byteAt? ht 8)) fun _ => andThen names fun _ =>
+      andThen (go ty ty') fun _ => andThen (go v v') fun _ => go e e'
+  | 9, #[x], #[y] => literalEq x y
+  | 10, #[m, e], #[m', e'] =>
+    andThen (go e e') fun _ =>
+      match m, m' with
+      | .ctor _ _ _ k, .ctor _ _ _ k' => if k == k' && k != 0 then some true else kvMapEq m m'
+      | _, _ => kvMapEq m m'
+  | 11, #[n, x, e], #[n', y, e'] => andThen (name n n') fun _ => andThen (natValEq x y) fun _ => go e e'
+  | _, _, _ => none
 
 def ordering (o : Ordering) : Val :=
   .uint .u8 (match o with | .lt => 0 | .eq => 1 | .gt => 2)
@@ -277,6 +412,7 @@ def eval2 (p : Prim) (x y : Val) : Except CoreTrap Val :=
     return .uint .u32 (_root_.mixHash32 (← x.uint? .u32).toUInt32 (← y.uint? .u32).toUInt32).toUInt64
   | .last 2 => return y
   | .nameEq => return .bool (← Core.nameEq x y)
+  | .exprEq binders => return .uint .u8 (match Core.exprEq binders x y with | some true => 1 | some false => 0 | none => 2)
   | .strAppend => return .str ((← x.str?) ++ (← y.str?))
   | .strPush => return .str ((← x.str?).push (← y.char?))
   | .strEq => return .bool ((← x.str?) == (← y.str?))

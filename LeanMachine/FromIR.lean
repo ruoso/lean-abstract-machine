@@ -94,6 +94,7 @@ def operations : List (String × Impl) :=
      ("lean_strict_and", .boolAnd), ("lean_strict_or", .boolOr),
      ("lean_uint64_mix_hash", .mixHash), ("lean_uint32_mix_hash", .mixHash32),
      ("lean_obj_tag_nat", .tag), ("lean_name_eq", .nameEq),
+     ("lean_machine_expr_eqv", .exprEq false), ("lean_machine_expr_equal", .exprEq true),
      ("lean_string_mk", .strOfList), ("lean_string_append", .strAppend),
      ("lean_string_push", .strPush), ("lean_string_length", .strLength),
      ("lean_string_utf8_byte_size", .strByteSize), ("lean_string_dec_eq", .strEq),

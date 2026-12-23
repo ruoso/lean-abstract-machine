@@ -116,6 +116,8 @@ pub(crate) struct Shared {
     pool: Mutex<Pool>,
     /// The last allocation number that was used, or given to a thread to use.
     ids: AtomicU64,
+    /// The allocation numbers that the arguments use, which the program did not allocate.
+    given: u64,
     /// How many of those given to threads were used.
     used: AtomicU64,
     cells: AtomicU64,
@@ -165,6 +167,7 @@ impl Shared {
             limit,
             pool: Mutex::new(Pool { running: 1, ..Pool::default() }),
             ids: AtomicU64::new(ids),
+            given: ids,
             used: AtomicU64::new(ids),
             cells: AtomicU64::new(0),
         }
@@ -259,7 +262,7 @@ impl Shared {
     fn exit(&self, v: Val) -> ! {
         let _ = lock(&self.out).flush();
         let n = if self.limit == 1 { &self.ids } else { &self.used };
-        eprintln!("finished, {} allocations", n.load(Relaxed));
+        eprintln!("finished, {} allocations", n.load(Relaxed) - self.given);
         let success = v.branch() == Ok(0);
         if let Err(e) = lock(&self.files).finish(success) {
             eprintln!("{e}");
