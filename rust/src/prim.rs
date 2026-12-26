@@ -2,6 +2,7 @@
 //! function is that of the operation. `tests/run.sh` compares all of them with Lean.
 
 use crate::big;
+use crate::olean::{self, Region};
 use crate::val::*;
 use std::cmp::Ordering;
 
@@ -574,43 +575,247 @@ pub fn hash_bytes(b: &[u8], seed: u64) -> u64 {
 }
 
 pub fn name_eq(a: &Val, b: &Val) -> Res<bool> {
-    let (mut a, mut b) = (a, b);
-    loop {
-        // A constructor as its tag, scalars, fields and number.
-        #[inline(always)]
-        fn view(v: &Val) -> Option<(u32, &[u8], &[Val], u64)> {
-            match v {
-                Val::Enum(t) => Some((*t as u32, &[], &[], 0)),
-                _ => v.parts().map(|(h, fs)| (h.tag(), h.scalars.bytes(), fs, h.id())),
-            }
+    names_eq(B::R(a), B::R(b))
+}
+
+// The comparisons below are written once, for any kind of value (`Term`). They are used for two:
+// values of every kind (`B`), and those of files only (`F`). An object of a file only refers to
+// objects of files, so once both sides are, they stay so: the comparison goes on with `F`, which
+// reads them without asking each time what kind they are.
+
+/// A value that the comparisons read.
+trait Term<'a>: Copy {
+    type C: Fields<'a, Self>;
+    /// A constructor, also one that is a number.
+    fn ctor_view(self) -> Option<Self::C>;
+    fn is_zero(self) -> bool;
+    fn str_bytes(self) -> Option<&'a [u8]>;
+    fn nat_eq(self, other: Self) -> Option<bool>;
+    /// Both, if they are objects of files.
+    #[inline(always)]
+    fn files(_: Self, _: Self) -> Option<(F, F)> {
+        None
+    }
+}
+
+/// A constructor of `T`s.
+trait Fields<'a, T>: Copy {
+    fn tag(&self) -> u32;
+    /// The allocation number, or 0.
+    fn id(&self) -> u64;
+    fn data(&self) -> &'a [u8];
+    fn len(&self) -> usize;
+    /// Field `i`, which is there.
+    fn field(&self, i: usize) -> T;
+    /// All fields, if there are `N`.
+    fn fields<const N: usize>(&self) -> Option<[T; N]>;
+}
+
+impl<'a> Term<'a> for B<'a> {
+    type C = Ctor<'a>;
+    #[inline(always)]
+    fn ctor_view(self) -> Option<Ctor<'a>> {
+        match self {
+            B::R(Val::Enum(t)) => Some(Ctor::number(*t as u32)),
+            _ => self.as_ctor(),
         }
-        let ((s, h, ps, i), (t, k, qs, j)) = match (view(a), view(b)) {
+    }
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        matches!(self, B::N(0) | B::R(Val::Nat(0)))
+    }
+    #[inline(always)]
+    fn str_bytes(self) -> Option<&'a [u8]> {
+        B::str_bytes(self)
+    }
+    fn nat_eq(self, y: Self) -> Option<bool> {
+        if let (B::N(a), B::N(b)) = (self, y) {
+            return Some(a == b);
+        }
+        let (x, y) = (self.v(), y.v());
+        match (&*x, &*y) {
+            (x @ (Val::Nat(_) | Val::BigNat(_)), y @ (Val::Nat(_) | Val::BigNat(_))) => nat_cmp(x, y).ok().map(|o| o.is_eq()),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn files(a: Self, b: Self) -> Option<(F, F)> {
+        Some((F::of(a)?, F::of(b)?))
+    }
+}
+
+impl<'a> Fields<'a, B<'a>> for Ctor<'a> {
+    #[inline(always)]
+    fn tag(&self) -> u32 {
+        self.tag
+    }
+    #[inline(always)]
+    fn id(&self) -> u64 {
+        self.id
+    }
+    #[inline(always)]
+    fn data(&self) -> &'a [u8] {
+        self.data
+    }
+    #[inline(always)]
+    fn len(&self) -> usize {
+        Ctor::len(self)
+    }
+    #[inline(always)]
+    fn field(&self, i: usize) -> B<'a> {
+        Ctor::field(self, i)
+    }
+    #[inline(always)]
+    fn fields<const N: usize>(&self) -> Option<[B<'a>; N]> {
+        Ctor::fields(self)
+    }
+}
+
+/// A value of a file: an object, or a number in a field.
+#[derive(Clone, Copy)]
+enum F {
+    M(&'static Region, u32),
+    N(u64),
+}
+
+impl F {
+    #[inline(always)]
+    fn of(b: B<'_>) -> Option<F> {
+        match b {
+            B::M(r, at) | B::R(&Val::Mapped(r, at)) => Some(F::M(r, at)),
+            _ => None,
+        }
+    }
+    /// The word at `off` of the object at `at`, which is a value of a file.
+    #[inline(always)]
+    fn get(r: &'static Region, at: u32, off: usize) -> F {
+        match r.get(at, off) {
+            B::M(r, at) => F::M(r, at),
+            B::N(n) => F::N(n),
+            B::R(_) => unreachable!("a file refers to objects of files"),
+        }
+    }
+}
+
+/// A constructor of a file.
+#[derive(Clone, Copy)]
+struct FCtor {
+    tag: u32,
+    id: u64,
+    data: &'static [u8],
+    r: &'static Region,
+    at: u32,
+    n: usize,
+}
+
+impl Term<'static> for F {
+    type C = FCtor;
+    #[inline(always)]
+    fn ctor_view(self) -> Option<FCtor> {
+        match self {
+            F::M(r, at) => match r.kind(at) {
+                olean::Kind::Ctor { tag, n, data } => Some(FCtor { tag, id: r.id(at), data, r, at, n }),
+                _ => None,
+            },
+            // A word is a number, never a constructor.
+            F::N(_) => None,
+        }
+    }
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        matches!(self, F::N(0))
+    }
+    #[inline(always)]
+    fn str_bytes(self) -> Option<&'static [u8]> {
+        match self {
+            F::M(r, at) => match r.kind(at) {
+                olean::Kind::Str(b) => Some(b),
+                _ => None,
+            },
+            F::N(_) => None,
+        }
+    }
+    fn nat_eq(self, y: Self) -> Option<bool> {
+        match (self, y) {
+            (F::N(a), F::N(b)) => Some(a == b),
+            (F::M(r, at), F::M(s, bt)) => B::M(r, at).nat_eq(B::M(s, bt)),
+            (F::M(r, at), F::N(n)) | (F::N(n), F::M(r, at)) => B::M(r, at).nat_eq(B::N(n)),
+        }
+    }
+}
+
+impl Fields<'static, F> for FCtor {
+    #[inline(always)]
+    fn tag(&self) -> u32 {
+        self.tag
+    }
+    #[inline(always)]
+    fn id(&self) -> u64 {
+        self.id
+    }
+    #[inline(always)]
+    fn data(&self) -> &'static [u8] {
+        self.data
+    }
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.n
+    }
+    #[inline(always)]
+    fn field(&self, i: usize) -> F {
+        if i < self.n {
+            F::get(self.r, self.at, 8 + 8 * i)
+        } else {
+            F::N(0)
+        }
+    }
+    #[inline(always)]
+    fn fields<const N: usize>(&self) -> Option<[F; N]> {
+        if self.n != N {
+            return None;
+        }
+        let mut out = [F::N(0); N];
+        for (i, f) in out.iter_mut().enumerate() {
+            *f = F::get(self.r, self.at, 8 + 8 * i);
+        }
+        Some(out)
+    }
+}
+
+fn names_eq<'a, T: Term<'a>>(a: T, b: T) -> Res<bool> {
+    match T::files(a, b) {
+        Some((a, b)) => names_eq_of(a, b),
+        None => names_eq_of(a, b),
+    }
+}
+
+fn names_eq_of<'a, T: Term<'a>>(mut a: T, mut b: T) -> Res<bool> {
+    loop {
+        let (c, d) = match (a.ctor_view(), b.ctor_view()) {
             (Some(x), Some(y)) => (x, y),
-            (Some((t, ..)), None) if matches!(b, Val::Nat(0)) => return Ok(t == 0),
-            (None, Some((t, ..))) if matches!(a, Val::Nat(0)) => return Ok(t == 0),
-            (None, None) if matches!((a, b), (Val::Nat(0), Val::Nat(0))) => return Ok(true),
+            (Some(x), None) if b.is_zero() => return Ok(x.tag() == 0),
+            (None, Some(y)) if a.is_zero() => return Ok(y.tag() == 0),
+            (None, None) if a.is_zero() && b.is_zero() => return Ok(true),
             _ => return Err(Trap::notCtor),
         };
-        if i == j && i != 0 {
+        if c.id() == d.id() && c.id() != 0 {
             return Ok(true);
         }
-        if s != t || h != k {
+        if c.tag() != d.tag() || c.data() != d.data() {
             return Ok(false);
         }
-        let same = match (ps, qs) {
-            ([], []) => return Ok(true),
-            ([_, x], [_, y]) => match (x.view(), y.view()) {
-                (Val::Str(x), Val::Str(y)) => x == y,
-                (Val::Nat(x), Val::Nat(y)) => x == y,
-                (x @ (Val::Nat(_) | Val::BigNat(_)), y @ (Val::Nat(_) | Val::BigNat(_))) => nat_cmp(x, y)?.is_eq(),
-                _ => return Err(Trap::notCtor),
-            },
-            _ => return Err(Trap::notCtor),
+        if c.len() == 0 && d.len() == 0 {
+            return Ok(true);
+        }
+        let (Some([p, x]), Some([q, y])) = (c.fields(), d.fields()) else { return Err(Trap::notCtor) };
+        let same = match (x.str_bytes(), y.str_bytes()) {
+            (Some(x), Some(y)) => x == y,
+            _ => x.nat_eq(y).ok_or(Trap::notCtor)?,
         };
         if !same {
             return Ok(false);
         }
-        (a, b) = (&ps[0], &qs[0]);
+        (a, b) = (p, q);
     }
 }
 
@@ -620,7 +825,7 @@ pub fn name_eq(a: &Val, b: &Val) -> Res<bool> {
 /// comparison ended.
 pub fn expr_eq(binders: bool, a: &Val, b: &Val) -> u64 {
     let mut eq = ExprEq { binders, seen: None };
-    match eq.expr(a, b) {
+    match eq.expr(B::R(a), B::R(b)) {
         Some(true) => 1,
         Some(false) => 0,
         None => 2,
@@ -632,36 +837,26 @@ struct ExprEq {
     seen: Option<std::collections::HashSet<(u64, u64)>>,
 }
 
-/// A constructor as its tag, scalars, fields and allocation number.
-#[inline(always)]
-fn ctor_view(v: &Val) -> Option<(u32, &[u8], &[Val], u64)> {
-    match v {
-        Val::Enum(t) => Some((*t as u32, &[], &[], 0)),
-        _ => v.parts().map(|(h, fs)| (h.tag(), h.scalars.bytes(), fs, h.id())),
-    }
-}
-
 /// A single-field structure around a name, such as `FVarId`, or the name itself.
-fn unwrap_name(v: &Val) -> &Val {
-    match ctor_view(v) {
-        Some((0, [], [n], _)) => n,
+fn unwrap_name<'a, T: Term<'a>>(v: T) -> T {
+    match v.ctor_view() {
+        Some(c) if c.tag() == 0 && c.data().is_empty() && c.len() == 1 => c.field(0),
         _ => v,
     }
 }
 
-fn is_nil(v: &Val) -> bool {
-    matches!(v, Val::Nat(0)) || matches!(ctor_view(v), Some((0, _, [], _)))
+/// The empty list, or `Level.zero`: in Lean's runtime a scalar, which computes its data when asked;
+/// here it may also be an object without fields. It is the only level with tag 0.
+fn is_nil<'a, T: Term<'a>>(v: T) -> bool {
+    v.is_zero() || matches!(v.ctor_view(), Some(c) if c.tag() == 0 && c.len() == 0)
 }
 
-fn nat_eq(x: &Val, y: &Val) -> Option<bool> {
-    match (x.view(), y.view()) {
-        (x @ (Val::Nat(_) | Val::BigNat(_)), y @ (Val::Nat(_) | Val::BigNat(_))) => nat_cmp(x, y).ok().map(|o| o.is_eq()),
-        _ => None
-    }
+fn str_eq<'a, T: Term<'a>>(x: T, y: T) -> Option<bool> {
+    Some(x.str_bytes()? == y.str_bytes()?)
 }
 
-fn name_eqv(x: &Val, y: &Val) -> Option<bool> {
-    name_eq(unwrap_name(x), unwrap_name(y)).ok()
+fn name_eqv<'a, T: Term<'a>>(x: T, y: T) -> Option<bool> {
+    names_eq(unwrap_name(x), unwrap_name(y)).ok()
 }
 
 /// Both have 8 bytes of data first: whether they are the same.
@@ -673,42 +868,45 @@ macro_rules! all {
     ($($e:expr),+) => {{ $( if !$e? { return Some(false); } )+ Some(true) }};
 }
 
-/// `Level.zero` is a scalar in Lean's runtime, which computes its data when asked; here it may also
-/// be an object without fields. It is the only level with tag 0.
-fn level_zero(v: &Val) -> bool {
-    matches!(v, Val::Nat(0)) || matches!(ctor_view(v), Some((0, _, [], _)))
-}
-
-fn level_eq(a: &Val, b: &Val) -> Option<bool> {
-    match (level_zero(a), level_zero(b)) {
+fn level_eq<'a, T: Term<'a>>(a: T, b: T) -> Option<bool> {
+    match (is_nil(a), is_nil(b)) {
         (true, true) => return Some(true),
         (true, false) | (false, true) => return Some(false),
         _ => {}
     }
-    let ((s, hs, ps, i), (t, ht, qs, j)) = (ctor_view(a)?, ctor_view(b)?);
-    if i == j && i != 0 {
+    let (c, d) = (a.ctor_view()?, b.ctor_view()?);
+    if c.id() == d.id() && c.id() != 0 {
         return Some(true);
     }
-    if !same_data(hs, ht)? || s != t {
+    if !same_data(c.data(), d.data())? || c.tag() != d.tag() {
         return Some(false);
     }
-    match (s, ps, qs) {
-        (0, [], []) => Some(true),
-        (1, [x], [y]) => level_eq(x, y),
-        (2 | 3, [x, x2], [y, y2]) => all!(level_eq(x, y), level_eq(x2, y2)),
-        (4 | 5, [x], [y]) => name_eqv(x, y),
+    match c.tag() {
+        1 => {
+            let ([x], [y]) = (c.fields()?, d.fields()?);
+            level_eq(x, y)
+        }
+        2 | 3 => {
+            let ([x, x2], [y, y2]) = (c.fields()?, d.fields()?);
+            all!(level_eq(x, y), level_eq(x2, y2))
+        }
+        4 | 5 => {
+            let ([x], [y]) = (c.fields()?, d.fields()?);
+            name_eqv(x, y)
+        }
         _ => None,
     }
 }
 
-fn levels_eq(mut a: &Val, mut b: &Val) -> Option<bool> {
+fn levels_eq<'a, T: Term<'a>>(mut a: T, mut b: T) -> Option<bool> {
     loop {
         match (is_nil(a), is_nil(b)) {
             (true, true) => return Some(true),
             (false, false) => {}
             _ => return Some(false),
         }
-        let ((1, _, [x, xs], _), (1, _, [y, ys], _)) = (ctor_view(a)?, ctor_view(b)?) else { return None };
+        let (c, d) = (a.ctor_view()?, b.ctor_view()?);
+        let (1, 1, Some([x, xs]), Some([y, ys])) = (c.tag(), d.tag(), c.fields(), d.fields()) else { return None };
         if !level_eq(x, y)? {
             return Some(false);
         }
@@ -716,36 +914,37 @@ fn levels_eq(mut a: &Val, mut b: &Val) -> Option<bool> {
     }
 }
 
-fn literal_eq(a: &Val, b: &Val) -> Option<bool> {
-    match (ctor_view(a)?, ctor_view(b)?) {
-        ((0, _, [x], _), (0, _, [y], _)) => nat_eq(x, y),
-        ((1, _, [x], _), (1, _, [y], _)) => match (x.view(), y.view()) {
-            (Val::Str(x), Val::Str(y)) => Some(x == y),
-            _ => None,
-        },
-        ((s, ..), (t, ..)) if s != t => Some(false),
+fn literal_eq<'a, T: Term<'a>>(a: T, b: T) -> Option<bool> {
+    let (c, d) = (a.ctor_view()?, b.ctor_view()?);
+    match (c.tag(), d.tag(), c.fields(), d.fields()) {
+        (0, 0, Some([x]), Some([y])) => x.nat_eq(y),
+        (1, 1, Some([x]), Some([y])) => str_eq(x, y),
+        (s, t, ..) if s != t => Some(false),
         _ => None,
     }
 }
 
 /// `DataValue`'s `==`, for strings, booleans, names and numbers.
-fn data_value_eq(a: &Val, b: &Val) -> Option<bool> {
-    match (ctor_view(a)?, ctor_view(b)?) {
-        ((s, ..), (t, ..)) if s != t => Some(false),
-        ((0, _, [x], _), (0, _, [y], _)) => match (x.view(), y.view()) {
-            (Val::Str(x), Val::Str(y)) => Some(x == y),
-            _ => None,
-        },
-        ((1, [x, ..], [], _), (1, [y, ..], [], _)) => Some(x == y),
-        ((2, _, [x], _), (2, _, [y], _)) => name_eq(x, y).ok(),
-        ((3, _, [x], _), (3, _, [y], _)) => nat_eq(x, y),
+fn data_value_eq<'a, T: Term<'a>>(a: T, b: T) -> Option<bool> {
+    let (c, d) = (a.ctor_view()?, b.ctor_view()?);
+    if c.tag() != d.tag() {
+        return Some(false);
+    }
+    if c.tag() == 1 {
+        let (s, t) = (c.data(), d.data());
+        return (c.len() == 0 && d.len() == 0 && !s.is_empty() && !t.is_empty()).then(|| s[0] == t[0]);
+    }
+    match (c.tag(), c.fields(), d.fields()) {
+        (0, Some([x]), Some([y])) => str_eq(x, y),
+        (2, Some([x]), Some([y])) => names_eq(x, y).ok(),
+        (3, Some([x]), Some([y])) => x.nat_eq(y),
         _ => None,
     }
 }
 
 /// The entries of two `KVMap`s, lists of pairs of a name and a value, the same in order, as
 /// `expr_eq_fn.cpp` compares them.
-fn kvmap_eq(mut a: &Val, mut b: &Val) -> Option<bool> {
+fn kvmap_eq<'a, T: Term<'a>>(mut a: T, mut b: T) -> Option<bool> {
     let mut known = true;
     loop {
         match (is_nil(a), is_nil(b)) {
@@ -753,9 +952,11 @@ fn kvmap_eq(mut a: &Val, mut b: &Val) -> Option<bool> {
             (false, false) => {}
             _ => return Some(false),
         }
-        let ((1, _, [e, xs], _), (1, _, [e2, ys], _)) = (ctor_view(a)?, ctor_view(b)?) else { return None };
-        let ((0, _, [k, v], _), (0, _, [k2, v2], _)) = (ctor_view(e)?, ctor_view(e2)?) else { return None };
-        match (name_eq(k, k2).ok()?, data_value_eq(v, v2)) {
+        let (c, d) = (a.ctor_view()?, b.ctor_view()?);
+        let (1, 1, Some([e, xs]), Some([e2, ys])) = (c.tag(), d.tag(), c.fields(), d.fields()) else { return None };
+        let (c, d) = (e.ctor_view()?, e2.ctor_view()?);
+        let (0, 0, Some([k, v]), Some([k2, v2])) = (c.tag(), d.tag(), c.fields(), d.fields()) else { return None };
+        match (names_eq(k, k2).ok()?, data_value_eq(v, v2)) {
             (false, _) | (_, Some(false)) => return Some(false),
             (_, None) => known = false,
             _ => {}
@@ -765,12 +966,20 @@ fn kvmap_eq(mut a: &Val, mut b: &Val) -> Option<bool> {
 }
 
 impl ExprEq {
-    fn expr(&mut self, a: &Val, b: &Val) -> Option<bool> {
-        let ((s, hs, ps, i), (t, ht, qs, j)) = (ctor_view(a)?, ctor_view(b)?);
+    fn expr<'a, T: Term<'a>>(&mut self, a: T, b: T) -> Option<bool> {
+        match T::files(a, b) {
+            Some((a, b)) => self.expr_of(a, b),
+            None => self.expr_of(a, b),
+        }
+    }
+
+    fn expr_of<'a, T: Term<'a>>(&mut self, a: T, b: T) -> Option<bool> {
+        let (c, d) = (a.ctor_view()?, b.ctor_view()?);
+        let (i, j, hs, ht) = (c.id(), d.id(), c.data(), d.data());
         if i == j && i != 0 {
             return Some(true);
         }
-        if !same_data(hs, ht)? || s != t {
+        if !same_data(hs, ht)? || c.tag() != d.tag() {
             return Some(false);
         }
         // The approximate depth, as `exprEqAux` in `LeanMachine/Support.lean` decides.
@@ -778,38 +987,60 @@ impl ExprEq {
             return Some(true);
         }
         let byte = |s: &[u8], k: usize| s.get(k).copied();
-        match (s, ps, qs) {
-            (0, [x], [y]) => nat_eq(x, y),
-            (1 | 2, [x], [y]) => name_eqv(x, y),
-            (3, [x], [y]) => level_eq(x, y),
-            (4, [n, us], [m, vs]) => all!(name_eqv(n, m), levels_eq(us, vs)),
-            (5, [f, x], [g, y]) => all!(self.expr(x, y), self.expr(f, g)),
-            (6 | 7, [n, d, e], [n2, d2, e2]) => {
-                if self.binders {
-                    if !(name_eqv(n, n2)? && byte(hs, 8) == byte(ht, 8)) {
-                        return Some(false);
-                    }
+        match c.tag() {
+            0 => {
+                let ([x], [y]) = (c.fields()?, d.fields()?);
+                x.nat_eq(y)
+            }
+            1 | 2 => {
+                let ([x], [y]) = (c.fields()?, d.fields()?);
+                name_eqv(x, y)
+            }
+            3 => {
+                let ([x], [y]) = (c.fields()?, d.fields()?);
+                level_eq(x, y)
+            }
+            4 => {
+                let ([n, us], [m, vs]) = (c.fields()?, d.fields()?);
+                all!(name_eqv(n, m), levels_eq(us, vs))
+            }
+            5 => {
+                let ([f, x], [g, y]) = (c.fields()?, d.fields()?);
+                all!(self.expr(x, y), self.expr(f, g))
+            }
+            6 | 7 => {
+                let ([n, d, e], [n2, d2, e2]) = (c.fields()?, d.fields()?);
+                if self.binders && !(name_eqv(n, n2)? && byte(hs, 8) == byte(ht, 8)) {
+                    return Some(false);
                 }
                 all!(self.expr(d, d2), self.expr(e, e2))
             }
-            (8, [n, ty, v, e], [n2, ty2, v2, e2]) => {
+            8 => {
+                let ([n, ty, v, e], [n2, ty2, v2, e2]) = (c.fields()?, d.fields()?);
                 if byte(hs, 8) != byte(ht, 8) || self.binders && !name_eqv(n, n2)? {
                     return Some(false);
                 }
                 all!(self.expr(ty, ty2), self.expr(v, v2), self.expr(e, e2))
             }
-            (9, [x], [y]) => literal_eq(x, y),
-            (10, [m, e], [m2, e2]) => {
+            9 => {
+                let ([x], [y]) = (c.fields()?, d.fields()?);
+                literal_eq(x, y)
+            }
+            10 => {
+                let ([m, e], [m2, e2]) = (c.fields()?, d.fields()?);
                 if !self.expr(e, e2)? {
                     return Some(false);
                 }
-                match (ctor_view(m), ctor_view(m2)) {
-                    (Some((.., k)), Some((.., k2))) if k == k2 && k != 0 => Some(true),
+                match (m.ctor_view(), m2.ctor_view()) {
+                    (Some(k), Some(k2)) if k.id() == k2.id() && k.id() != 0 => Some(true),
                     _ => kvmap_eq(m, m2),
                 }
             }
-            (11, [n, x, e], [n2, y, e2]) => all!(name_eqv(n, n2), nat_eq(x, y), self.expr(e, e2)),
-            _ => None
+            11 => {
+                let ([n, x, e], [n2, y, e2]) = (c.fields()?, d.fields()?);
+                all!(name_eqv(n, n2), x.nat_eq(y), self.expr(e, e2))
+            }
+            _ => None,
         }
     }
 }
@@ -861,16 +1092,16 @@ fn scalar_kind(v: &Val) -> Res<(Kind, usize)> {
 
 /// The view of a constructor, with or without an object.
 #[inline]
-fn ctor_of(v: &Val) -> Res<(&[u8], &[Val])> {
+fn ctor_of(v: &Val) -> Res<Ctor<'_>> {
     match v {
-        Val::Enum(_) => Ok((&[], &[])),
-        _ => v.parts().map(|(h, fs)| (h.scalars.bytes(), fs)).ok_or(Trap::notCtor),
+        Val::Enum(t) => Ok(Ctor::number(*t as u32)),
+        _ => v.as_ctor().ok_or(Trap::notCtor),
     }
 }
 
 /// How Lean's runtime would store a value, as `shapeOf` in `Prim.lean` says.
 fn shape(x: &Val) -> Val {
-    let x = x.view();
+    let x = &*x.view();
     let boxed = |n: u64| Val::plain(0, vec![Val::Nat(n.wrapping_mul(2) + 1)]);
     let scalars = |b: &[u8]| Val::plain(1, vec![Val::Nat(0), Val::array(vec![]), Val::Bytes(Rc::new(b.to_vec()))]);
     let other = |kind: &str| Val::plain(7, vec![Val::str(kind.into())]);
@@ -892,11 +1123,11 @@ fn shape(x: &Val) -> Val {
         Val::Ref(_) => other("a reference"),
         Val::Cell(_) => other("a task or promise"),
         Val::Thunk(_) => other("a thunk"),
-        _ => match x.parts() {
-            Some((h, fs)) if fs.is_empty() && h.scalars.bytes().is_empty() => boxed(h.tag() as u64),
-            Some((h, fs)) => Val::plain(
+        _ => match x.as_ctor() {
+            Some(c) if c.len() == 0 && c.data.is_empty() => boxed(c.tag as u64),
+            Some(c) => Val::plain(
                 1,
-                vec![Val::Nat(h.tag() as u64), Val::array(fs.to_vec()), Val::Bytes(Rc::new(h.scalars.bytes().to_vec()))],
+                vec![Val::Nat(c.tag as u64), Val::array((0..c.len()).map(|i| c.field(i).val()).collect()), Val::Bytes(Rc::new(c.data.to_vec()))],
             ),
             None => other("a task or promise"),
         },
@@ -911,9 +1142,9 @@ pub fn look(p: Prim, args: &[&Val]) -> Res<Val> {
         [x, y] => look2(p, x, y),
         [x, y, z] => look3(p, x, y, z),
         [x, kind, word, offset] if p == Prim::ObjScalar => {
-            let (scalars, fields) = ctor_of(x)?;
+            let c = ctor_of(x)?;
             let (kind, width) = scalar_kind(kind)?;
-            let n = read_bytes(scalars, scalar_at(fields.len(), word.pos()?, offset.pos()?)?, width)?;
+            let n = read_bytes(c.data, scalar_at(c.len(), word.pos()?, offset.pos()?)?, width)?;
             Ok(match kind {
                 Kind::Int(ty) => Val::num(ty, n),
                 Kind::Float => Val::Float(n),
@@ -959,7 +1190,7 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
         UIntNot(ty) => Val::wrap(ty, !x.uint(ty)?),
         UIntNeg(ty) => Val::wrap(ty, x.uint(ty)?.wrapping_neg()),
         UIntLog2(ty) => Val::wrap(ty, x.uint(ty)?.checked_ilog2().unwrap_or(0) as u64),
-        UIntOfNat(ty) => match x.view() {
+        UIntOfNat(ty) => match x {
             Val::BigNat(b) => Val::wrap(ty, b[0]),
             _ => Val::wrap(ty, x.small_nat()?.unwrap_or(0)),
         },
@@ -986,7 +1217,7 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
             v => v,
         },
         Float32OfU64 => Val::float32(x.uint(Ty::U64)? as f32),
-        Tag => match x.view() {
+        Tag => match x {
             x @ Val::BigNat(_) => x.clone(),
             _ => Val::Nat(x.branch()?),
         },
@@ -996,7 +1227,7 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
             Val::C2(o) if o.head.tag() == PROMISE => o.fields[0].clone(),
             _ => return Err(Trap::notPromise),
         },
-        FirstScalar => Val::num(Ty::U64, read_bytes(ctor_of(x)?.0, 0, 8)?),
+        FirstScalar => Val::num(Ty::U64, read_bytes(ctor_of(x)?.data, 0, 8)?),
         Shape => shape(x),
         StrOfList => Val::str(x.list()?.iter().map(Val::char).collect::<Res<String>>()?),
         StrLength => Val::Nat(x.as_str()?.chars().count() as u64),
@@ -1004,12 +1235,12 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
         StrHash => Val::num(Ty::U64, hash_bytes(x.as_str()?.as_bytes(), 11)),
         StrOfUSize => Val::str(x.uint(Ty::Usize)?.to_string()),
         StrToBytes => Val::Bytes(Rc::new(x.as_str()?.as_bytes().to_vec())),
-        StrOfBytes => match String::from_utf8(x.as_bytes()?.clone()) {
+        StrOfBytes => match String::from_utf8(x.as_bytes()?.to_vec()) {
             Ok(s) => Val::str(s),
             Err(_) => return Err(Trap::outOfRange),
         },
         ArrOfList => Val::array(x.list()?),
-        ArrToList => Val::of_list(x.as_array()?),
+        ArrToList => Val::of_list(&x.as_array()?.to_vec()),
         ArrEmpty => {
             // Only a hint of how large the array will get.
             x.small_nat()?;
@@ -1063,7 +1294,7 @@ pub fn look2(p: Prim, x: &Val, y: &Val) -> Res<Val> {
         MixHash32 => Val::num(Ty::U32, mix_hash32(x.uint(Ty::U32)? as u32, y.uint(Ty::U32)? as u32) as u64),
         NameEq => Val::bool(name_eq(x, y)?),
         ExprEq(binders) => Val::num(Ty::U8, expr_eq(binders, x, y)),
-        ObjField => ctor_of(x)?.1.get(y.pos()?).cloned().ok_or(Trap::fieldOutOfRange)?,
+        ObjField => ctor_of(x)?.get(y.pos()?).map(B::val).ok_or(Trap::fieldOutOfRange)?,
         StrEq => Val::bool(x.as_str()? == y.as_str()?),
         StrLt => Val::bool(x.as_str()? < y.as_str()?),
         StrCompare => Val::num(Ty::U8, (x.as_str()?.cmp(y.as_str()?) as i8 + 1) as u64),
@@ -1134,7 +1365,7 @@ pub fn look2(p: Prim, x: &Val, y: &Val) -> Res<Val> {
         }
         ArrGet(ty) => {
             let (xs, i) = (x.as_array()?, y.index(ty)?);
-            xs.get(i).cloned().ok_or(Trap::outOfRange)?
+            xs.get(i).map(B::val).ok_or(Trap::outOfRange)?
         }
         BytesGet(ty) => {
             let (xs, i) = (x.as_bytes()?, y.index(ty)?);
@@ -1289,7 +1520,7 @@ pub fn consume(p: Prim, args: &mut [Val]) -> Res<Val> {
             Ok(take(x))
         }
         (ObjSetScalar, [x, kind, word, offset, v]) => {
-            let fields = ctor_of(x)?.1.len();
+            let fields = ctor_of(x)?.len();
             let at = scalar_at(fields, word.pos()?, offset.pos()?)?;
             let width = scalar_kind(kind)?.1;
             match x.parts_mut() {

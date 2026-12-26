@@ -8,7 +8,7 @@
 
 use lean_machine_runtime::image::{self, Reader};
 use lean_machine_runtime::run::{Cell, Machine, Stop};
-use lean_machine_runtime::val::{Rc, Trap, Val};
+use lean_machine_runtime::val::{Ctor, Trap, Val};
 use lean_machine_runtime::{arguments, fail, olean, input, prim, with_stack, Outputs};
 use std::time::Instant;
 
@@ -81,6 +81,7 @@ fn command(args: &[String]) -> Result<i32, String> {
     }
     let stop = stop.unwrap_or_else(|| m.run(u64::MAX));
     m.flush();
+    m.write_count();
     m.files.finish(matches!(&stop, Stop::Finish(v) if v.branch() == Ok(0)))?;
     // The last step, which ends the run, is not counted.
     let (steps, ms) = (m.steps - 1, t.elapsed().as_millis());
@@ -112,49 +113,44 @@ fn command(args: &[String]) -> Result<i32, String> {
     }
 }
 
-/// Whether two results are the same, including their allocation numbers.
-fn same(a: &Val, b: &Val) -> bool {
-    let (a, b) = (a.view(), b.view());
-    let all = |a: &[Val], b: &[Val]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b));
+/// Whether two results are the same, including their allocation numbers if `exact`. Objects of a
+/// file have the allocation numbers of their places in it, and the constructors without fields in it
+/// are natural numbers.
+fn same(a: &Val, b: &Val, exact: bool) -> bool {
+    let (a, b) = (&*a.view(), &*b.view());
+    let all = |a: &[Val], b: &[Val]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b, exact));
     if let (Some(a), Some(b)) = (a.as_num(), b.as_num()) {
         return a == b;
     }
     match (a, b) {
         (Val::Erased(_), Val::Erased(_)) => true,
         (Val::Nat(a), Val::Nat(b)) => a == b,
+        (Val::Enum(a), Val::Nat(b)) | (Val::Nat(a), Val::Enum(b)) => !exact && a == b,
         (Val::BigNat(a), Val::BigNat(b)) => a == b,
         (Val::Int(a), Val::Int(b)) => a == b,
         (Val::BigInt(a), Val::BigInt(b)) => a == b,
-                (Val::Float(a), Val::Float(b)) => a == b,
+        (Val::Float(a), Val::Float(b)) => a == b,
         (Val::Float32(a), Val::Float32(b)) => a == b,
         (Val::Enum(a), Val::Enum(b)) => a == b,
         (Val::Str(a), Val::Str(b)) => a == b,
         (Val::Array(a), Val::Array(b)) => all(a, b),
         (Val::Bytes(a), Val::Bytes(b)) => a == b,
-        _ => match (a.parts(), b.parts()) {
-            (Some((h, fs)), Some((k, gs))) => {
-                h.tag() == k.tag() && h.id() == k.id() && h.scalars.bytes() == k.scalars.bytes() && all(fs, gs)
+        _ => match (a.as_ctor(), b.as_ctor()) {
+            (Some(h), Some(k)) => {
+                let fields = |c: Ctor| (0..c.len()).map(|i| c.field(i).val()).collect::<Vec<_>>();
+                h.tag == k.tag && (!exact || h.id == k.id) && h.data == k.data && all(&fields(h), &fields(k))
             }
             _ => false,
         },
     }
 }
 
-/// The same value as if it came from a file and nothing had looked at it, and so for what is in it.
-fn later(v: &Val, depth: usize) -> Val {
-    let inside = |xs: &[Val]| xs.iter().map(|x| if depth > 0 { later(x, depth - 1) } else { x.clone() }).collect::<Vec<_>>();
-    let v = match v {
-        Val::Str(_) | Val::Bytes(_) | Val::BigNat(_) | Val::BigInt(_) | Val::Int(_) => v.clone(),
-        Val::Array(xs) => Val::array(inside(xs)),
-        _ => match v.parts() {
-            Some((h, fs)) if h.tag() < 244 => {
-                let fs = inside(fs);
-                Val::ctor(h.clone(), fs.len(), |i| fs[i].clone())
-            }
-            _ => return v.clone(),
-        },
-    };
-    Val::Lazy(Rc::new(olean::Lazy::of(v)))
+/// The same values in a file, as Lean writes them, those that can be. What they share, they share there.
+fn later(vs: &[Val]) -> Vec<Val> {
+    let Some(file) = olean::written(&Val::array(vs.to_vec())) else { return vs.to_vec() };
+    let Ok(xs) = file.as_array() else { return vs.to_vec() };
+    // Words stay as they are: in a file they would be natural numbers.
+    vs.iter().zip(xs.iter()).map(|(v, x)| if v.is_flat() { v.clone() } else { x.val() }).collect()
 }
 
 /// Do the operations give the results that Lean wrote? Also for arguments from a file.
@@ -176,17 +172,17 @@ fn prims(bytes: &[u8]) -> Result<i32, String> {
                 prim::look(p, &args.iter().collect::<Vec<_>>())
             }
         };
-        let right = |got: &Result<Val, Trap>| match (got, &want) {
-            (Ok(a), Ok(b)) => same(a, b),
+        let right = |got: &Result<Val, Trap>, exact: bool| match (got, &want) {
+            (Ok(a), Ok(b)) => same(a, b, exact),
             (Err(a), Err(b)) => &format!("{a:?}") == b,
             _ => false,
         };
         n += 1;
         let mut got = run(&args);
-        let mut ok = right(&got);
+        let mut ok = right(&got, true);
         if ok {
-            got = run(&args.iter().map(|x| later(x, 1)).collect::<Vec<_>>());
-            ok = right(&got);
+            got = run(&later(&args));
+            ok = right(&got, false);
         }
         if !ok {
             bad += 1;

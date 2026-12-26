@@ -7,10 +7,10 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-# The sandbox is a package of its own, for its unsafe code. With it here, `cargo test --workspace`
-# tests both.
+# The sandbox and the mapping of files are packages of their own, for their unsafe code. With them
+# here, `cargo test --workspace` tests all.
 [workspace]
-members = ["sandbox"]
+members = ["sandbox", "map"]
 
 [[bin]]
 name = "lean-machine-interp"
@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 sandbox = { package = "lean-machine-sandbox", path = "sandbox" }
+map = { package = "lean-machine-map", path = "map" }
 
 [features]
 # For compiled programs: see `Rc` in src/val.rs.

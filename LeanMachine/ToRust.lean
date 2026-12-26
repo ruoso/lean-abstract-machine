@@ -65,7 +65,7 @@ def Sig.ofDecl (d : Lean.IR.Decl) : Sig where
   ret := if d.params.isEmpty then .val else .ofInt (FromIR.intTy? d.resultType)
 
 def Rep.rust : Rep → String
-  | .val => "Val" | .num _ => "u64" | .unit => "()" | .out n => s!"Out<{n}>" | .ref => "&Val"
+  | .val => "Val" | .num _ => "u64" | .unit => "()" | .out n => s!"Out<{n}>" | .ref => "B"
 
 def tyName : IntTy → String
   | .u8 => "Ty::U8" | .u16 => "Ty::U16" | .u32 => "Ty::U32" | .u64 => "Ty::U64" | .usize => "Ty::Usize"
@@ -146,11 +146,11 @@ code than that operation needs. -/
 def primFn (id : Nat) (p : Prim) (n : Nat) : String :=
   let own := consumes p
   let reps := (primParams p n).extract 0 n
-  let params := reps.mapIdx fun i r => s!"x{i}: {if r.isSome then "u64" else if own then "Val" else "&Val"}"
+  let params := reps.mapIdx fun i r => s!"x{i}: {if r.isSome then "u64" else if own then "Val" else "B<'_>"}"
   let args := reps.mapIdx fun i r =>
     match r with
     | some t => if own then s!"Val::num({tyName t}, x{i})" else s!"&num({tyName t}, x{i})"
-    | none => s!"x{i}"
+    | none => if own then s!"x{i}" else s!"&x{i}.v()"
   let args := ", ".intercalate args.toList
   let call :=
     if own then s!"consume({constant p}, [{args}])"
@@ -242,6 +242,9 @@ structure Local where
   live : Bool := true
   /-- It is gone, and the fields that the code reads from it are in variables of their own. -/
   opened : Bool := false
+  /-- Borrowed, and its constructor has been read into `h{i}`, so that reading its fields and
+  scalars need not read it again. -/
+  view : Bool := false
   deriving Inhabited
 
 def Local.owned (l : Local) : Bool :=
@@ -524,6 +527,10 @@ def dropAll (env : Env) (xs : Array Nat) : Gen Unit := xs.forM fun x =>
   | .out n => (List.range n).forM fun i => line s!"m.done({part_ x i});"
   | _ => line s!"m.done(v{x});"
 
+/-- A copy of what binding `l` holds, shown as `shown`: a reference gives the value. -/
+def copy (shown : String) (l : Local) : String :=
+  if l.borrowed then s!"{shown}.val()" else s!"{shown}.clone()"
+
 /-- The operands of one expression, and the bindings after it. Those that are to be forgotten,
 but can only be after the expression, are returned too. -/
 def operands (env : Env) (xs : Array (Var × Mode)) : Gen (Array String × Env × Array Nat) := do
@@ -556,15 +563,15 @@ def operands (env : Env) (xs : Array (Var × Mode)) : Gen (Array String × Env �
           pure s!"Out \{ kind: k{x.i}, len: l{x.i}, id: i{x.i}, f: [{list fs}] }"
         | none, _ => do
           let t ← fresh
-          line s!"let t{t}: Out<{n}> = m.out({if l.owned && last && !later then shown else s!"{shown}.clone()"});"
+          line s!"let t{t}: Out<{n}> = m.out({if l.owned && last && !later then shown else copy shown l});"
           pure s!"t{t}"
-      | .ref => pure (if simple && l.borrowed then shown else s!"&{shown}")
+      | .ref => pure (if simple && l.borrowed then shown else s!"B::R(&{shown})")
       | .own =>
         if !simple then pure shown
         -- A reference in the same expression still needs the value.
         else if l.owned && last && !xs.any fun (y, m) => y.i == x.i && m == .ref then
           if later then pure s!"{shown}.clone()" else pure shown
-        else pure s!"{shown}.clone()"
+        else pure (copy shown l)
     out := out.push s
     if last && !later then
       let given := s == s!"v{x.i}" || (mode matches .out _)
@@ -581,7 +588,7 @@ def convert (e : String) (src dst : Rep) : Gen String := do
   if dst == .ref then throw "a reference to a value that does not stay"
   let k ← fresh
   -- A reference is copied in the same statement: it can be into a temporary of the call.
-  line s!"let t{k} = {e}{if src == .ref then ".clone()" else ""};"
+  line s!"let t{k} = {e}{if src == .ref then ".val()" else ""};"
   let boxed := match src with
     | .num s => s!"Val::num({tyName s}, t{k})"
     | .unit => "Val::ERASED"
@@ -616,13 +623,17 @@ def tailCall (env : Env) (xs : Array (Var × Mode)) (rep : Rep) (call : Array St
       let k ← fresh
       line s!"let t{k} = {a};"
       names := names.push s!"t{k}"
-    else if mode != .unit then names := names.push a
+    else names := names.push (if mode == .unit then "" else a)
   let gone (i : Nat) : Bool := args.any (· == s!"v{i}") && env[i]!.owned
   dropAll env ((ownedIn env refs).filter (!gone ·))
   let _ := env'
   giveBack (call names) rep
 
+/-- A call of function `f`, with an argument for each parameter, or `""` for one that is erased. A
+borrowed one is given as a reference to the caller's copy: 8 bytes instead of 16. -/
 def call (ctx : Ctx) (f : FnId) (args : Array String) : String :=
+  let params := (ctx.sigs[f]?.map (·.params)).getD #[]
+  let args := args.mapIdx fun i a => if a ≠ "" && (params[i]?.map (·.2)).getD false then s!"&{a}" else a
   s!"{ctx.path f}({list (#["m"] ++ args.filter (· ≠ ""))})"
 
 /-- Apply the last argument to the others. -/
@@ -701,10 +712,11 @@ def expr (env : Env) (e : Core.Expr) (rep : Rep) (lasts : Option Nat → Bool) :
     bindTo k (f args)
     dropAll env drops
     return env.push { rep }
+  let viewed (x : Var) : Bool := (env[x.i]?.map (·.view)).getD false
   -- A value that stays until the program ends.
   let forever (s : String) : Gen Env := do
     if lasts none then bindTo k s; return env.push { borrowed := true }
-    else bindTo k s!"{s}.clone()"; return env.push {}
+    else bindTo k s!"{s}.val()"; return env.push {}
   match e with
   | .lit (.uint t n) => bindTo k s!"{n}u64"; return env.push { rep := .num t }
   | .lit .erased => return env.push { rep := .unit }
@@ -726,16 +738,21 @@ def expr (env : Env) (e : Core.Expr) (rep : Rep) (lasts : Option Nat → Bool) :
       return env.push { rep }
     simple xs .own .val fun a =>
     if a.size ≤ 8 then s!"m.ctor{a.size}({tag}, {scalars}, [{list a}])" else s!"m.ctor_many({tag}, {scalars}, vec![{list a}])"
-  | .proj i x => simple #[x] .ref .val fun a => s!"m.ok(Val::field({a[0]!}, {i}))"
+  | .proj i x => simple #[x] .ref .val fun a =>
+    if (viewed x) then s!"m.ok(B::field_in(&h{x.i}, {a[0]!}, {i})).val()" else s!"m.ok(B::field({a[0]!}, {i}))"
   | .getScalar t w o x =>
-    simple #[x] .ref (.num t) fun a => s!"m.ok(Val::scalar({a[0]!}, {w}, {o}, {t.bytes}))"
+    simple #[x] .ref (.num t) fun a =>
+    if (viewed x) then s!"m.ok(B::scalar_in(&h{x.i}, {a[0]!}, {w}, {o}, {t.bytes}))"
+    else s!"m.ok(B::scalar({a[0]!}, {w}, {o}, {t.bytes}))"
   | .getFloat w o x =>
-    simple #[x] .ref .val fun a => s!"Val::Float(m.ok(Val::scalar({a[0]!}, {w}, {o}, 8)))"
+    simple #[x] .ref .val fun a =>
+    if (viewed x) then s!"Val::Float(m.ok(B::scalar_in(&h{x.i}, {a[0]!}, {w}, {o}, 8)))"
+    else s!"Val::Float(m.ok(B::scalar({a[0]!}, {w}, {o}, 8)))"
   | .prim p xs =>
     if let (.arrGet t, #[x, i]) := (p, xs) then
       if let some root := within env x lasts then
         let (args, env, drops) ← operands env #[(x, .ref), (i, match t with | some t => .uint t | none => .ref)]
-        bindTo k s!"m.ok(Val::{if t.isSome then "at_num" else "at"}({list args}))"
+        bindTo k s!"m.ok(B::{if t.isSome then "at_num" else "at"}({list args}))"
         dropAll env drops
         return env.push { borrowed := true, root }
     let i ← match (← get).prims.findIdx? (· == (p, xs.size)) with
@@ -753,14 +770,14 @@ def expr (env : Env) (e : Core.Expr) (rep : Rep) (lasts : Option Nat → Bool) :
   | .arrGetD d xs i =>
     let default := env[d.i]?.bind fun l =>
       if !l.live then none
-      else if let some t := l.enum then some s!"const \{ &Val::Enum({t}) }"
+      else if let some t := l.enum then some s!"B::R(const \{ &Val::Enum({t}) })"
       else if l.borrowed && l.root.isNone then some s!"v{d.i}" else none
     if let (some default, some root) := (default, within env xs lasts) then
       let (args, env, drops) ← operands env #[(xs, .ref), (i, .ref), (d, .ref)]
-      bindTo k s!"m.ok(Val::at_or({args[0]!}, {args[1]!}, {default}))"
+      bindTo k s!"m.ok(B::at_or({args[0]!}, {args[1]!}, {default}))"
       dropAll env drops
       return env.push { borrowed := true, root }
-    simple #[xs, i, d] .ref .val fun a => s!"m.ok(Val::get_or({list a}))"
+    simple #[xs, i, d] .ref .val fun a => s!"m.ok(B::get_or({list a}))"
   | .unbox t x => simple #[x] (.uint t) (.num t) (·[0]!)
   | .fap f xs =>
     let some sig := ctx.sigs[f]? | throw "unknown function"
@@ -837,6 +854,30 @@ partial def joinReps (sigs : Array Sig) (ret : Rep) (env : Array Rep) (joins : L
     if let some b := d then joinReps sigs ret env joins uses b
   | .ret _ | .unreachable | .missing _ => return
 
+/-- How many times the code reads fields or scalars of binding `x`, on the path that reads them
+most, up to 2. -/
+partial def reads (x : Nat) : Body → Nat
+  | .bind e b =>
+    let here := match e with
+      | .proj _ v | .getScalar _ _ _ v | .getFloat _ _ v => if v.i == x then 1 else 0
+      | _ => 0
+    min 2 (here + reads x b)
+  | .drop _ b | .setField _ _ _ b | .setScalar _ _ _ _ _ b | .setTag _ _ b => reads x b
+  | .join _ j b => min 2 (reads x j + reads x b)
+  | .case _ alts d => alts.foldl (fun n a => max n (reads x a.2)) ((d.map (reads x)).getD 0)
+  | _ => 0
+
+/-- Read the constructor of borrowed binding `x` once, if `b` reads its fields or scalars at least
+`more` times: for an object of a file, each read would read and check it again. -/
+def viewing (env : Env) (x : Nat) (b : Body) (more : Nat) : Gen Env := do
+  match env[x]? with
+  | some l =>
+    if l.live && l.borrowed && l.rep == .val && !l.view && reads x b ≥ more then
+      line s!"let h{x} = v{x}.header();"
+      return env.set! x { l with view := true }
+    else return env
+  | none => return env
+
 partial def body (env : Env) (joins : List Join) : Body → Gen Unit
   | .ret x => do
     let ctx ← read
@@ -850,6 +891,9 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
     line s!"return t{t};"
   | .bind e b => do
     let ctx ← read
+    let env ← match e with
+      | .proj _ x | .getScalar _ _ _ x | .getFloat _ _ x => viewing env x.i b 1
+      | _ => pure env
     let tail := if let .ret x := b then x.i == env.size else false
     match tail, e with
     | true, .fap f xs => do
@@ -896,14 +940,15 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
         line s!"let mut v{k} = o{k};"
         return ← body ((env.set! x.i { l with live := false, opened := true }).push {}) joins b
       if l.live && !x.move && l.rep matches .out _ && borrows root k b (k + 1) then
-        line s!"let mut v{k} = &{part_ x.i i};"
+        line s!"let mut v{k} = B::R(&{part_ x.i i});"
         body (env.push { borrowed := true, root }) joins b
       else if let (true, .out _) := (l.live, l.rep) then
         line s!"let mut v{k} = {part_ x.i i}.clone();"
         if x.move then dropAll env #[x.i]
         body ((if x.move then env.set! x.i { l with live := false } else env).push {}) joins b
       else if l.live && l.rep == .val && (l.borrowed || !x.move) && borrows root k b (k + 1) then
-        line s!"let mut v{k} = m.ok(Val::field_ref({if l.borrowed then "" else "&"}v{x.i}, {i}));"
+        if l.view then line s!"let mut v{k} = m.ok(B::field_in(&h{x.i}, v{x.i}, {i}));"
+        else line s!"let mut v{k} = m.ok({if l.borrowed then s!"v{x.i}" else s!"B::R(&v{x.i})"}.field_ref({i}));"
         let env := if x.move then env.set! x.i { l with live := false } else env
         body (env.push { borrowed := true, root }) joins b
       else body (← expr env e .val fun _ => false) joins b
@@ -963,10 +1008,12 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
     line s!"break 'j{j.label} t{t};"
   | .case x alts d => do
     let some l := env[x]? | throw "unbound variable"
+    let env ← viewing env x (.case x alts d) 1
+    let some l := env[x]? | throw "unbound variable"
     let scrutinee := match l.live, l.rep with
       | true, .num _ => s!"v{x}"
       | true, .out _ => s!"k{x}"
-      | true, .val => s!"m.ok(v{x}.branch())"
+      | true, .val => if l.view then s!"m.ok(B::branch_in(&h{x}, v{x}))" else s!"m.ok(v{x}.branch())"
       | _, _ => "m.ok(Val::ERASED.branch())"
     line s!"match {scrutinee} \{"
     let mut seen : List Nat := []
@@ -1003,11 +1050,11 @@ def manyCopies : Nat := 200
 def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State := Id.run do
   let sig := ctx.sigs[ctx.self]!
   let params := sig.params.mapIdx fun i (rep, borrowed) =>
-    let held := if !borrowed then Rep.rust rep else if sig.from_.testBit i then "&'r Val" else "&'a Val"
+    let held := if !borrowed then Rep.rust rep else if sig.from_.testBit i then "&B<'r>" else "&B<'a>"
     if rep == .unit then "" else s!", mut v{i}: {held}"
   -- What the result comes from has to stay for longer than the rest.
   let lifetime := if sig.from_ ≠ 0 then "<'r: 'a, 'a>" else if sig.params.any (·.2) then "<'a>" else ""
-  let ret := if sig.ret != .ref then Rep.rust sig.ret else if sig.from_ ≠ 0 then "&'r Val" else "&'static Val"
+  let ret := if sig.ret != .ref then Rep.rust sig.ret else if sig.from_ ≠ 0 then "B<'r>" else "B<'static>"
   let place := if f.arity = 0 then s!"pub static K{ctx.id ctx.self}: OnceLock<Val> = OnceLock::new();\n" else ""
   let head := s!"{place}/// {name}\npub fn f{ctx.id ctx.self}{lifetime}(m: &mut Rt{String.join params.toList}) -> {ret} \{\n"
   let env : Env := sig.params.map fun (rep, borrowed) => { rep, borrowed }
@@ -1021,13 +1068,16 @@ def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State :
   let code := match r with
     | .ok () =>
       let out := if (st.out.splitOn ".clone()").length > manyCopies then st.out.replace ".clone()" ".dup()" else st.out
-      if st.loops then "'top: loop {\n" ++ out ++ "}\n" else out
+      -- The function works with its own copies of what it borrows.
+      let copies := String.join (sig.params.mapIdx fun i (rep, borrowed) =>
+        if borrowed && rep != .unit then s!"let mut v{i} = *v{i};\n" else "").toList
+      copies ++ if st.loops then "'top: loop {\n" ++ out ++ "}\n" else out
     | .error e => s!"m.missing({quote s!"{name}: {e}"})\n"
   let args := sig.params.mapIdx fun i (rep, borrowed) =>
     match rep with
     | .num _ => s!", a{i}"
     | .unit => ""
-    | _ => if borrowed then s!", a{i}" else s!", take(a{i})"
+    | _ => if borrowed then s!", &B::R(&*a{i})" else s!", take(a{i})"
   let numbers := sig.params.mapIdx fun i (rep, _) =>
     match rep with
     | .num t => s!"let a{i} = \{ let n = m.ok(a{i}.uint({tyName t})); m.done(take(a{i})); n };\n"
@@ -1038,7 +1088,7 @@ def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State :
   let result := match sig.ret with
     | .num t => s!"Val::num({tyName t}, {call})"
     | .out _ => s!"\{ let r = {call}; m.hold(r) }"
-    | .ref => s!"{call}.clone()"
+    | .ref => s!"{call}.val()"
     | _ => call
   let slots := list ((Array.range sig.params.size).map (s!"a{·}"))
   let entry := s!"pub fn e{ctx.id ctx.self}(m: &mut Rt, a: &mut [Val]) -> Val \{

@@ -1,6 +1,7 @@
 //! Values, as in `LeanMachine/Value.lean`. Every reader checks what it is given.
 
 use crate::big::{self, Big};
+use crate::olean::{Kind, Region};
 
 /// Compiled programs run Lean's threads at the same time, and they share values. So the reference
 /// counts have to be atomic, and what can change has a lock: see `threads.rs`. The interpreter
@@ -265,9 +266,9 @@ pub enum Val {
     Str(Rc<String>),
     Array(Rc<Vec<Val>>),
     Bytes(Rc<Vec<u8>>),
-    /// An object of a file that the program had not looked at yet: see `olean.rs`. Everything that
-    /// reads a value makes it first.
-    Lazy(Rc<crate::olean::Lazy>),
+    /// An object of a file, where it is: the file and the place of the object in it. It is never a
+    /// number. See `olean.rs`.
+    Mapped(&'static Region, u32),
     CN(Rc<Obj<Vec<Val>>>),
     C0(Rc<Obj<[Val; 0]>>),
     C1(Rc<Obj<[Val; 1]>>),
@@ -345,7 +346,7 @@ impl Val {
             Val::Str(x) => Val::Str(x.clone()),
             Val::Array(x) => Val::Array(x.clone()),
             Val::Bytes(x) => Val::Bytes(x.clone()),
-            Val::Lazy(x) => Val::Lazy(x.clone()),
+            Val::Mapped(r, at) => Val::Mapped(r, *at),
             Val::CN(x) => Val::CN(x.clone()),
             Val::C0(x) => Val::C0(x.clone()),
             Val::C1(x) => Val::C1(x.clone()),
@@ -384,7 +385,7 @@ impl Val {
         }
         matches!(
             self,
-            Erased(_) | Nat(_) | Enum(_) | U8(_) | U16(_) | U32(_) | U64(_) | Usize(_) | Int(_) | Float(_) | Float32(_)
+            Erased(_) | Nat(_) | Enum(_) | U8(_) | U16(_) | U32(_) | U64(_) | Usize(_) | Int(_) | Float(_) | Float32(_) | Mapped(..)
         ) || cfg!(not(feature = "threads")) && matches!(self, Ref(_) | Cell(_) | Thunk(_))
     }
 }
@@ -514,25 +515,23 @@ impl Val {
         Val::Array(Rc::new(xs))
     }
 
-    /// The value itself, made first if it is an object of a file that nothing has looked at.
-    #[inline(always)]
-    pub fn view(&self) -> &Val {
+    /// The value as an object of its own: an object of a file is copied, but not what it refers to.
+    /// For code that looks at few values, and would otherwise need a case for those of files.
+    #[inline]
+    pub fn view(&self) -> Tmp<'_> {
         match self {
-            Val::Lazy(l) => l.get(),
-            v => v,
+            Val::Mapped(r, at) => Tmp::V(r.copy(*at)),
+            v => Tmp::R(v),
         }
     }
-    #[inline(always)]
-    pub fn is_lazy(&self) -> bool {
-        matches!(self, Val::Lazy(_))
-    }
-    /// A value that is not lazy, to write to.
+    /// An object of a file is copied first, to write to it.
     #[inline(never)]
-    fn unlazy(&mut self) {
-        if let Val::Lazy(l) = self {
-            let v = l.get().clone();
-            *self = v
+    fn unmap(&mut self) -> bool {
+        if let Val::Mapped(r, at) = self {
+            *self = r.copy(*at);
+            return true;
         }
+        false
     }
 
     /// What every constructor has.
@@ -540,36 +539,44 @@ impl Val {
     fn head(&self) -> Option<&Head> {
         object!(self, o => Some(&o.head), None)
     }
-    /// Fields, tag, scalars and allocation number, if this is a constructor.
+    /// Fields, tag, scalars and allocation number of a constructor that is an object of its own.
     #[inline]
-    pub fn parts(&self) -> Option<(&Head, &[Val])> {
-        object!(self, o => Some((&o.head, &o.fields[..])), self.lazy_parts())
+    fn parts(&self) -> Option<(&Head, &[Val])> {
+        object!(self, o => Some((&o.head, &o.fields[..])), None)
+    }
+    /// A constructor, wherever it is.
+    #[inline]
+    pub fn as_ctor(&self) -> Option<Ctor<'_>> {
+        match self.parts() {
+            Some((h, fs)) => Some(Ctor { tag: h.tag(), id: h.id(), data: h.scalars.bytes(), fs: Fs::R(fs) }),
+            None => self.mapped_ctor(),
+        }
     }
     #[inline(never)]
-    fn lazy_parts(&self) -> Option<(&Head, &[Val])> {
-        if let Val::Lazy(l) = self { l.get().parts() } else { None }
+    fn mapped_ctor(&self) -> Option<Ctor<'static>> {
+        let Val::Mapped(r, at) = self else { return None };
+        Ctor::mapped(r, *at)
     }
     /// The same, to write to. Copies the object first if something else refers to it.
     #[inline]
     pub fn parts_mut(&mut self) -> Option<(&mut Head, &mut [Val])> {
-        object!(self, o => { let o = Rc::make_mut(o); Some((&mut o.head, &mut o.fields[..])) }, self.lazy_parts_mut())
+        object!(self, o => { let o = Rc::make_mut(o); Some((&mut o.head, &mut o.fields[..])) }, self.mapped_parts_mut())
     }
     #[inline(never)]
-    fn lazy_parts_mut(&mut self) -> Option<(&mut Head, &mut [Val])> {
-        if !self.is_lazy() {
+    fn mapped_parts_mut(&mut self) -> Option<(&mut Head, &mut [Val])> {
+        if !self.unmap() {
             return None;
         }
-        self.unlazy();
         self.parts_mut()
     }
 
-    /// Field `i`.
+    /// Field `i`, which is in this value, or stands for itself.
     #[inline(always)]
-    pub fn field_ref(&self, i: usize) -> Res<&Val> {
+    pub fn field_ref(&self, i: usize) -> Res<B<'_>> {
         macro_rules! get {
             ($($c:ident),*) => {
                 match self {
-                    $(Val::$c(o) if i < o.fields.len() => Some(&o.fields[i]),)*
+                    $(Val::$c(o) if i < o.fields.len() => Some(B::R(&o.fields[i])),)*
                     _ => None,
                 }
             };
@@ -580,19 +587,16 @@ impl Val {
         }
     }
     #[inline(never)]
-    fn field_of_many(&self, i: usize) -> Option<&Val> {
+    fn field_of_many(&self, i: usize) -> Option<B<'_>> {
         match self {
-            Val::CN(o) => o.fields.get(i),
-            Val::Lazy(l) => l.get().field_ref(i).ok(),
+            Val::CN(o) => o.fields.get(i).map(B::R),
+            Val::Mapped(r, at) => mapped_field(r, *at, i),
             _ => None,
         }
     }
     #[cold]
     pub(crate) fn no_field(&self) -> Trap {
-        if let Val::Lazy(l) = self {
-            return l.get().no_field();
-        }
-        if matches!(self, Val::Enum(_)) || self.head().is_some() { Trap::fieldOutOfRange } else { Trap::notCtor }
+        if matches!(self, Val::Enum(_)) || self.as_ctor().is_some() { Trap::fieldOutOfRange } else { Trap::notCtor }
     }
     /// How many references there are to what this one refers to, at least if there is only one. The
     /// count is at the same place in all of them, so this needs no jump table.
@@ -607,7 +611,7 @@ impl Val {
                 }
             };
         }
-        count!(Ref, Cell, Thunk, Guard, BigNat, BigInt, Clo, Str, Array, Bytes, Lazy, CN, C0, C1, C2, C3, C4, C5, C6, C7, C8)
+        count!(Ref, Cell, Thunk, Guard, BigNat, BigInt, Clo, Str, Array, Bytes, CN, C0, C1, C2, C3, C4, C5, C6, C7, C8)
     }
     /// The object, whatever its number of fields, unless it has more than eight. This takes no jump
     /// table either.
@@ -634,13 +638,13 @@ impl Val {
         if let Some(fs) = object!(self, o => Rc::get_mut(o).map(|o| &mut o.fields[..]), None) {
             return fields.iter().zip(out).all(|(i, v)| fs.get_mut(*i).map(|f| std::mem::swap(v, f)).is_some());
         }
-        let Some((_, fs)) = self.parts() else { return false };
-        fields.iter().zip(out).all(|(i, v)| fs.get(*i).map(|f| *v = f.clone()).is_some())
+        let Some(c) = self.as_ctor() else { return false };
+        fields.iter().zip(out).all(|(i, v)| c.get(*i).map(|f| *v = f.val()).is_some())
     }
     /// A copy of field `i`.
     #[inline(always)]
     pub fn field(&self, i: usize) -> Res<Val> {
-        Ok(self.field_ref(i)?.clone())
+        Ok(self.field_ref(i)?.val())
     }
     #[inline]
     pub fn set_field(&mut self, i: usize, v: Val) -> Res<()> {
@@ -667,8 +671,8 @@ impl Val {
     }
     #[inline(never)]
     fn other_scalar(&self, word: usize, offset: usize, width: usize) -> Res<u64> {
-        let (h, fs) = self.parts().ok_or(Trap::notCtor)?;
-        read_bytes(h.scalars.bytes(), scalar_at(fs.len(), word, offset)?, width)
+        let c = self.as_ctor().ok_or(Trap::notCtor)?;
+        read_bytes(c.data, scalar_at(c.len(), word, offset)?, width)
     }
     #[inline(always)]
     pub fn set_scalar(&mut self, word: usize, offset: usize, width: usize, v: &Val) -> Res<()> {
@@ -686,22 +690,21 @@ impl Val {
     }
     /// An element of this array, or `d` if there is none.
     #[inline]
-    pub fn at_or<'a>(&'a self, i: &Val, d: &'a Val) -> Res<&'a Val> {
+    pub fn at_or<'a>(&'a self, i: B<'_>, d: B<'a>) -> Res<B<'a>> {
         let xs = self.as_array()?;
         Ok(xs.get(i.pos()?).unwrap_or(d))
     }
     #[inline]
-    pub fn get_or(&self, i: &Val, d: &Val) -> Res<Val> {
-        self.at_or(i, d).cloned()
+    pub fn get_or(&self, i: B<'_>, d: B<'_>) -> Res<Val> {
+        self.at_or(i, d).map(B::val)
     }
     /// An element of this array.
     #[inline]
-    pub fn at(&self, i: &Val) -> Res<&Val> {
-        let xs = self.as_array()?;
-        xs.get(i.pos()?).ok_or(Trap::outOfRange)
+    pub fn at(&self, i: B<'_>) -> Res<B<'_>> {
+        self.as_array()?.get(i.pos()?).ok_or(Trap::outOfRange)
     }
     #[inline]
-    pub fn at_num(&self, i: u64) -> Res<&Val> {
+    pub fn at_num(&self, i: u64) -> Res<B<'_>> {
         self.as_array()?.get(i as usize).ok_or(Trap::outOfRange)
     }
 
@@ -722,10 +725,10 @@ impl Val {
                 2 * n + 1
             }
             Val::Erased(_) => 1,
-            _ => match self.parts() {
-                Some((h, _)) if h.id() != 0 => 8 * h.id(),
+            _ => match self.as_ctor() {
+                Some(c) if c.id != 0 => 8 * c.id,
                 // Without an allocation number, but with scalars and no fields.
-                Some((h, [])) => 2 * h.tag() as u64 + 1,
+                Some(c) if c.len() == 0 => 2 * c.tag as u64 + 1,
                 _ => {
                     *ids += 1;
                     8 * *ids
@@ -741,7 +744,7 @@ impl Val {
         let tag = tag.small_nat()?.filter(|t| *t < 1 << 16).ok_or(Trap::tooLarge)?;
         *ids += 1;
         let head = Head::new(tag as u32, *ids, Scalars::zeros(n as usize));
-        Ok(Val::ctor(head, fs.len(), |i| fs[i].clone()))
+        Ok(Val::ctor(head, fs.len(), |i| fs.get(i).map_or(Val::ERASED, B::val)))
     }
 
     /// The tag to branch on. A number too large to be one has no alternative.
@@ -760,7 +763,7 @@ impl Val {
         match self {
             Val::U8(n) | Val::Nat(n) | Val::U16(n) | Val::U32(n) | Val::U64(n) | Val::Usize(n) => Some(*n),
             Val::BigNat(_) => Some(u64::MAX),
-            Val::Lazy(l) => l.get().branch().ok(),
+            Val::Mapped(..) => self.as_ctor().map(|c| c.tag as u64),
             _ => None,
         }
     }
@@ -774,7 +777,10 @@ impl Val {
             Val::Erased(_) => Ok(Some(0)),
             Val::BigNat(_) => Ok(None),
             Val::C0(o) => Ok(Some(o.head.tag() as u64)),
-            Val::Lazy(l) => l.get().small_nat(),
+            Val::Mapped(..) => match self.as_ctor() {
+                Some(c) if c.len() == 0 => Ok(Some(c.tag as u64)),
+                _ => Err(Trap::notNat),
+            },
             _ => Err(Trap::notNat),
         }
     }
@@ -787,7 +793,6 @@ impl Val {
     pub fn nat_digits<'a>(&'a self, small: &'a mut [u64; 1]) -> Res<&'a [u64]> {
         match self {
             Val::BigNat(b) => Ok(b),
-            Val::Lazy(l) => l.get().nat_digits(small),
             _ => {
                 small[0] = self.small_nat()?.ok_or(Trap::notNat)?;
                 Ok(if small[0] == 0 { &[] } else { small })
@@ -802,7 +807,6 @@ impl Val {
             Val::Nat(n) if *n < 1 << 63 => Ok(Val::Int(*n as u32 as i32 as i64)),
             Val::Nat(n) => Ok(Val::big_int(false, vec![*n])),
             Val::BigNat(b) => Ok(Val::big_int(false, (**b).clone())),
-            Val::Lazy(l) => l.get().int(),
             _ => Err(Trap::notInt),
         }
     }
@@ -810,11 +814,10 @@ impl Val {
     fn boxed(&self, ty: Ty) -> Res<u64> {
         match self {
             Val::Nat(n) if *n & !ty.mask() == 0 => Ok(*n),
-            Val::C0(o) if o.head.tag() == 0 && ty.bytes() == 8 && o.head.scalars.bytes().len() == 8 => {
-                read_bytes(o.head.scalars.bytes(), 0, 8)
-            }
-            Val::Lazy(l) => l.get().boxed(ty),
-            _ => Err(Trap::notUInt),
+            _ => match self.as_ctor() {
+                Some(c) if c.tag == 0 && c.len() == 0 && ty.bytes() == 8 && c.data.len() == 8 => read_bytes(c.data, 0, 8),
+                _ => Err(Trap::notUInt),
+            },
         }
     }
     #[inline]
@@ -852,23 +855,32 @@ impl Val {
     pub fn as_str(&self) -> Res<&str> {
         match self {
             Val::Str(s) => Ok(s),
-            Val::Lazy(l) => l.get().as_str(),
+            Val::Mapped(r, at) => match r.kind_of(*at) {
+                Kind::Str(b) => Ok(r.str(b)),
+                _ => Err(Trap::notString),
+            },
             _ => Err(Trap::notString),
         }
     }
     #[inline]
-    pub fn as_array(&self) -> Res<&Vec<Val>> {
+    pub fn as_array(&self) -> Res<Arr<'_>> {
         match self {
-            Val::Array(xs) => Ok(xs),
-            Val::Lazy(l) => l.get().as_array(),
+            Val::Array(xs) => Ok(Arr::R(xs)),
+            Val::Mapped(r, at) => match r.kind_of(*at) {
+                Kind::Array(n) => Ok(Arr::M(r, *at, n)),
+                _ => Err(Trap::notArray),
+            },
             _ => Err(Trap::notArray),
         }
     }
     #[inline]
-    pub fn as_bytes(&self) -> Res<&Vec<u8>> {
+    pub fn as_bytes(&self) -> Res<&[u8]> {
         match self {
             Val::Bytes(xs) => Ok(xs),
-            Val::Lazy(l) => l.get().as_bytes(),
+            Val::Mapped(r, at) => match r.kind_of(*at) {
+                Kind::Bytes(b) => Ok(b),
+                _ => Err(Trap::notBytes),
+            },
             _ => Err(Trap::notBytes),
         }
     }
@@ -877,8 +889,9 @@ impl Val {
     pub fn str_mut(&mut self) -> Res<&mut String> {
         match self {
             Val::Str(s) => Ok(Rc::make_mut(s)),
-            Val::Lazy(_) => {
-                self.unlazy();
+            Val::Mapped(..) => {
+                // The copy is not in the file.
+                self.unmap();
                 self.str_mut()
             }
             _ => Err(Trap::notString),
@@ -888,8 +901,9 @@ impl Val {
     pub fn array_mut(&mut self) -> Res<&mut Vec<Val>> {
         match self {
             Val::Array(xs) => Ok(Rc::make_mut(xs)),
-            Val::Lazy(_) => {
-                self.unlazy();
+            Val::Mapped(..) => {
+                // The copy is not in the file.
+                self.unmap();
                 self.array_mut()
             }
             _ => Err(Trap::notArray),
@@ -899,8 +913,9 @@ impl Val {
     pub fn bytes_mut(&mut self) -> Res<&mut Vec<u8>> {
         match self {
             Val::Bytes(xs) => Ok(Rc::make_mut(xs)),
-            Val::Lazy(_) => {
-                self.unlazy();
+            Val::Mapped(..) => {
+                // The copy is not in the file.
+                self.unmap();
                 self.bytes_mut()
             }
             _ => Err(Trap::notBytes),
@@ -909,22 +924,403 @@ impl Val {
     /// The elements of a Lean list.
     pub fn list(&self) -> Res<Vec<Val>> {
         let mut out = vec![];
-        let mut v = self;
+        let mut v = B::R(self);
         loop {
-            match v {
-                Val::Enum(0) | Val::Nat(0) => return Ok(out),
-                Val::C0(o) if o.head.tag() == 0 => return Ok(out),
-                Val::C2(o) if o.head.tag() == 1 => {
-                    out.push(o.fields[0].view().clone());
-                    v = &o.fields[1];
+            if matches!(v, B::N(0) | B::R(Val::Enum(0) | Val::Nat(0))) {
+                return Ok(out);
+            }
+            match v.as_ctor() {
+                Some(c) if c.tag == 0 && c.len() == 0 => return Ok(out),
+                Some(c) if c.tag == 1 && c.len() == 2 => {
+                    out.push(c.field(0).val());
+                    v = c.field(1);
                 }
-                Val::Lazy(l) => v = l.get(),
                 _ => return Err(Trap::notCtor),
             }
         }
     }
     pub fn of_list(xs: &[Val]) -> Val {
         xs.iter().rev().fold(Val::Enum(0), |l, x| Val::plain(1, vec![x.clone(), l]))
+    }
+}
+
+/// A value that something else holds, for as long as `'a`: a reference to it, or what stands for
+/// it if it is in a file, or a number of a file. It is copied as a reference is. Compiled programs
+/// pass borrowed values like this, so that the objects of files are used where they are.
+#[derive(Clone, Copy)]
+pub enum B<'a> {
+    R(&'a Val),
+    /// An object of a file, which may be a large number.
+    M(&'static Region, u32),
+    /// A natural number, as a file has one in a field.
+    N(u64),
+}
+
+/// A value to read, which may have been made for the purpose.
+pub enum Tmp<'a> {
+    R(&'a Val),
+    V(Val),
+}
+
+impl std::ops::Deref for Tmp<'_> {
+    type Target = Val;
+    #[inline(always)]
+    fn deref(&self) -> &Val {
+        match self {
+            Tmp::R(v) => v,
+            Tmp::V(v) => v,
+        }
+    }
+}
+
+/// Field `i` of the object of a file at `at`, if it is a constructor with as many.
+#[inline]
+fn mapped_field(r: &'static Region, at: u32, i: usize) -> Option<B<'static>> {
+    match r.kind(at) {
+        Kind::Ctor { n, .. } if i < n => Some(r.get(at, 8 + 8 * i)),
+        _ => None,
+    }
+}
+
+// Compiled programs use these everywhere. Only the case of a reference is in place: the others are
+// calls, so that the code for objects of files is not copied into every function.
+impl<'a> B<'a> {
+    /// The value, to read.
+    #[inline(always)]
+    pub fn v(self) -> Tmp<'a> {
+        match self {
+            B::R(v) => Tmp::R(v),
+            _ => Tmp::V(self.made()),
+        }
+    }
+    /// A copy of the value.
+    #[inline(always)]
+    pub fn val(self) -> Val {
+        match self {
+            B::R(v) => v.clone(),
+            _ => self.made(),
+        }
+    }
+    #[inline(never)]
+    fn made(self) -> Val {
+        match self {
+            B::R(v) => v.clone(),
+            B::N(n) => Val::Nat(n),
+            B::M(r, at) => r.value(at),
+        }
+    }
+    #[inline(always)]
+    pub fn field_ref(self, i: usize) -> Res<B<'a>> {
+        match self {
+            B::R(v) => v.field_ref(i),
+            _ => self.other_field_ref(i),
+        }
+    }
+    #[inline(never)]
+    fn other_field_ref(self, i: usize) -> Res<B<'a>> {
+        match self {
+            B::R(v) => v.field_ref(i),
+            B::M(r, at) => mapped_field(r, at, i).ok_or_else(|| self.v().no_field()),
+            B::N(_) => Err(Trap::notCtor),
+        }
+    }
+    #[inline(always)]
+    pub fn field(self, i: usize) -> Res<Val> {
+        Ok(self.field_ref(i)?.val())
+    }
+    #[inline(always)]
+    pub fn scalar(self, word: usize, offset: usize, width: usize) -> Res<u64> {
+        match self {
+            B::R(v) => v.scalar(word, offset, width),
+            _ => self.other_scalar(word, offset, width),
+        }
+    }
+    #[inline(never)]
+    fn other_scalar(self, word: usize, offset: usize, width: usize) -> Res<u64> {
+        if let B::M(r, at) = self {
+            if let Kind::Ctor { n, data, .. } = r.kind(at) {
+                return read_bytes(data, scalar_at(n, word, offset)?, width);
+            }
+        }
+        self.v().scalar(word, offset, width)
+    }
+    #[inline(always)]
+    pub fn branch(self) -> Res<u64> {
+        match self {
+            B::R(v) => v.branch(),
+            _ => self.other_branch(),
+        }
+    }
+    #[inline(never)]
+    fn other_branch(self) -> Res<u64> {
+        match self {
+            B::M(r, at) => match r.kind(at) {
+                Kind::Ctor { tag, .. } => Ok(tag as u64),
+                _ => self.v().branch(),
+            },
+            B::N(n) => Ok(n),
+            B::R(v) => v.branch(),
+        }
+    }
+    #[inline(always)]
+    pub fn uint(self, ty: Ty) -> Res<u64> {
+        match self {
+            B::R(v) => v.uint(ty),
+            _ => self.other_uint(ty),
+        }
+    }
+    #[inline(never)]
+    fn other_uint(self, ty: Ty) -> Res<u64> {
+        // A boxed number of 64 bits: a constructor with its 8 bytes and nothing else.
+        if let B::M(r, at) = self {
+            if let Kind::Ctor { tag: 0, n: 0, data } = r.kind(at) {
+                if ty.bytes() == 8 && data.len() == 8 {
+                    return read_bytes(data, 0, 8);
+                }
+            }
+        }
+        self.v().uint(ty)
+    }
+    #[inline(always)]
+    pub fn small_nat(self) -> Res<Option<u64>> {
+        match self {
+            B::R(v) => v.small_nat(),
+            B::N(n) => Ok(Some(n)),
+            B::M(..) => self.other_small_nat(),
+        }
+    }
+    #[inline(never)]
+    fn other_small_nat(self) -> Res<Option<u64>> {
+        if let B::M(r, at) = self {
+            if let Kind::Ctor { tag, n: 0, .. } = r.kind(at) {
+                return Ok(Some(tag as u64));
+            }
+        }
+        self.v().small_nat()
+    }
+    #[inline(always)]
+    pub fn pos(self) -> Res<usize> {
+        Ok(self.small_nat()?.map_or(usize::MAX, |n| n as usize))
+    }
+    /// The constructor, read once for the code that reads several of its fields and scalars:
+    /// `field_in`, `scalar_in` and `branch_in` then need not read it again. `None` if it is not
+    /// one, and then they ask the value itself, which says what is wrong.
+    #[inline(always)]
+    pub fn header(self) -> Option<Ctor<'a>> {
+        match self {
+            B::R(v) => v.as_ctor(),
+            _ => self.other_header(),
+        }
+    }
+    #[inline(never)]
+    fn other_header(self) -> Option<Ctor<'a>> {
+        self.as_ctor()
+    }
+    #[inline(always)]
+    pub fn field_in(c: &Option<Ctor<'a>>, x: B<'a>, i: usize) -> Res<B<'a>> {
+        match c {
+            Some(Ctor { fs: Fs::R(fs), .. }) if i < fs.len() => Ok(B::R(&fs[i])),
+            Some(Ctor { fs: Fs::M(r, at, n), .. }) if i < *n => Ok(ctor_field(r, *at, i)),
+            _ => x.slow_field(i),
+        }
+    }
+    #[inline(never)]
+    fn slow_field(self, i: usize) -> Res<B<'a>> {
+        self.field_ref(i)
+    }
+    #[inline(always)]
+    pub fn scalar_in(c: &Option<Ctor<'a>>, x: B<'a>, word: usize, offset: usize, width: usize) -> Res<u64> {
+        if let Some(c) = c {
+            if let Ok(at) = scalar_at(c.len(), word, offset) {
+                if let Ok(v) = read_bytes(c.data, at, width) {
+                    return Ok(v);
+                }
+            }
+        }
+        x.slow_scalar(word, offset, width)
+    }
+    #[inline(never)]
+    fn slow_scalar(self, word: usize, offset: usize, width: usize) -> Res<u64> {
+        self.scalar(word, offset, width)
+    }
+    #[inline(always)]
+    pub fn branch_in(c: &Option<Ctor<'a>>, x: B<'a>) -> Res<u64> {
+        match c {
+            Some(c) => Ok(c.tag as u64),
+            None => x.branch(),
+        }
+    }
+    /// A constructor, but not one without fields or scalars that is a number.
+    #[inline]
+    pub fn as_ctor(self) -> Option<Ctor<'a>> {
+        match self {
+            B::R(v) => v.as_ctor(),
+            B::M(r, at) => Ctor::mapped(r, at),
+            B::N(_) => None,
+        }
+    }
+    /// The bytes of a string.
+    #[inline]
+    pub fn str_bytes(self) -> Option<&'a [u8]> {
+        match self {
+            B::R(Val::Str(s)) => Some(s.as_bytes()),
+            B::R(Val::Mapped(r, at)) => B::M(r, *at).str_bytes(),
+            B::M(r, at) => match r.kind(at) {
+                Kind::Str(b) => Some(b),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    #[inline]
+    pub fn as_array(self) -> Res<Arr<'a>> {
+        match self {
+            B::R(v) => v.as_array(),
+            _ => self.other_array(),
+        }
+    }
+    #[inline(never)]
+    fn other_array(self) -> Res<Arr<'a>> {
+        match self {
+            B::M(r, at) => match r.kind(at) {
+                Kind::Array(n) => Ok(Arr::M(r, at, n)),
+                _ => Err(Trap::notArray),
+            },
+            _ => Err(Trap::notArray),
+        }
+    }
+    #[inline]
+    pub fn at_or(self, i: B<'_>, d: B<'a>) -> Res<B<'a>> {
+        Ok(self.as_array()?.get(i.pos()?).unwrap_or(d))
+    }
+    #[inline]
+    pub fn get_or(self, i: B<'_>, d: B<'_>) -> Res<Val> {
+        Ok(self.as_array()?.get(i.pos()?).unwrap_or(d).val())
+    }
+    #[inline]
+    pub fn at(self, i: B<'_>) -> Res<B<'a>> {
+        self.as_array()?.get(i.pos()?).ok_or(Trap::outOfRange)
+    }
+    #[inline]
+    pub fn at_num(self, i: u64) -> Res<B<'a>> {
+        self.as_array()?.get(i as usize).ok_or(Trap::outOfRange)
+    }
+}
+
+impl<'a> From<&'a Val> for B<'a> {
+    #[inline(always)]
+    fn from(v: &'a Val) -> B<'a> {
+        B::R(v)
+    }
+}
+
+/// A constructor, as an object of its own or of a file.
+#[derive(Clone, Copy)]
+pub struct Ctor<'a> {
+    pub tag: u32,
+    /// The allocation number, or 0.
+    pub id: u64,
+    /// The scalars.
+    pub data: &'a [u8],
+    fs: Fs<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Fs<'a> {
+    R(&'a [Val]),
+    /// Where the object is, and how many fields it has.
+    M(&'static Region, u32, usize),
+}
+
+impl<'a> Ctor<'a> {
+    #[inline]
+    fn mapped(r: &'static Region, at: u32) -> Option<Ctor<'a>> {
+        match r.kind(at) {
+            Kind::Ctor { tag, n, data } => Some(Ctor { tag, id: r.id(at), data, fs: Fs::M(r, at, n) }),
+            _ => None,
+        }
+    }
+    /// One without fields or scalars, which is a number.
+    pub fn number(tag: u32) -> Ctor<'static> {
+        Ctor { tag, id: 0, data: &[], fs: Fs::R(&[]) }
+    }
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        match self.fs {
+            Fs::R(fs) => fs.len(),
+            Fs::M(_, _, n) => n,
+        }
+    }
+    #[inline(always)]
+    pub fn get(&self, i: usize) -> Option<B<'a>> {
+        match self.fs {
+            Fs::R(fs) => fs.get(i).map(B::R),
+            Fs::M(r, at, n) => (i < n).then(|| r.get(at, 8 + 8 * i)),
+        }
+    }
+    /// Field `i`, which is there.
+    #[inline(always)]
+    pub fn field(&self, i: usize) -> B<'a> {
+        self.get(i).unwrap_or(B::N(0))
+    }
+    /// All fields, if there are `N`.
+    #[inline(always)]
+    pub fn fields<const N: usize>(&self) -> Option<[B<'a>; N]> {
+        match self.fs {
+            Fs::R(fs) => Some(<&[Val; N]>::try_from(fs).ok()?.each_ref().map(B::R)),
+            Fs::M(r, at, n) if n == N => {
+                let mut out = [B::N(0); N];
+                for (i, f) in out.iter_mut().enumerate() {
+                    *f = r.get(at, 8 + 8 * i);
+                }
+                Some(out)
+            }
+            Fs::M(..) => None,
+        }
+    }
+}
+
+#[inline(never)]
+fn ctor_field(r: &'static Region, at: u32, i: usize) -> B<'static> {
+    r.get(at, 8 + 8 * i)
+}
+
+#[inline(never)]
+fn element(r: &'static Region, at: u32, i: usize) -> B<'static> {
+    r.get(at, 24 + 8 * i)
+}
+
+/// An array, as an object of its own or of a file.
+#[derive(Clone, Copy)]
+pub enum Arr<'a> {
+    R(&'a [Val]),
+    /// Where it is, and its length.
+    M(&'static Region, u32, usize),
+}
+
+impl<'a> Arr<'a> {
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        match self {
+            Arr::R(xs) => xs.len(),
+            Arr::M(_, _, n) => *n,
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    #[inline(always)]
+    pub fn get(&self, i: usize) -> Option<B<'a>> {
+        match *self {
+            Arr::R(xs) => xs.get(i).map(B::R),
+            Arr::M(r, at, n) => (i < n).then(|| element(r, at, i)),
+        }
+    }
+    pub fn iter(self) -> impl Iterator<Item = B<'a>> {
+        (0..self.len()).map(move |i| self.get(i).unwrap_or(B::N(0)))
+    }
+    pub fn to_vec(self) -> Vec<Val> {
+        self.iter().map(B::val).collect()
     }
 }
 
@@ -976,11 +1372,10 @@ pub fn write_scalar(b: &mut [u8], at: usize, width: usize, v: &Val) -> Res<()> {
             fits(width >= 8 || *n >> (8 * width) == 0, Trap::notUInt)?;
             *n
         }
-        Val::C0(o) if o.head.tag() == 0 && width == 8 && o.head.scalars.bytes().len() == 8 => {
-            read_bytes(o.head.scalars.bytes(), 0, 8)?
-        }
-        Val::Lazy(l) => return write_scalar(b, at, width, l.get()),
-        _ => return Err(Trap::notUInt),
+        _ => match v.as_ctor() {
+            Some(c) if c.tag == 0 && c.len() == 0 && width == 8 && c.data.len() == 8 => read_bytes(c.data, 0, 8)?,
+            _ => return Err(Trap::notUInt),
+        },
     };
     write_bytes(b, at, width, n)
 }

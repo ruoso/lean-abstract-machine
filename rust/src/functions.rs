@@ -2,7 +2,7 @@
 //! describes. A compiled program has it in its binary, and reads it where it is: nothing is made of
 //! it before a name is looked up, and a lookup only reads the entries with the same hash.
 
-use crate::val::{Clo, Head, Rc, Res, Scalars, Val};
+use crate::val::{Clo, Head, Rc, Res, Scalars, Val, B};
 
 fn get32(b: &[u8], p: usize) -> Option<u64> {
     Some(u32::from_le_bytes(b.get(p..p.checked_add(4)?)?.try_into().ok()?) as u64)
@@ -12,32 +12,30 @@ fn get64(b: &[u8], p: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(p..p.checked_add(8)?)?.try_into().ok()?))
 }
 
-fn anonymous(v: &Val) -> bool {
-    match v.view() {
-        Val::Nat(0) | Val::Enum(0) => true,
-        v => matches!(v.parts(), Some((h, [])) if h.tag() == 0),
-    }
+fn anonymous(v: B<'_>) -> bool {
+    matches!(v, B::N(0) | B::R(Val::Nat(0) | Val::Enum(0))) || matches!(v.as_ctor(), Some(c) if c.len() == 0 && c.tag == 0)
 }
 
 /// The hash of a name, which Lean keeps in it.
-fn hash(v: &Val) -> Option<u64> {
+fn hash(v: B<'_>) -> Option<u64> {
     if anonymous(v) {
         return Some(1723);
     }
-    let (h, _) = v.parts()?;
-    (matches!(h.tag(), 1 | 2)).then_some(())?;
-    get64(h.scalars.bytes(), 0)
+    let c = v.as_ctor()?;
+    (matches!(c.tag, 1 | 2)).then_some(())?;
+    get64(c.data, 0)
 }
 
 /// Whether the name at `p`, with `k` components left, is `v`.
-fn same_name(b: &[u8], mut p: usize, k: u64, mut v: &Val) -> Option<bool> {
+fn same_name(b: &[u8], mut p: usize, k: u64, mut v: B<'_>) -> Option<bool> {
     for _ in 0..k {
-        let Some((h, [prefix, last])) = v.parts() else { return Some(false) };
-        match (h.tag(), *b.get(p)?) {
+        let Some(c) = v.as_ctor() else { return Some(false) };
+        let Some([prefix, last]) = c.fields() else { return Some(false) };
+        match (c.tag, *b.get(p)?) {
             (1, 1) => {
                 let n = get32(b, p + 1)? as usize;
                 let s = b.get(p + 5..(p + 5).checked_add(n)?)?;
-                if last.as_str().ok().map(str::as_bytes) != Some(s) {
+                if last.str_bytes() != Some(s) {
                     return Some(false);
                 }
                 p += 5 + n;
@@ -62,6 +60,7 @@ fn has(set: &[u8], m: u64) -> bool {
 /// The number of arguments and the function of the name `v`, if one of the modules in `set` has it.
 /// A damaged table finds nothing.
 pub fn find(table: &[u8], set: &[u8], v: &Val) -> Option<(u64, u64)> {
+    let v = B::R(v);
     let h = hash(v)?;
     let count = get32(table, 0)? as usize;
     let names = count.checked_mul(24)?.checked_add(4)?;
@@ -203,12 +202,12 @@ mod tests {
         let mut ids = 40;
         let v = found(&t, &Val::Bytes(Rc::new(vec![1])), &name(&[S("f")], 5), |f| f as u32 + 1, &mut ids).unwrap();
         assert_eq!(ids, 42);
-        let (h, [b]) = v.parts().unwrap() else { panic!() };
-        assert_eq!((h.tag(), h.id()), (1, 42));
-        let (h, [_, arity, clo]) = b.parts().unwrap() else { panic!() };
-        assert_eq!((h.tag(), h.id()), (0, 41));
-        assert!(matches!(arity, Val::Nat(1)));
-        assert!(matches!(clo, Val::Clo(c) if c.f == 11));
+        let c = v.as_ctor().unwrap();
+        assert_eq!((c.tag, c.id, c.len()), (1, 42, 1));
+        let b = c.field(0).as_ctor().unwrap();
+        assert_eq!((b.tag, b.id, b.len()), (0, 41, 3));
+        assert!(matches!(b.field(1), B::R(Val::Nat(1))));
+        assert!(matches!(b.field(2), B::R(Val::Clo(c)) if c.f == 11));
         let none = found(&t, &Val::Bytes(Rc::new(vec![1])), &name(&[S("g")], 5), |f| f as u32, &mut ids).unwrap();
         assert!(matches!(none, Val::Enum(0)) && ids == 42);
     }

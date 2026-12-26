@@ -3,9 +3,14 @@
 version = 4
 
 [[package]]
+name = "lean-machine-map"
+version = "0.1.0"
+
+[[package]]
 name = "lean-machine-runtime"
 version = "0.1.0"
 dependencies = [
+ "lean-machine-map",
  "lean-machine-sandbox",
 ]
 

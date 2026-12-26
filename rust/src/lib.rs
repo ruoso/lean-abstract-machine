@@ -235,14 +235,17 @@ impl Outputs {
 
     /// Remove the files that were not written, or all if the program did not succeed. Say whether
     /// all writes worked.
+    /// The outputs are kept only if the compiled files that the program read are still the same.
     pub fn finish(&mut self, success: bool) -> Result<(), String> {
+        let changed = if success { olean::check().err() } else { None };
+        let success = success && changed.is_none();
         OPEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         for (path, _, written) in self.files.drain(..) {
             if !written || !success {
                 remove(&path);
             }
         }
-        self.failed.take().map_or(Ok(()), Err)
+        changed.or(self.failed.take()).map_or(Ok(()), Err)
     }
 }
 

@@ -385,7 +385,7 @@ impl Rt {
                                 keep(&mut self.empty.$list, o)
                             }
                             None => {
-                                f.iter_mut().zip(o.fields.iter()).for_each(|(to, x)| *to = x.view().clone());
+                                f.iter_mut().zip(o.fields.iter()).for_each(|(to, x)| *to = x.clone());
                                 self.done(Val::$c(o))
                             }
                         }
@@ -401,11 +401,11 @@ impl Rt {
     fn out_many(&mut self, v: Val, f: &mut [Val]) -> (u32, u32, u64) {
         let kind = v.branch();
         let kind = self.ok(kind).min(u32::MAX as u64) as u32;
-        let r = match v.parts() {
-            Some((h, fs)) => {
-                f.iter_mut().zip(fs).for_each(|(to, x)| *to = x.view().clone());
+        let r = match v.as_ctor() {
+            Some(c) => {
+                f.iter_mut().enumerate().for_each(|(i, to)| *to = c.get(i).map_or(Val::ERASED, B::val));
                 // With scalars it can't be closed again.
-                (kind, if h.scalars.bytes().is_empty() { fs.len() as u32 } else { u32::MAX }, h.id())
+                (kind, if c.data.is_empty() { c.len() as u32 } else { u32::MAX }, c.id)
             }
             None => (kind, u32::MAX, 0),
         };
@@ -548,24 +548,24 @@ impl Rt {
 
     /// The value of a function without parameters, computed when it is first needed.
     #[inline]
-    pub fn constant(&mut self, place: &'static OnceLock<Val>, f: fn(&mut Rt) -> Val) -> &'static Val {
+    pub fn constant(&mut self, place: &'static OnceLock<Val>, f: fn(&mut Rt) -> Val) -> B<'static> {
         match place.get() {
-            Some(v) => v,
+            Some(v) => B::R(v),
             None => self.compute(place, f),
         }
     }
     /// If another thread does the same and is finished first, its value counts.
     #[inline(never)]
-    fn compute(&mut self, place: &'static OnceLock<Val>, f: fn(&mut Rt) -> Val) -> &'static Val {
+    fn compute(&mut self, place: &'static OnceLock<Val>, f: fn(&mut Rt) -> Val) -> B<'static> {
         let v = f(self);
         let _ = place.set(v);
         self.lit(place)
     }
     /// A literal that needs memory.
     #[inline(always)]
-    pub fn lit(&mut self, place: &'static OnceLock<Val>) -> &'static Val {
+    pub fn lit(&mut self, place: &'static OnceLock<Val>) -> B<'static> {
         match place.get() {
-            Some(v) => v,
+            Some(v) => B::R(v),
             None => self.stop(Trap::unreachable),
         }
     }
@@ -703,19 +703,19 @@ impl Rt {
     }
 
     #[inline(always)]
-    fn slot<'a>(&mut self, x: &'a Val) -> &'a Mutex<Option<Val>> {
+    fn slot<'a>(&mut self, x: B<'a>) -> &'a Mutex<Option<Val>> {
         match x {
-            Val::Ref(r) => &r.0,
+            B::R(Val::Ref(r)) => &r.0,
             _ => self.stop(Trap::notRef),
         }
     }
 
     #[inline(always)]
-    pub fn addr(&mut self, x: &Val) -> u64 {
-        x.addr(self.ids())
+    pub fn addr(&mut self, x: B<'_>) -> u64 {
+        x.v().addr(self.ids())
     }
     #[inline]
-    pub fn get_ref(&mut self, x: &Val) -> Val {
+    pub fn get_ref(&mut self, x: B<'_>) -> Val {
         let (slot, mut tries) = (self.slot(x), 0);
         loop {
             let v = lock(slot).clone();
@@ -726,7 +726,7 @@ impl Rt {
         }
     }
     #[inline]
-    pub fn take_ref(&mut self, x: &Val) -> Val {
+    pub fn take_ref(&mut self, x: B<'_>) -> Val {
         let (slot, mut tries) = (self.slot(x), 0);
         loop {
             let v = lock(slot).take();
@@ -737,7 +737,7 @@ impl Rt {
         }
     }
     #[inline]
-    pub fn swap_ref(&mut self, x: &Val, y: Val) -> Val {
+    pub fn swap_ref(&mut self, x: B<'_>, y: Val) -> Val {
         let (slot, mut tries) = (self.slot(x), 0);
         loop {
             if let Some(v) = lock(slot).as_mut() {
@@ -747,7 +747,7 @@ impl Rt {
         }
     }
     #[inline]
-    pub fn set_ref(&mut self, x: &Val, y: Val) -> Val {
+    pub fn set_ref(&mut self, x: B<'_>, y: Val) -> Val {
         // What was there is dropped after the lock.
         let old = lock(self.slot(x)).replace(y);
         if let Some(v) = old {

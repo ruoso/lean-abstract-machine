@@ -78,6 +78,18 @@ pub struct Machine<'p> {
     out: std::io::BufWriter<std::io::Stdout>,
     /// The files that the program can write.
     pub files: crate::Outputs,
+    count: Option<Box<Count>>,
+}
+
+/// What each function did, for measuring: with `LEAN_MACHINE_COUNT=PATH`, the steps it ran, its
+/// calls, and for each of its first arguments how often it was an object, and one of a file.
+struct Count {
+    path: String,
+    /// The function of each instruction.
+    of: Vec<u32>,
+    steps: Vec<u64>,
+    calls: Vec<u64>,
+    args: Vec<[(u64, u64); 6]>,
 }
 
 /// Read a binding, and take its value if this is the last use.
@@ -131,7 +143,31 @@ impl<'p> Machine<'p> {
             initialized: false,
             out: std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()),
             files: Default::default(),
+            count: std::env::var("LEAN_MACHINE_COUNT").ok().map(|path| {
+                let mut starts: Vec<(usize, u32)> = prog.fns.iter().enumerate().map(|(f, (s, _))| (*s as usize, f as u32)).collect();
+                starts.sort();
+                let mut of = vec![0; prog.code.len()];
+                for (k, (s, f)) in starts.iter().enumerate() {
+                    let end = starts.get(k + 1).map_or(of.len(), |n| n.0).min(of.len());
+                    of[(*s).min(end)..end].iter_mut().for_each(|x| *x = *f);
+                }
+                let n = prog.fns.len();
+                Box::new(Count { path, of, steps: vec![0; n], calls: vec![0; n], args: vec![[(0, 0); 6]; n] })
+            }),
         }
+    }
+
+    /// Write what was counted, if asked.
+    pub fn write_count(&self) {
+        let Some(c) = &self.count else { return };
+        let mut out = String::new();
+        for f in 0..c.steps.len() {
+            if c.calls[f] > 0 || c.steps[f] > 0 {
+                let args = c.args[f].iter().map(|(o, m)| format!("{o}/{m}")).collect::<Vec<_>>().join("\t");
+                out += &format!("{}\t{}\t{}\t{args}\n", self.prog.names[f], c.steps[f], c.calls[f]);
+            }
+        }
+        let _ = std::fs::write(&c.path, out);
     }
 
     /// Call a function. Continue with `run`.
@@ -160,6 +196,14 @@ impl<'p> Machine<'p> {
     #[inline(always)]
     fn enter(&mut self, f: u32, n: usize) {
         self.base = self.thread.stack.len() - n;
+        if let Some(c) = self.count.as_deref_mut() {
+            c.calls[f as usize] += 1;
+            for (i, v) in self.thread.stack[self.base..].iter().take(6).enumerate() {
+                let a = &mut c.args[f as usize][i];
+                a.0 += (!v.is_flat() || matches!(v, Val::Mapped(..))) as u64;
+                a.1 += matches!(v, Val::Mapped(..)) as u64;
+            }
+        }
         self.pc = self.prog.fns[f as usize].0 as usize;
     }
 
@@ -482,6 +526,9 @@ impl<'p> Machine<'p> {
         }
         while self.steps < limit {
             let instr = prog.code[self.pc];
+            if let Some(c) = self.count.as_deref_mut() {
+                c.steps[c.of[self.pc] as usize] += 1;
+            }
             self.pc += 1;
             self.steps += 1;
             match instr {
@@ -550,7 +597,7 @@ impl<'p> Machine<'p> {
                     push!(v)
                 }
                 Instr::ArrGetD(d, xs, i) => {
-                    let v = at!(xs).get_or(at!(i), at!(d))?;
+                    let v = at!(xs).get_or(B::R(at!(i)), B::R(at!(d)))?;
                     forget!(d, xs, i);
                     push!(v)
                 }
@@ -733,7 +780,8 @@ impl<'p> Machine<'p> {
             }
             xs.iter().take(12).map(|x| self.show(x, depth - 1)).collect::<Vec<_>>().join(" ") + &more
         };
-        match v.view() {
+        let v = &*v.view();
+        match v {
             Val::Erased(_) => "_".into(),
             Val::Nat(n) => n.to_string(),
             Val::BigNat(b) => format!("{b:x?}"),
@@ -754,8 +802,9 @@ impl<'p> Machine<'p> {
             Val::Array(xs) => format!("[{}]", all(xs)),
             Val::Bytes(b) => format!("bytes{}", b.len()),
             _ => {
-                let Some((h, fs)) = v.parts() else { return "?".into() };
-                format!("(#{} {} | {:?})", h.tag(), all(fs), h.scalars.bytes())
+                let Some(c) = v.as_ctor() else { return "?".into() };
+                let fs: Vec<Val> = (0..c.len()).map(|i| c.field(i).val()).collect();
+                format!("(#{} {} | {:?})", c.tag, all(&fs), c.data)
             }
         }
     }
