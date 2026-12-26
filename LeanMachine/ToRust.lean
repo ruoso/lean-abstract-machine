@@ -1091,7 +1091,9 @@ def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State :
     | .ref => s!"{call}.val()"
     | _ => call
   let slots := list ((Array.range sig.params.size).map (s!"a{·}"))
-  let entry := s!"pub fn e{ctx.id ctx.self}(m: &mut Rt, a: &mut [Val]) -> Val \{
+  -- Cold, so that Rust does not copy the function into it: it is only how calls by name and of
+  -- closures reach the function.
+  let entry := s!"#[cold]\npub fn e{ctx.id ctx.self}(m: &mut Rt, a: &mut [Val]) -> Val \{
 let [{slots}] = a else \{ m.stop(Trap::arityMismatch) };
 {String.join numbers.toList}let r = {result};
 {String.join frees.toList}r

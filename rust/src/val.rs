@@ -294,11 +294,13 @@ impl Default for Val {
 }
 
 impl Clone for Val {
+    /// A call: compiled programs copy values in hundreds of thousands of places, and the copy of
+    /// each variant takes code of its own (Rust does not see that most of them do the same), about
+    /// 400 bytes each time if it is written out there.
     #[inline(always)]
     fn clone(&self) -> Val {
-        // After this test, all variants that are left do the same. Without it, this is a jump table.
         if self.is_flat() {
-            self.copy()
+            self.copy_flat()
         } else {
             self.share()
         }
@@ -317,6 +319,10 @@ impl Val {
     /// that come here it goes to the same place.
     #[inline(never)]
     fn share(&self) -> Val {
+        self.copy()
+    }
+    #[inline(never)]
+    fn copy_flat(&self) -> Val {
         self.copy()
     }
     #[inline(always)]
