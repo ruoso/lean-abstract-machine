@@ -84,14 +84,15 @@ pub enum Sys {
     MkCtor,
     WriteFile,
     AskFile,
+    FindFunction,
 }
 
-const SYS: [Sys; 24] = {
+const SYS: [Sys; 25] = {
     use Sys::*;
     [
         MkRef, GetRef, SetRef, TakeRef, SwapRef, MkThunk, ThunkPure, Addr, ThreadSpawn, ThreadPure, ThreadMap,
         ThreadBind, ThreadMapIO, ThreadBindIO, ThreadState, NewCell, ResolveCell, Output, Panic, Initializing,
-        EndInit, MkCtor, WriteFile, AskFile,
+        EndInit, MkCtor, WriteFile, AskFile, FindFunction,
     ]
 };
 
@@ -105,6 +106,8 @@ pub struct Program {
     /// Where each function starts, and how many parameters it has.
     pub fns: Vec<(u32, u32)>,
     pub names: Vec<Rc<str>>,
+    /// The functions by name: see `functions.rs`.
+    pub functions: Vec<u8>,
 }
 
 pub struct Image {
@@ -147,7 +150,7 @@ pub struct Reader<'a> {
     /// Added to allocation numbers.
     pub ids: u64,
     /// The position of each function, if the image has them by another number.
-    pub fns: Option<Index>,
+    pub fns: Option<&'a Index>,
 }
 
 pub type Read<T> = Result<T, String>;
@@ -267,7 +270,7 @@ impl<'a> Reader<'a> {
             }
             6 => {
                 let f: u32 = self.small()?;
-                let f = match &self.fns {
+                let f = match self.fns {
                     Some(fns) => *fns.get(&f).ok_or("a closure of an unknown function")?,
                     None => f,
                 };
@@ -301,6 +304,7 @@ impl<'a> Reader<'a> {
         let start = self.small()?;
         let files = self.all(|r| r.all(|r| Ok((r.str()?.to_string(), r.str()?.to_string()))))?;
         let ids = self.u64()?;
+        p.functions = self.raw()?.to_vec();
         Ok(Image { program: p, start, files, ids, args: self.b[self.p..].to_vec() })
     }
 

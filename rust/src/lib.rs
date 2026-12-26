@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod big;
+pub mod functions;
 pub mod image;
 pub mod olean;
 pub mod prim;
@@ -251,7 +252,7 @@ impl Outputs {
 pub fn arguments(
     image: &image::Image,
     input: String,
-    fns: Option<image::Index>,
+    fns: Option<&image::Index>,
     threads: usize,
     outputs: &[String],
 ) -> Result<(Vec<Val>, u64), String> {

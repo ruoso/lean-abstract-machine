@@ -48,9 +48,9 @@ modules runs natively; code in any other module is still interpreted.
 - The crate planner, which keeps the contents of crates stable from one generation to the next
   (`plan.txt`), and the incremental Cargo build. The crates of Lean's own code should not need
   building again.
-- The table of translated functions that interpreted code calls (`functions`, written next to the
-  compiler; `Eval.builtinsRef`). The interpreter already calls a translated function whenever there
-  is one.
+- The table of translated functions that interpreted code calls (`functions.bin`, built into the
+  compiler; the operation `findFunction`). The interpreter already calls a translated function
+  whenever there is one.
 
 ### What is missing
 

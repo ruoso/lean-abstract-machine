@@ -258,7 +258,13 @@ unsafe def main (args : List String) : IO UInt32 := do
     IO.eprintln s!"planned in {t1 - t0} ms"
     let changed ← ToRust.writeCrates path ((← IO.FS.realPath "rust").toString) built.program built.names
       (Load.sourceOf env).decl? (small[·]?) built.start (built.table.map (·.2.2)) plan ids
-    (functions env built).save ((path : System.FilePath) / "functions")
+    let fs := functions env built
+    fs.save ((path : System.FilePath) / "functions")
+    -- Only if it changed, so that Cargo builds the program again only then.
+    let bin := (path : System.FilePath) / "functions.bin"
+    let table := fs.table
+    let same ← if ← bin.pathExists then pure ((← IO.FS.readBinFile bin).data == table.data) else pure false
+    unless same do IO.FS.writeBinFile bin table
     IO.eprintln s!"written in {(← IO.monoMsNow) - t1} ms, {changed} crates changed"
   if let some path := args? then
     IO.FS.writeBinFile path (← argsImage (functions env built) modules)
@@ -272,13 +278,15 @@ unsafe def main (args : List String) : IO UInt32 := do
     return 0
   let t1 ← IO.monoMsNow
   IO.eprintln s!"built in {t1 - t0} ms"
+  -- All the program's functions that the file can call, as from one module.
+  let functions := LeanMachine.Functions.encode (built.table.map fun (n, arity, f) => (n, 0, arity, f))
+  let table : Val := .bytes (LeanMachine.Functions.modules #[0])
   if let some path := image? then
-    let (table, ids) := Load.tableVal built.table 0
     IO.FS.writeBinFile path <|
-      Image.image prog built.names built.start (← Olean.paths modules) (if compiling then #[table] else #[]) ids
+      Image.image prog built.names built.start (← Olean.paths modules) (if compiling then #[table] else #[]) 0
+        functions
     return 0
   let (files, ids) ← Olean.files modules 0
-  let (table, ids) := Load.tableVal built.table ids
   let t2 ← IO.monoMsNow
   if modules.size > 0 then
     IO.eprintln s!"loaded {modules.size} modules, {ids} objects, {built.table.size} functions to call in {t2 - t1} ms"
@@ -291,7 +299,7 @@ unsafe def main (args : List String) : IO UInt32 := do
   let args := if compiling then #[.str input, .array files, table, .array (names.map .str)] else #[.str input]
   let t1 := t2
   let initial : Unit → Cfg := fun _ =>
-    { control := .apply (.clo built.start #[]) args, ids, heap := { inputIds := ids, files := names.size, answers } }
+    { control := .apply (.clo built.start #[]) args, ids, heap := { inputIds := ids, files := names.size, answers, functions } }
   let rec go (n report : Nat) (shown : Nat) (outputs : Olean.Outputs) (c : Cfg) : IO UInt32 := do
     let (n, a) := loop prog report shown n c
     match a with

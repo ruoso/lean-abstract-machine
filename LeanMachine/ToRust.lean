@@ -1185,8 +1185,9 @@ def part (prog : Program) (names : Array Name) (ids : Array Nat) (sigs : Array S
   for l in st.lits do out := out ++ l ++ ",\n"
   return out ++ "],\n};\n"
 
-def mainFn (parts : Array String) (start : String) : String :=
-  s!"static PARTS: [&Part; {parts.size}] = [{list (parts.map ("&" ++ ·))}];\nfn main() \{\nmain_(&PARTS, {start})\n}\n"
+/-- `table` is the program's table of functions by name (`LeanMachine/Functions.lean`). -/
+def mainFn (parts : Array String) (start : String) (table : String := "&[]") : String :=
+  s!"static PARTS: [&Part; {parts.size}] = [{list (parts.map ("&" ++ ·))}];\nfn main() \{\nmain_(&PARTS, {start}, {table})\n}\n"
 
 /-- A whole program. It applies function `start` to its input. -/
 def program (prog : Program) (names : Array Name) (decl? : Name → Option Lean.IR.Decl)
@@ -1423,6 +1424,8 @@ def writeCrates (dir : System.FilePath) (runtime : String) (prog : Program) (nam
   let _ ← write (dir / ".cargo" / "config.toml") "[build]\nrustflags = [\"-C\", \"relocation-model=static\"]\n"
   let _ ← write (dir / "src" / "main.rs") <| header ++
     mainFn (all.map fun k => s!"c{k}::PART") s!"c{p.home[start]!}::e{ids[start]!}"
+      -- Written next to it, by `lean-machine-dev`: see `Main.lean`.
+      "include_bytes!(\"../functions.bin\")"
   let _ ← write (dir / "plan.txt") (p.text ids)
   changed.get
 where

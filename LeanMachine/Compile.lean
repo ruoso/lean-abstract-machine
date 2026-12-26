@@ -124,13 +124,14 @@ initialize leftover : IO.Ref Export.State ← IO.mkRef {}
 compiled module is `out.olean`, and Lean adds to its name for the other files. -/
 def outputNames : Outputs := { olean? := "out.olean", ilean? := "out.ilean", c? := "out.c", export? := "out.export" }
 
-/-- The same on the machine, which also gets the files to import, the functions that
-they can call, and the names of the files that it can write, of those in `outputNames`. -/
+/-- The same on the machine, which also gets the files to import, the modules whose functions
+they can call (`Eval.modulesRef`), and the names of the files that it can write, of those in
+`outputNames`. -/
 unsafe def compileWith (input : String) (files : Array Files.File)
-    (builtins : Array (Array Eval.Builtin)) (outputs : Array String) : IO Unit := do
+    (modules : ByteArray) (outputs : Array String) : IO Unit := do
   Files.install files
   Files.installOutputs outputs
-  Eval.builtinsRef.set builtins
+  Eval.modulesRef.set modules
   Lean.searchPathRef.set ["lib"]
   let has (p? : Option System.FilePath) := p?.filter (outputs.contains ·.toString)
   let n := outputNames

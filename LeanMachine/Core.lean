@@ -1,5 +1,6 @@
 import Std.Data.HashSet
 import LeanMachine.Prim
+import LeanMachine.Functions
 
 /-!
 # The core instruction set
@@ -65,6 +66,10 @@ inductive Sys where
   directory, or 2 followed by the file's bytes. Here the answers are part of the input, as the host
   gave them in a run that it recorded; a path not among them has none. -/
   | askFile
+  /-- Given a set of modules, as bits, and a name, `some` of the program's function of that name
+  (`Functions.lean`), as the name, its number of arguments and a closure of it, if one of the
+  modules has it. -/
+  | findFunction
   deriving Repr, BEq
 
 inductive Expr where
@@ -199,6 +204,8 @@ structure Heap where
   initialized : Bool := false
   /-- The last allocation number in the input, which is plain data. -/
   inputIds : Nat := 0
+  /-- The program's table of functions by name (`Functions.lean`). -/
+  functions : ByteArray := .empty
   /-- How many children this task has started. -/
   kids : Nat := 0
   /-- How many promises this task has created. -/
@@ -487,6 +494,12 @@ def Sys.eval (t : TaskId) (op : Sys) (args : Array Val) (ids : Nat) (h : Heap) :
     let fs ← fs.array?; let n ← n.nat?
     return (.ctor (← tag.nat?) fs (if n = 0 then .empty else zeros n) (ids + 1), ids + 1, h)
   | .endInit, #[] => .ok (.unit, ids, { h with initialized := true })
+  | .findFunction, #[set, n] => do
+    match Functions.find h.functions (← set.bytes?) n with
+    | none => return (.ctor 0 #[], ids, h)
+    | some (arity, f) =>
+      let found := .ctor 0 #[n, .nat arity, .clo f #[]] .empty (ids + 1)
+      return (.ctor 1 #[found] .empty (ids + 2), ids + 2, h)
   | .askFile, #[p] => do
     let p ← p.str?
     return (.bytes ((h.answers.find? (·.1 == p)).map (·.2) |>.getD ⟨#[0]⟩), ids, h)

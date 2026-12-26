@@ -12,5 +12,6 @@ import LeanMachine.EqTest
 import LeanMachine.Compile
 import LeanMachine.LinkTest
 import LeanMachine.HostTest
+import LeanMachine.FunctionsTest
 import LeanMachine.ToRust
 import LeanMachine.Bench

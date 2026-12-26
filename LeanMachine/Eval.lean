@@ -23,8 +23,13 @@ structure Builtin where
   arity : Nat
   fn : Obj
 
-/-- By hash, so that `h` is in the bucket `h % size`. -/
-initialize builtinsRef : IO.Ref (Array (Array Builtin)) ← IO.mkRef #[]
+/-- The modules whose functions the program may call, as bits: see `LeanMachine/Functions.lean`. -/
+initialize modulesRef : IO.Ref ByteArray ← IO.mkRef .empty
+
+/-- The program's function of this name, if one of the modules has it. It has no code outside the
+machine, where no module is given, and so is never called there. -/
+@[extern "lean_machine_find_function"]
+opaque findFunction (modules : @& ByteArray) (n : @& Name) : BaseIO (Option Builtin)
 /-- The values that initializers of imported modules defined. -/
 initialize globalsRef : IO.Ref (Std.HashMap Name Obj) ← IO.mkRef {}
 
@@ -116,9 +121,9 @@ def target : Name → Name
   | n => n
 
 def findBuiltin (n : Name) : BaseIO (Option Builtin) := do
-  let table ← builtinsRef.get
-  if table.isEmpty then return none
-  return (table[n.hash.toNat % table.size]?).bind (·.find? (·.name == n))
+  let modules ← modulesRef.get
+  if modules.isEmpty then return none
+  findFunction modules n
 
 def find? (cx : Ctx) (n : Name) : BaseIO (Option Sym) := do
   if let some s := (← cx.syms.get)[n]? then return some s

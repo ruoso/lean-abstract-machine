@@ -164,30 +164,4 @@ def buildPure (env : Environment) (main : Name) : Built × FromIR.Source := Id.r
   return ({ program := r.program.push ⟨1, body 1⟩, names := r.names.push `start, missing := r.missing,
             start, table := #[] }, src)
 
-/-- A name as a value. Names share their prefixes, and get allocation numbers after `ids`. -/
-partial def nameVal (n : Name) : StateM (Std.HashMap Name Val × Nat) Val := do
-  if let some v := (← get).1[n]? then return v
-  let make (tag : Nat) (p : Name) (x : Val) : StateM (Std.HashMap Name Val × Nat) Val := do
-    let p ← nameVal p
-    let hash := n.hash
-    let bytes := (Array.range 8).map fun i => (hash >>> (8 * i).toUInt64).toUInt8
-    modifyGet fun (m, ids) =>
-      let v := .ctor tag #[p, x] ⟨bytes⟩ (ids + 1)
-      (v, m.insert n v, ids + 1)
-  match n with
-  | .anonymous => return .ctor 0 #[]
-  | .str p s => make 1 p (.str s)
-  | .num p i => make 2 p (.nat i)
-
-/-- The table that `Eval.builtinsRef` holds. -/
-def tableVal (table : Array (Name × Nat × FnId)) (ids : Nat) : Val × Nat := Id.run do
-  let size := table.size + 1
-  let mut buckets : Array (Array Val) := .replicate size #[]
-  let mut state := ({}, ids)
-  for (n, arity, id) in table do
-    let (v, state') := (nameVal n).run state
-    state := state'
-    buckets := buckets.modify (n.hash.toNat % size) (·.push (.ctor 0 #[v, .nat arity, .clo id #[]]))
-  return (.array (buckets.map .array), state.2)
-
 end LeanMachine.Load

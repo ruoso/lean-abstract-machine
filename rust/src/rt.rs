@@ -187,7 +187,8 @@ pub struct Rt {
 const USAGE: &str = "usage: lean-machine-compiler [--threads=N] [--args=IMAGE] [--olean=PATH] [--ilean=PATH] [--c=PATH] [--export=PATH] [--ask] [--sandbox=MODE] [FILE [MODULE]]";
 
 /// Run a program, starting with `start`. The image on the command line has no code, only arguments.
-pub fn main_(parts: &'static [&'static Part], start: Entry) -> ! {
+/// `functions` is the table of `functions.rs`.
+pub fn main_(parts: &'static [&'static Part], start: Entry, functions: &'static [u8]) -> ! {
     let (args, image, threads, outputs) = match options() {
         Ok(x) => x,
         Err(e) => {
@@ -219,10 +220,12 @@ pub fn main_(parts: &'static [&'static Part], start: Entry) -> ! {
             }
         }
         let (files, names) = crate::Outputs::open(&outputs).unwrap_or_else(|e| crate::fail(&e));
-        let (mut args, ids) = arguments(&args, image, index, threads, &names).unwrap_or_else(|e| crate::fail(&e));
+        let (mut args, ids) = arguments(&args, image, &index, threads, &names).unwrap_or_else(|e| crate::fail(&e));
         crate::lock();
         // It is there until the program ends.
-        let mut m = Rt::new(Box::leak(Box::new(Shared::new(threads, ids, fns, files))));
+        let mut shared = Shared::new(threads, ids, fns, files);
+        shared.functions = (functions, index);
+        let mut m = Rt::new(Box::leak(Box::new(shared)));
         m.enter();
         let v = start(&mut m, &mut args);
         m.finished(v)
@@ -256,7 +259,7 @@ fn options() -> Result<(Vec<String>, Option<String>, usize, Vec<String>), String
 fn arguments(
     names: &[String],
     image: Option<String>,
-    fns: Index,
+    fns: &Index,
     threads: usize,
     outputs: &[String],
 ) -> Result<(Vec<Val>, u64), String> {
@@ -773,6 +776,11 @@ impl Rt {
                 Val::UNIT
             }
             (Sys::AskFile, 1) => Val::Bytes(Rc::new(crate::ask_file(x.as_str()?))),
+            (Sys::FindFunction, 2) => {
+                let (table, index) = &self.shared.functions;
+                // A function that the program does not have is the one that traps.
+                crate::functions::found(table, &x, &y, |f| index.get(&(f as u32)).copied().unwrap_or(0), self.ids())?
+            }
             (Sys::WriteFile, 3) => {
                 lock(&self.shared.files).write(&x, &y, &z)?;
                 Val::UNIT

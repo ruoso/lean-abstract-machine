@@ -421,6 +421,7 @@ impl<'p> Machine<'p> {
                 Val::UNIT
             }
             (Sys::AskFile, 1) => Val::Bytes(Rc::new(crate::ask_file(x.as_str()?))),
+            (Sys::FindFunction, 2) => crate::functions::found(&self.prog.functions, &x, &y, |f| f as u32, &mut self.ids)?,
             (Sys::WriteFile, 3) => {
                 self.files.write(&x, &y, &z)?;
                 Val::UNIT

@@ -268,7 +268,7 @@ Cargo does compile again the crates that depend on a changed one, even if nothin
 
 The program is built for a fixed place in memory (`relocation-model=static`). Otherwise the code gets the address of everything in other crates from a table, which costs about 3% more instructions.
 
-The translated compiler has all of Lean's functions, so that it can compile any file. Its table of functions to call has only those that the file imports, because a file can declare the names of other modules itself.
+The translated compiler has all of Lean's functions, so that it can compile any file. Interpreted code calls them through a table by name, which is part of the binary (`functions.bin`, written by `LeanMachine/Functions.lean`) and is read where it is, without decoding: the operation `findFunction` searches it. A run finds only the functions of the modules that the file imports, which its arguments give as a set, because a file can declare the names of other modules itself.
 
 ### Code compiled during the run
 

@@ -116,6 +116,8 @@ pub(crate) struct Shared {
     pool: Mutex<Pool>,
     /// The last allocation number that was used, or given to a thread to use.
     ids: AtomicU64,
+    /// The table of functions by name, and the position of each function by its number.
+    pub(crate) functions: (&'static [u8], crate::image::Index),
     /// The allocation numbers that the arguments use, which the program did not allocate.
     given: u64,
     /// How many of those given to threads were used.
@@ -167,6 +169,7 @@ impl Shared {
             limit,
             pool: Mutex::new(Pool { running: 1, ..Pool::default() }),
             ids: AtomicU64::new(ids),
+            functions: (&[], Default::default()),
             given: ids,
             used: AtomicU64::new(ids),
             cells: AtomicU64::new(0),

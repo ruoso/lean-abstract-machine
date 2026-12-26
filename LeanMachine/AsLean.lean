@@ -29,14 +29,20 @@ structure Functions where
   start : Nat
   modules : Array (Name × Array (Name × Nat × Nat))
 
+/-- The table of the functions that a file can call, with the numbers of their modules in
+`modules`, which the program translated to Rust has in its binary (`LeanMachine/Functions.lean`). -/
+def Functions.table (fs : Functions) : ByteArray :=
+  LeanMachine.Functions.encode <| (fs.modules.mapIdx fun i (_, entries) =>
+    entries.map fun (n, arity, f) => (n, i, arity, f)).flatten
+
 /-- What the program needs besides a file to compile: the files that it imports, as `paths`, and
-the functions of the modules among them that it can call. Only those: a file can declare the
-names of other modules itself. -/
+the modules among them whose functions it can call. Only those: a file can declare the names of
+other modules itself. -/
 def argsImage (fs : Functions) (modules : Array Name) (paths : Array Image.Group) : ByteArray :=
   let imported : NameSet := modules.foldl (·.insert ·) {}
-  let entries := (fs.modules.filter (imported.contains ·.1)).flatMap (·.2)
-  let (table, ids) := Load.tableVal entries 0
-  Image.image #[] #[] fs.start paths #[table] ids
+  let numbers := (fs.modules.mapIdx fun i (m, _) => (i, m)).filterMap fun (i, m) =>
+    if imported.contains m then some i else none
+  Image.image #[] #[] fs.start paths #[.bytes (LeanMachine.Functions.modules numbers)] 0
 
 unsafe def Functions.save (fs : Functions) (path : FilePath) : IO Unit :=
   discard <| CompactedRegion.save path `LeanMachine.AsLean.functions fs #[] none
