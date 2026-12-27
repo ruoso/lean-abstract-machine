@@ -1,4 +1,5 @@
 import Lean
+import LeanMachine.Address
 
 /-!
 # Instantiating metavariables
@@ -98,7 +99,7 @@ mutual
 
 unsafe def direct (e : Expr) : StateM Direct Expr := do
   if !e.hasMVar then return e
-  if let some r := (← get).cache[ptrAddrUnsafe e]? then return r
+  if let some r := (← get).cache[addrKey e]? then return r
   let r ← match e with
     | .sort u => pure <| e.updateSort! (← Direct.level (visitLevel u))
     | .const _ us => pure <| e.updateConst! (← Direct.level (us.mapM visitLevel))
@@ -110,7 +111,7 @@ unsafe def direct (e : Expr) : StateM Direct Expr := do
     | .forallE _ d b _ => pure <| e.updateForallE! (← direct d) (← direct b)
     | .letE _ t v b _ => pure <| e.updateLetE! (← direct t) (← direct v) (← direct b)
     | _ => pure e
-  modify fun s => { s with cache := s.cache.insert (ptrAddrUnsafe e) r }
+  modify fun s => { s with cache := s.cache.insert (addrKey e) r }
   return r
 
 /-- The value of a metavariable, with its own metavariables replaced. -/
@@ -235,7 +236,7 @@ the original, so that copies are shared. -/
 unsafe def lift (e : Expr) (cutoff n : Nat) : StateM Delayed Expr := do
   if cutoff ≥ e.looseBVarRange then return e
   if let .bvar i := e then return .bvar (i + n)
-  let a := ptrAddrUnsafe e
+  let a := addrKey e
   if let some (o, m) := (← get).origin[a]? then
     if cutoff ≤ m then return ← lift o 0 (m + n)
   if let some r := (← get).lifts[(a, cutoff, n)]? then return r
@@ -250,7 +251,7 @@ unsafe def lift (e : Expr) (cutoff n : Nat) : StateM Delayed Expr := do
     | _ => pure e
   modify fun s => { s with saved := s.saved.push e, lifts := s.lifts.insert (a, cutoff, n) r }
   if cutoff == 0 then
-    modify fun s => { s with origin := s.origin.insertIfNew (ptrAddrUnsafe r) (e, n) }
+    modify fun s => { s with origin := s.origin.insertIfNew (addrKey r) (e, n) }
   return r
 
 mutual
@@ -266,7 +267,7 @@ unsafe def isResolvablePending (m : MVarId) : StateM Delayed Bool := do
 
 unsafe def isResolvable (e : Expr) : StateM Delayed Bool := do
   if !e.hasExprMVar then return true
-  if let some r := (← get).resolvable[ptrAddrUnsafe e]? then return r
+  if let some r := (← get).resolvable[addrKey e]? then return r
   let r ← match e with
     | .mvar _ => pure false
     | .app f a =>
@@ -285,7 +286,7 @@ unsafe def isResolvable (e : Expr) : StateM Delayed Bool := do
       else isResolvable b
     | .mdata _ b | .proj _ _ b => isResolvable b
     | _ => pure true
-  modify fun s => { s with resolvable := s.resolvable.insert (ptrAddrUnsafe e) r }
+  modify fun s => { s with resolvable := s.resolvable.insert (addrKey e) r }
   return r
 
 unsafe def areResolvable (e : Expr) : StateM Delayed Bool := do

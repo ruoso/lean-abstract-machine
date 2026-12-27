@@ -541,7 +541,7 @@ unsafe def abstract (e : @& Expr) (xs : @& Array Expr) : Expr := abstractRange e
 
 @[specialize] unsafe def replaceCore (f : Expr → Option Expr) (e : @& Expr) :
     StateM (Std.HashMap USize Expr) Expr := do
-  if let some r := (← get)[ptrAddrUnsafe e]? then return r
+  if let some r := (← get)[addrKey e]? then return r
   let r ← match f e with
     | some r => pure r
     | none => match e with
@@ -553,7 +553,7 @@ unsafe def abstract (e : @& Expr) (xs : @& Array Expr) : Expr := abstractRange e
       | .mdata _ b => pure <| e.updateMData! (← replaceCore f b)
       | .proj _ _ b => pure <| e.updateProj! (← replaceCore f b)
       | _ => pure e
-  modify (·.insert (ptrAddrUnsafe e) r)
+  modify (·.insert (addrKey e) r)
   return r
 
 unsafe def replaceExpr (f : @& (Expr → Option Expr)) (e : @& Expr) : Expr :=
@@ -572,8 +572,8 @@ unsafe def instantiateLevelParams (e : @& Expr) (ps : @& List Name) (us : @& Lis
     StateM (Std.HashSet USize) (Option Expr) := do
   let deep := !skipTest && e.approxDepth ≥ shallow
   if deep then
-    if (← get).contains (ptrAddrUnsafe e) then return none
-    modify (·.insert (ptrAddrUnsafe e))
+    if (← get).contains (addrKey e) then return none
+    modify (·.insert (addrKey e))
   let r := if skipTest then 1 else p e
   if r == 0 then return some e
   if r == 2 then return none

@@ -1,4 +1,5 @@
 import Lean
+import LeanMachine.Address
 
 /-!
 # The files that a program can read and write
@@ -267,7 +268,7 @@ def unsupported (kind : String) : IO.Error :=
 /-- The word that stands for a value in a compiled file: itself, or its address. -/
 partial def wordOf (c : Compactor) (part : Part) (x : Obj) : IO UInt64 := do
   -- Only constructors are found by address: the machine has no addresses for other objects.
-  let a := unsafe ptrAddrUnsafe x
+  let a := unsafe addrKey x
   if let some w := (← c.byAddr.get)[a]? then return w
   match shape x with
   | .box w => return w.toUInt64
