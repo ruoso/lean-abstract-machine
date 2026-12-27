@@ -923,7 +923,7 @@ pub fn expr_eq(binders: bool, a: B<'_>, b: B<'_>) -> u64 {
 
 struct ExprEq {
     binders: bool,
-    seen: Option<std::collections::HashSet<(u64, u64)>>,
+    seen: Option<crate::image::SpreadSet<(u64, u64)>>,
 }
 
 /// A single-field structure around a name, such as `FVarId`, or the name itself.

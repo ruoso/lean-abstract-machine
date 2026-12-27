@@ -127,9 +127,14 @@ pub struct Image {
 /// The positions of functions by their numbers.
 pub type Index = HashMap<u32, u32, std::hash::BuildHasherDefault<Spread>>;
 
-/// The numbers come from hashes already, so this only has to fill the upper bits.
+/// For numbers that come from hashes already, or allocation numbers, which nobody outside chooses:
+/// this only has to spread them over all the bits.
 #[derive(Default)]
 pub struct Spread(u64);
+
+/// Maps and sets keyed by such numbers.
+pub(crate) type SpreadMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<Spread>>;
+pub(crate) type SpreadSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<Spread>>;
 
 impl std::hash::Hasher for Spread {
     fn finish(&self) -> u64 {
@@ -142,6 +147,9 @@ impl std::hash::Hasher for Spread {
     }
     fn write_u32(&mut self, n: u32) {
         self.0 = (self.0 ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(26) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15)
     }
 }
 

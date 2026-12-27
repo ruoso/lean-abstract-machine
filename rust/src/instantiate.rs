@@ -8,7 +8,7 @@
 
 use crate::prim::{mix_hash, mix_hash32};
 use crate::val::*;
-use std::collections::HashMap;
+use crate::image::{SpreadMap as HashMap, SpreadSet};
 
 /// How the operation makes objects: each with the next allocation number.
 pub(crate) trait Alloc {
@@ -95,7 +95,7 @@ const CONST: u32 = 4;
 /// parameters in `e`, once for each with each number of binders crossed, in the order that
 /// `replace_leaves` meets them. `some` of them as an array, or `none` where it gives up.
 pub(crate) fn leaves<A: Alloc>(m: &mut A, e: B<'_>) -> Res<Val> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = SpreadSet::default();
     let mut out = vec![];
     Ok(match collect(e, 0, &mut seen, &mut out) {
         Ok(()) => m.make(1, &[], [Val::array(out)]),
@@ -103,7 +103,7 @@ pub(crate) fn leaves<A: Alloc>(m: &mut A, e: B<'_>) -> Res<Val> {
     })
 }
 
-fn collect(e: B<'_>, o: u64, seen: &mut std::collections::HashSet<(u64, u64)>, out: &mut Vec<Val>) -> R<()> {
+fn collect(e: B<'_>, o: u64, seen: &mut SpreadSet<(u64, u64)>, out: &mut Vec<Val>) -> R<()> {
     let c = e.as_ctor().ok_or(Stop)?;
     if data(&c)? & BIT_LEVEL_PARAM == 0 {
         return Ok(());
@@ -139,7 +139,7 @@ fn collect(e: B<'_>, o: u64, seen: &mut std::collections::HashSet<(u64, u64)>, o
 pub(crate) fn replace_leaves<A: Alloc>(m: &mut A, e: B<'_>, rs: B<'_>) -> Res<Val> {
     let arr = rs.as_array()?;
     let rs: Vec<B<'_>> = (0..arr.len()).map(|i| arr.get(i).unwrap_or(B::N(0))).collect();
-    let mut run = Run { leaf: Leaf::Given { rs: &rs }, cache: HashMap::new(), next: 0 };
+    let mut run = Run { leaf: Leaf::Given { rs: &rs }, cache: HashMap::default(), next: 0 };
     Ok(match run.go(m, e, 0) {
         Ok(r) => m.make(1, &[], [r]),
         Err(Stop) => Val::Enum(0),
@@ -171,7 +171,7 @@ fn instantiate<A: Alloc>(m: &mut A, e: B<'_>, subst: &[B<'_>], rev: bool) -> R<V
     if subst.is_empty() || range(data(&c)?) == 0 {
         return Ok(e.val());
     }
-    let mut run = Run { leaf: Leaf::Instantiate { subst, rev }, cache: HashMap::new(), next: 0 };
+    let mut run = Run { leaf: Leaf::Instantiate { subst, rev }, cache: HashMap::default(), next: 0 };
     run.go(m, e, 0)
 }
 
@@ -180,7 +180,7 @@ fn lift<A: Alloc>(m: &mut A, e: B<'_>, s: u64, d: u64) -> R<Val> {
     if d == 0 || s >= range(data(&c)?) {
         return Ok(e.val());
     }
-    let mut run = Run { leaf: Leaf::Lift { s, d }, cache: HashMap::new(), next: 0 };
+    let mut run = Run { leaf: Leaf::Lift { s, d }, cache: HashMap::default(), next: 0 };
     run.go(m, e, 0)
 }
 
