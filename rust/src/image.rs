@@ -85,16 +85,14 @@ pub enum Sys {
     WriteFile,
     AskFile,
     FindFunction,
-    /// Lean's `Runtime.markPersistent`: the value stays until the end, so it is frozen.
-    Persist,
 }
 
-const SYS: [Sys; 26] = {
+const SYS: [Sys; 25] = {
     use Sys::*;
     [
         MkRef, GetRef, SetRef, TakeRef, SwapRef, MkThunk, ThunkPure, Addr, ThreadSpawn, ThreadPure, ThreadMap,
         ThreadBind, ThreadMapIO, ThreadBindIO, ThreadState, NewCell, ResolveCell, Output, Panic, Initializing,
-        EndInit, MkCtor, WriteFile, AskFile, FindFunction, Persist,
+        EndInit, MkCtor, WriteFile, AskFile, FindFunction,
     ]
 };
 
@@ -107,7 +105,7 @@ pub struct Program {
     pub traps: Vec<Trap>,
     /// Where each function starts, and how many parameters it has.
     pub fns: Vec<(u32, u32)>,
-    pub names: Vec<std::sync::Arc<str>>,
+    pub names: Vec<Rc<str>>,
     /// The functions by name: see `functions.rs`.
     pub functions: Vec<u8>,
 }
@@ -302,7 +300,7 @@ impl<'a> Reader<'a> {
             let depth = p.fns[f].1;
             self.body(&mut p, depth, &mut vec![])?;
         }
-        p.names = self.all(|r| Ok(std::sync::Arc::from(r.str()?)))?;
+        p.names = self.all(|r| Ok(Rc::from(r.str()?)))?;
         let start = self.small()?;
         let files = self.all(|r| r.all(|r| Ok((r.str()?.to_string(), r.str()?.to_string()))))?;
         let ids = self.u64()?;
@@ -466,7 +464,7 @@ impl<'a> Reader<'a> {
                 }
                 10 => {
                     let s = self.str()?;
-                    let i = trap(p, Trap::missing(std::sync::Arc::from(s)));
+                    let i = trap(p, Trap::missing(Rc::from(s)));
                     p.code.push(i);
                     return Ok(());
                 }

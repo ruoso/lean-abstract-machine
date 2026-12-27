@@ -127,7 +127,7 @@ def operations : List (String × Impl) :=
      ("lean_byte_array_get", .bytesGetD), ("lean_byte_array_set", .bytesSetD),
      ("lean_byte_array_copy_slice", .bytesCopySlice),
      -- These only advise Lean's runtime.
-     ("lean_void_mk", .last 1),
+     ("lean_runtime_mark_persistent", .last 1), ("lean_void_mk", .last 1),
      ("lean_expr_data", .firstScalar),
      -- For the interpreter in `Eval.lean`.
      ("lean_machine_tag", .tag), ("lean_machine_field", .objField),
@@ -143,8 +143,7 @@ def operations : List (String × Impl) :=
      ("lean_io_promise_resolve", .resolveCell), ("lean_io_get_task_state", .threadState),
      ("lean_panic_fn_borrowed", .panic), ("lean_panic_fn", .panic),
      ("lean_machine_output", .output), ("lean_machine_write", .writeFile), ("lean_machine_ask_file", .askFile),
-     ("lean_machine_find_function", .findFunction), ("lean_machine_ctor", .mkCtor), ("lean_io_initializing", .initializing),
-     ("lean_runtime_mark_persistent", .persist)]
+     ("lean_machine_find_function", .findFunction), ("lean_machine_ctor", .mkCtor), ("lean_io_initializing", .initializing)]
   prims.map (fun (n, p) => (n, .prim p)) ++ sys.map (fun (n, op) => (n, .sys op)) ++
   -- Priorities and the other hints to Lean's scheduler are ignored.
   [("lean_task_spawn", .sysWith .threadSpawn [0]), ("lean_task_map", .sysWith .threadMap [0, 1]),

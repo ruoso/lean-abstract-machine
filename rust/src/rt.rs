@@ -213,12 +213,10 @@ pub fn main_(parts: &'static [&'static Part], start: Entry, functions: &'static 
                 f.index.store(index.get(&f.id).copied().unwrap_or(0), Relaxed)
             }
             for (l, v) in p.lits.iter().zip(p.values) {
-                let x = match l {
+                let _ = v.set(match l {
                     Lit::Str(s) => Val::str(s.to_string()),
                     Lit::Nat(n) => Val::big_nat(n.to_vec()),
-                };
-                x.freeze();
-                let _ = v.set(x);
+                });
             }
         }
         let (files, names) = crate::Outputs::open(&outputs).unwrap_or_else(|e| crate::fail(&e));
@@ -313,7 +311,7 @@ impl Rt {
     #[cold]
     #[inline(never)]
     pub fn missing(&mut self, what: &str) -> ! {
-        self.stop(Trap::missing(std::sync::Arc::from(what)))
+        self.stop(Trap::missing(Rc::from(what)))
     }
     #[inline(always)]
     pub fn ok<T>(&mut self, r: Res<T>) -> T {
@@ -459,7 +457,7 @@ impl Rt {
     fn free(&mut self, mut v: Val) {
         // Mostly there are others.
         if v.count() > 1 {
-            return drop(v);
+            return drop(v.object());
         }
         macro_rules! free {
             ($($c:ident $list:ident),*) => {
@@ -512,11 +510,14 @@ impl Rt {
     #[inline(never)]
     pub fn open_some(&mut self, mut v: Val, fields: &[usize], out: &mut [Val]) {
         if v.count() > 1 {
-            if let Some((_, fs)) = v.parts() {
-                if !fields.iter().zip(out).all(|(i, v)| fs.get(*i).map(|f| *v = f.clone()).is_some()) {
-                    self.stop(Trap::fieldOutOfRange)
+            v = match v.object() {
+                Ok(o) => {
+                    if !fields.iter().zip(out).all(|(i, v)| o.fields.get(*i).map(|f| *v = f.clone()).is_some()) {
+                        self.stop(Trap::fieldOutOfRange)
+                    }
+                    return;
                 }
-                return;
+                Err(v) => v,
             }
         }
         macro_rules! open {
@@ -557,8 +558,6 @@ impl Rt {
     #[inline(never)]
     fn compute(&mut self, place: &'static OnceLock<Val>, f: fn(&mut Rt) -> Val) -> B<'static> {
         let v = f(self);
-        // Every thread may read it, until the end.
-        v.freeze();
         let _ = place.set(v);
         self.lit(place)
     }
@@ -571,7 +570,6 @@ impl Rt {
         }
     }
     pub fn set_constant(&mut self, place: &'static OnceLock<Val>, v: Val) -> Val {
-        v.freeze();
         if place.set(v).is_err() {
             self.missing("a second value for a constant")
         }
@@ -694,9 +692,6 @@ impl Rt {
             return v.clone();
         }
         let v = self.apply(f, &mut [Val::UNIT]);
-        if !Rc::is_local(&t) {
-            v.share();
-        }
         match t.value.set(v.clone()) {
             Ok(()) => {
                 let f = take(&mut *lock(&t.f));
@@ -709,23 +704,10 @@ impl Rt {
 
     #[inline(always)]
     fn slot<'a>(&mut self, x: B<'a>) -> &'a Mutex<Option<Val>> {
-        &self.reference(x).0
-    }
-    #[inline(always)]
-    fn reference<'a>(&mut self, x: B<'a>) -> &'a Rc<Slot> {
         match x {
-            B::R(Val::Ref(r)) => r,
+            B::R(Val::Ref(r)) => &r.0,
             _ => self.stop(Trap::notRef),
         }
-    }
-    /// What is put into a reference that other threads can reach is shared.
-    #[inline(always)]
-    fn put<'a>(&mut self, x: B<'a>, y: &Val) -> &'a Mutex<Option<Val>> {
-        let r = self.reference(x);
-        if !Rc::is_local(r) {
-            y.share()
-        }
-        &r.0
     }
 
     #[inline(always)]
@@ -756,7 +738,7 @@ impl Rt {
     }
     #[inline]
     pub fn swap_ref(&mut self, x: B<'_>, y: Val) -> Val {
-        let (slot, mut tries) = (self.put(x, &y), 0);
+        let (slot, mut tries) = (self.slot(x), 0);
         loop {
             if let Some(v) = lock(slot).as_mut() {
                 return std::mem::replace(v, y);
@@ -767,7 +749,7 @@ impl Rt {
     #[inline]
     pub fn set_ref(&mut self, x: B<'_>, y: Val) -> Val {
         // What was there is dropped after the lock.
-        let old = lock(self.put(x, &y)).replace(y);
+        let old = lock(self.slot(x)).replace(y);
         if let Some(v) = old {
             self.done(v)
         }
@@ -794,10 +776,6 @@ impl Rt {
                 Val::UNIT
             }
             (Sys::AskFile, 1) => Val::Bytes(Rc::new(crate::ask_file(x.as_str()?))),
-            (Sys::Persist, 1) => {
-                x.freeze();
-                x
-            }
             (Sys::FindFunction, 2) => {
                 let (table, index) = &self.shared.functions;
                 // A function that the program does not have is the one that traps.

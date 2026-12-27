@@ -70,9 +70,6 @@ inductive Sys where
   (`Functions.lean`), as the name, its number of arguments and a closure of it, if one of the
   modules has it. -/
   | findFunction
-  /-- The value itself: Lean's `Runtime.markPersistent`, which says that it stays until the end. A
-  runtime may then stop counting references to it (`lean-machine-rc`'s immortal objects). -/
-  | persist
   deriving Repr, BEq
 
 inductive Expr where
@@ -503,7 +500,6 @@ def Sys.eval (t : TaskId) (op : Sys) (args : Array Val) (ids : Nat) (h : Heap) :
     | some (arity, f) =>
       let found := .ctor 0 #[n, .nat arity, .clo f #[]] .empty (ids + 1)
       return (.ctor 1 #[found] .empty (ids + 2), ids + 2, h)
-  | .persist, #[x] => .ok (x, ids, h)
   | .askFile, #[p] => do
     let p ← p.str?
     return (.bytes ((h.answers.find? (·.1 == p)).map (·.2) |>.getD ⟨#[0]⟩), ids, h)
