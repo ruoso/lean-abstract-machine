@@ -54,6 +54,7 @@ struct Prefix {
 
 const CTOR: u8 = 0;
 const BOXED: u8 = 1;
+const WIDE: u8 = 2;
 
 #[repr(C)]
 struct Header {
@@ -286,7 +287,66 @@ struct VTable {
 struct BoxHeader {
     count: Count,
     kind: u8,
+    /// Says what it is, to whoever made it: see `Word::boxed`.
+    tag: u8,
     vt: &'static VTable,
+}
+
+/// A number of 64 bits, which does not fit in a word, with its kind.
+#[repr(C)]
+struct WideObj {
+    count: Count,
+    kind: u8,
+    sub: u8,
+    n: u64,
+}
+
+/// Numbers of 64 bits are made and freed in loops: those freed are kept for the next, rather than
+/// given back each time.
+mod pool {
+    use super::WideObj;
+    use std::cell::RefCell;
+    use std::ptr::NonNull;
+
+    const KEEP: usize = 1 << 12;
+
+    pub(super) struct Pool(Vec<NonNull<WideObj>>);
+
+    impl Drop for Pool {
+        fn drop(&mut self) {
+            for p in self.0.drain(..) {
+                // SAFETY: the pool holds only objects made by `Box` that nothing refers to.
+                drop(unsafe { Box::from_raw(p.as_ptr()) });
+            }
+        }
+    }
+
+    thread_local! {
+        pub(super) static POOL: RefCell<Pool> = const { RefCell::new(Pool(Vec::new())) };
+    }
+
+    #[inline(always)]
+    pub(super) fn take() -> Option<NonNull<WideObj>> {
+        POOL.try_with(|p| p.try_borrow_mut().ok()?.0.pop()).ok().flatten()
+    }
+
+    /// Keep `p`, which nothing refers to; or give it back if there are enough.
+    #[inline(always)]
+    pub(super) fn give(p: NonNull<WideObj>) {
+        let kept = POOL
+            .try_with(|pool| match pool.try_borrow_mut() {
+                Ok(mut pool) if pool.0.len() < KEEP => {
+                    pool.0.push(p);
+                    true
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+        if !kept {
+            // SAFETY: as in `drop`.
+            drop(unsafe { Box::from_raw(p.as_ptr()) });
+        }
+    }
 }
 
 #[repr(C)]
@@ -376,17 +436,24 @@ pub enum Is<'a, F> {
     /// The kind and the number of an immediate value.
     Imm(u32, u64),
     Obj(&'a Obj<F>),
-    /// Another boxed value: see `Word::downcast`.
-    Boxed,
+    /// A number of 64 bits, with the kind it was made with (`Word::wide`).
+    Wide(u8, u64),
+    /// Another boxed value, with the tag it was made with: see `Word::downcast`.
+    Boxed(u8),
 }
 
 impl<F> Word<F> {
     #[inline(always)]
-    fn of_bits(w: u64) -> Word<F> {
+    const fn of_bits(w: u64) -> Word<F> {
         match std::num::NonZeroUsize::new(w as usize) {
             Some(n) => Word { ptr: NonNull::without_provenance(n), _fields: PhantomData },
-            None => unreachable!(),
+            None => panic!("a word is never 0"),
         }
+    }
+    /// The same as `imm`, for constants.
+    pub const fn imm_const(kind: u32, n: u64) -> Word<F> {
+        assert!(kind < 32 && n < 1 << 57);
+        Word::of_bits(n << 7 | (kind as u64) << 2 | 0b10)
     }
     /// A natural number below 2^63.
     #[inline(always)]
@@ -421,9 +488,16 @@ impl<F> Word<F> {
         } else if w & 2 == 2 {
             Is::Imm((w >> 2) as u32 & 31, w >> 7)
         } else {
-            match self.as_obj() {
-                Some(o) => Is::Obj(o),
-                None => Is::Boxed,
+            // SAFETY: as for `kind`. Each kind of object starts with the same `Prefix`.
+            unsafe {
+                match self.ptr.as_ref().kind {
+                    CTOR => Is::Obj(&*(self as *const Word<F> as *const Obj<F>)),
+                    WIDE => {
+                        let o = self.ptr.cast::<WideObj>().as_ref();
+                        Is::Wide(o.sub, o.n)
+                    }
+                    _ => Is::Boxed(self.ptr.cast::<BoxHeader>().as_ref().tag),
+                }
             }
         }
     }
@@ -454,11 +528,25 @@ impl<F> Word<F> {
     }
     /// A value of another type, in an object of its own.
     #[inline]
-    pub fn boxed<T: Payload>(value: T) -> Word<F> {
-        let b = Box::new(BoxObj { head: BoxHeader { count: Count::new(1), kind: BOXED, vt: &Table::<T>::VT }, value });
+    pub fn boxed<T: Payload>(tag: u8, value: T) -> Word<F> {
+        let b = Box::new(BoxObj { head: BoxHeader { count: Count::new(1), kind: BOXED, tag, vt: &Table::<T>::VT }, value });
         // SAFETY: `Box::into_raw` is never null.
         let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(b)) }.cast::<Prefix>();
         Word { ptr, _fields: PhantomData }
+    }
+    /// A number of 64 bits, with a kind.
+    #[inline]
+    pub fn wide(sub: u8, n: u64) -> Word<F> {
+        let p = match pool::take() {
+            Some(p) => {
+                // SAFETY: an object of the pool is one that nothing refers to.
+                unsafe { p.as_ptr().write(WideObj { count: Count::new(1), kind: WIDE, sub, n }) };
+                p
+            }
+            // SAFETY: `Box::into_raw` is never null.
+            None => unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(WideObj { count: Count::new(1), kind: WIDE, sub, n }))) },
+        };
+        Word { ptr: p.cast::<Prefix>(), _fields: PhantomData }
     }
     #[inline(always)]
     fn boxed_of<T: Payload>(&self) -> Option<NonNull<BoxObj<T>>> {
@@ -488,7 +576,9 @@ impl<F> Word<F> {
     pub fn make_mut<T: Payload + Clone>(&mut self) -> Option<&mut T> {
         let v = self.downcast::<T>()?;
         if self.count() != 1 {
-            *self = Word::boxed(v.clone());
+            // SAFETY: the type was checked, so this is a boxed object.
+            let tag = unsafe { self.ptr.cast::<BoxHeader>().as_ref().tag };
+            *self = Word::boxed(tag, v.clone());
         }
         self.downcast_mut::<T>()
     }
@@ -542,10 +632,13 @@ impl<F> Word<F> {
         // SAFETY: this was the last reference. A constructor is freed as its `Obj` is; another
         // object by the function of its type.
         unsafe {
-            if self.ptr.as_ref().kind == CTOR {
+            let kind = self.ptr.as_ref().kind;
+            if kind == CTOR {
                 let mut o: Obj<F> = Obj { ptr: self.ptr.cast::<Header>(), _fields: PhantomData };
                 o.free();
                 std::mem::forget(o);
+            } else if kind == WIDE {
+                pool::give(self.ptr.cast::<WideObj>());
             } else {
                 let vt = self.ptr.cast::<BoxHeader>().as_ref().vt;
                 (vt.free)(self.ptr)
@@ -640,8 +733,8 @@ mod tests {
     fn boxed() {
         type W = Word<u64>;
         let x = std::sync::Arc::new(3);
-        let mut b = W::boxed(vec![x.clone(), x.clone()]);
-        assert!(matches!(b.is(), Is::Boxed));
+        let mut b = W::boxed(3, vec![x.clone(), x.clone()]);
+        assert!(matches!(b.is(), Is::Boxed(3)));
         assert!(b.downcast::<String>().is_none());
         assert_eq!(b.downcast::<Vec<std::sync::Arc<i32>>>().unwrap().len(), 2);
         let c = b.clone();
@@ -655,5 +748,25 @@ mod tests {
         drop(v);
         drop(b);
         assert_eq!(std::sync::Arc::strong_count(&x), 1);
+    }
+
+    #[test]
+    fn wide() {
+        type W = Word<u64>;
+        let ws: Vec<W> = (0..10).map(|i| W::wide(i as u8, u64::MAX - i)).collect();
+        let more = ws.clone();
+        drop(ws);
+        for (i, w) in more.iter().enumerate() {
+            assert!(matches!(w.is(), Is::Wide(k, n) if k as usize == i && n == u64::MAX - i as u64));
+            assert!(w.downcast::<u64>().is_none() && w.as_obj().is_none());
+        }
+        drop(more);
+        let again = W::wide(7, 1);
+        assert!(matches!(again.is(), Is::Wide(7, 1)));
+        let t = std::thread::spawn(|| {
+            let w = W::wide(1, 2);
+            matches!(w.is(), Is::Wide(1, 2))
+        });
+        assert!(t.join().unwrap());
     }
 }

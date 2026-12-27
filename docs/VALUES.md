@@ -65,3 +65,36 @@ translated compiler. The current values go only when the tests pass on the new o
 
 The choice between 1 and 2 decides most of the work: 2 changes the image and adds a check of
 types when loading, but is the only one that gets numbers to the speed of Lean's.
+
+## What was done: 1
+
+`Val` is one word (`obj::Word`, in the crate `rust/obj`):
+
+- natural numbers below 2^63 are in the word, with the lowest bit 1;
+- other numbers of up to 57 bits are in the word, with 5 bits that say what they are: fixed-width
+  numbers, integers, floats, constructors without fields, references of the interpreter, and
+  objects of files (the number of the file in a table, and the place in it);
+- anything else is a pointer to an object with a common header: a constructor, a number of 64 bits
+  that did not fit (kept for the next when freed), or another value boxed with its type, checked by
+  `TypeId` when it is read.
+
+Code reads a value with `v()`, which gives a view with the old names (`V::Nat(n)`, `V::C(o)` …),
+or with accessors for the common cases (`as_nat`, `as_obj`, `as_clo`, `uint`, `branch`), which
+look at the word only.
+
+Measured on the laptop, the same results everywhere:
+
+| | before | one word |
+|---|---|---|
+| translated `mix` | 2.3–3.1 s | 0.56–0.96 s |
+| translated `sieve` | 0.92–1.58 s | 0.45–0.77 s |
+| translated `closures` | 0.38–0.58 s | 0.17–0.27 s |
+| translated `sort`, `fib`, `trees`, `table`, `strings` | | 5–30% faster |
+| compiler, `Par`, 16 threads | 13.9–14.3 s, 0.76 GB | 13.5–13.6 s, 0.68 GB |
+| interpreter, `trees`, `closures` | | 5–15% faster |
+| interpreter, `fib`, `sort`, `table` | | 5–15% slower |
+| interpreter, `mix` | 8.2 s | 14.2 s |
+
+The interpreter keeps every binding as a value, so each `UInt64` that uses all its bits is an
+allocation: that is what 2 would remove. In the translated compiler such numbers are boxed only
+where Lean boxes them too, mostly hashes, about 5% of `Par`.

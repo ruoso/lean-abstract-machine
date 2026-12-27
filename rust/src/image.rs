@@ -198,8 +198,8 @@ impl<'a> Reader<'a> {
             return Ok(b as u64);
         }
         self.p -= 1;
-        match self.nat()? {
-            Val::Nat(n) => Ok(n),
+        match self.nat()?.v() {
+            V::Nat(n) => Ok(n),
             _ => Err("a number is too large".into()),
         }
     }
@@ -232,9 +232,9 @@ impl<'a> Reader<'a> {
             0 => self.nat()?,
             1 => {
                 let neg = self.byte()? == 1;
-                match self.nat()? {
-                    Val::Nat(n) => Val::big_int(neg, crate::big::norm(vec![n])),
-                    Val::BigNat(b) => Val::big_int(neg, (*b).clone()),
+                match self.nat()?.v() {
+                    V::Nat(n) => Val::big_int(neg, crate::big::norm(vec![n])),
+                    V::BigNat(b) => Val::big_int(neg, b.clone()),
                     _ => return Err("bad integer".into()),
                 }
             }
@@ -274,12 +274,12 @@ impl<'a> Reader<'a> {
                     Some(fns) => *fns.get(&f).ok_or("a closure of an unknown function")?,
                     None => f,
                 };
-                Val::Clo(Rc::new(Clo { f, args: self.all(Self::val)?.into() }))
+                Val::Clo(Clo { f, args: self.all(Self::val)?.into() })
             }
             7 => Val::ERASED,
             8 => Val::str(self.str()?.to_string()),
             9 => Val::array(self.all(Self::val)?),
-            10 => Val::Bytes(Rc::new(self.raw()?.to_vec())),
+            10 => Val::Bytes(self.raw()?.to_vec()),
             11 => {
                 let id = self.u64()?;
                 self.seen.get(&id).cloned().ok_or("unknown object")?
@@ -492,9 +492,9 @@ impl<'a> Reader<'a> {
         let fns = p.fns.len();
         Ok(Ok(match self.byte()? {
             0 => match self.val()? {
-                Val::Nat(n) => Instr::Nat(n),
-                Val::Erased(_) => Instr::Erased,
-                Val::Enum(tag) => Instr::Enum(tag as u32),
+                v if let V::Nat(n) = v.v() => Instr::Nat(n),
+                v if let V::Erased(_) = v.v() => Instr::Erased,
+                v if let V::Enum(tag) = v.v() => Instr::Enum(tag as u32),
                 v if v.as_num().is_some() => {
                     let (ty, n) = v.as_num().ok_or("not a number")?;
                     Instr::UInt(ty, n)

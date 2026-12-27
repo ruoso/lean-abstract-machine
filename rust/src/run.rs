@@ -5,7 +5,6 @@
 //! version takes to return a value, or to apply a closure, is counted where that happens here.
 
 use crate::image::{Instr, Program, Sys, Use, NOWHERE};
-use crate::object;
 use crate::prim::{self, Prim};
 use crate::val::*;
 use std::collections::{HashSet, VecDeque};
@@ -184,7 +183,7 @@ impl<'p> Machine<'p> {
     /// Call a function. Continue with `run`.
     pub fn start(&mut self, f: u32, args: Vec<Val>) -> Result<(), Stop> {
         self.steps += 1;
-        let clo = Val::Clo(Rc::new(Clo { f, args: Args::default() }));
+        let clo = Val::Clo(Clo { f, args: Args::default() });
         self.after(Some(clo), args)
     }
 
@@ -211,8 +210,9 @@ impl<'p> Machine<'p> {
             c.calls[f as usize] += 1;
             for (i, v) in self.thread.stack[self.base..].iter().take(6).enumerate() {
                 let a = &mut c.args[f as usize][i];
-                a.0 += (!v.is_flat() || matches!(v, Val::Mapped(..))) as u64;
-                a.1 += matches!(v, Val::Mapped(..)) as u64;
+                let mapped = matches!(v.v(), V::Mapped(..));
+                a.0 += (!v.is_flat() || mapped) as u64;
+                a.1 += mapped as u64;
             }
         }
         self.pc = self.prog.fns[f as usize].0 as usize;
@@ -220,14 +220,14 @@ impl<'p> Machine<'p> {
 
     /// Apply a closure. Gives the result if there are too few arguments for a call.
     fn apply(&mut self, f: Val, mut args: Vec<Val>) -> Result<Option<Val>, Stop> {
-        let Val::Clo(c) = f else { return Err(Trap::notClosure.into()) };
+        let Some(c) = f.as_clo() else { return Err(Trap::notClosure.into()) };
         let arity = self.prog.fns.get(c.f as usize).ok_or(Trap::unknownFn)?.1 as usize;
         let total = c.args.len() + args.len();
         if total < arity {
             let mut all = Vec::with_capacity(total);
             all.extend_from_slice(&c.args);
             all.append(&mut args);
-            return Ok(Some(Val::Clo(Rc::new(Clo { f: c.f, args: all.into() }))));
+            return Ok(Some(Val::Clo(Clo { f: c.f, args: all.into() })));
         }
         if total > arity {
             if c.args.len() > arity {
@@ -264,7 +264,7 @@ impl<'p> Machine<'p> {
                 Some(Frame::Const(f)) => self.consts[f as usize] = Some(v.clone()),
                 Some(Frame::Thunk(i)) => self.thunks[i as usize] = Thunk::Done(v.clone()),
                 Some(Frame::Wait) => {
-                    let Val::Cell(i) = v else { return Err(Trap::notCell.into()) };
+                    let V::Cell(i) = v.v() else { return Err(Trap::notCell.into()) };
                     v = self.wait(i)?;
                 }
                 Some(Frame::Finish(i)) => {
@@ -371,29 +371,30 @@ impl<'p> Machine<'p> {
         let mut cells = vec![false; self.cells.len()];
         let first = |seen: &mut Vec<bool>, i: u64| !std::mem::replace(&mut seen[i as usize], true);
         while let Some(v) = todo.pop() {
-            match v {
-                Val::Ref(i) if first(&mut refs, *i) => todo.push(&self.refs[*i as usize]),
-                Val::Thunk(i) if first(&mut thunks, *i) => match &self.thunks[*i as usize] {
+            match v.v() {
+                V::Ref(i) if first(&mut refs, i) => todo.push(&self.refs[i as usize]),
+                V::Thunk(i) if first(&mut thunks, i) => match &self.thunks[i as usize] {
                     Thunk::Done(v) | Thunk::Suspended(v) => todo.push(v),
                 },
-                Val::Cell(i) if first(&mut cells, *i) => {
-                    if let Cell::Done(v) = &self.cells[*i as usize] {
+                V::Cell(i) if first(&mut cells, i) => {
+                    if let Cell::Done(v) = &self.cells[i as usize] {
                         todo.push(v)
                     }
                 }
-                Val::Clo(c) if !c.args.is_empty() && seen.insert(Rc::as_ptr(c) as usize) => todo.extend(c.args.iter()),
-                Val::Array(xs) if !xs.is_empty() && seen.insert(Rc::as_ptr(xs) as usize) => todo.extend(xs.iter()),
-                _ => object!(v, o => {
+                V::Clo(c) if !c.args.is_empty() && seen.insert(v.bits() as usize) => todo.extend(c.args.iter()),
+                V::Array(xs) if !xs.is_empty() && seen.insert(v.bits() as usize) => todo.extend(xs.iter()),
+                V::C(o) => {
                     let id = o.info().id();
                     let input = id != 0 && id <= self.input_ids;
                     if !input && !o.is_empty() && seen.insert(o.addr()) {
                         match o.fields() {
-                            [Val::Cell(i)] if o.info().tag() == PROMISE => { found.insert(*i); }
+                            [c] if o.info().tag() == PROMISE && let V::Cell(i) = c.v() => { found.insert(i); }
                             _ if o.info().tag() == PROMISE => {}
                             fs => todo.extend(fs),
                         }
                     }
-                }, {}),
+                }
+                _ => {}
             }
         }
         found
@@ -404,8 +405,8 @@ impl<'p> Machine<'p> {
         for i in 0..n {
             a[i] = get(&mut self.thread.stack, self.base, self.prog.uses[args + i]);
         }
-        let refs = |v: &Val| if let Val::Ref(i) = v { Ok(*i as usize) } else { Err(Trap::notRef) };
-        let cell = |v: &Val| if let Val::Cell(i) = v { Ok(*i) } else { Err(Trap::notRef) };
+        let refs = |v: &Val| if let V::Ref(i) = v.v() { Ok(i as usize) } else { Err(Trap::notRef) };
+        let cell = |v: &Val| if let V::Cell(i) = v.v() { Ok(i) } else { Err(Trap::notRef) };
         let [x, y, z] = a;
         Ok(match (op, n) {
             (Sys::MkRef, 1) => {
@@ -462,8 +463,8 @@ impl<'p> Machine<'p> {
                 Val::ctor(Head::new(PROMISE, self.ids, Scalars::NONE), 1, |_| Val::Cell(i))
             }
             (Sys::ResolveCell, 2) => {
-                let i = match &y {
-                    Val::C(o) if o.info().tag() == PROMISE && o.len() == 1 => cell(&o.fields()[0])?,
+                let i = match y.v() {
+                    V::C(o) if o.info().tag() == PROMISE && o.len() == 1 => cell(&o.fields()[0])?,
                     _ => return Err(Trap::notPromise.into()),
                 };
                 self.ids += 1;
@@ -475,7 +476,7 @@ impl<'p> Machine<'p> {
                 let _ = self.out.write_all(x.as_str()?.as_bytes());
                 Val::UNIT
             }
-            (Sys::AskFile, 1) => Val::Bytes(Rc::new(crate::ask_file(x.as_str()?))),
+            (Sys::AskFile, 1) => Val::Bytes(crate::ask_file(x.as_str()?)),
             (Sys::FindFunction, 2) => crate::functions::found(&self.prog.functions, &x, &y, |f| f as u32, &mut self.ids)?,
             (Sys::WriteFile, 3) => {
                 self.files.write(&x, &y, &z)?;
@@ -660,11 +661,12 @@ impl<'p> Machine<'p> {
                     let uses = &prog.uses[args as usize..args as usize + n as usize];
                     let mut args = Args::default();
                     args.set(uses.len(), |i| get!(uses[i]));
-                    push!(Val::Clo(Rc::new(Clo { f, args })))
+                    push!(Val::Clo(Clo { f, args }))
                 }
                 Instr::Apply { tail, n, x, args } => {
                     let n = n as usize;
-                    let Val::Clo(c) = get!(x) else { return Err(Trap::notClosure.into()) };
+                    let fv = get!(x);
+                    let Some(c) = fv.as_clo() else { return Err(Trap::notClosure.into()) };
                     let uses = &prog.uses[args as usize..args as usize + n];
                     let arity = prog.fns.get(c.f as usize).ok_or(Trap::unknownFn)?.1 as usize;
                     let total = c.args.len() + n;
@@ -683,7 +685,7 @@ impl<'p> Machine<'p> {
                     } else {
                         let vs = uses.iter().map(|x| get!(*x)).collect();
                         self.suspend(tail, self.pc);
-                        self.after(Some(Val::Clo(c)), vs)?;
+                        self.after(Some(fv), vs)?;
                     }
                 }
                 Instr::Const { tail, f } => match &self.consts[f as usize] {
@@ -706,7 +708,7 @@ impl<'p> Machine<'p> {
                     push!(v)
                 }
                 Instr::Force { tail, x } => {
-                    let Val::Thunk(i) = get!(x) else { return Err(Trap::notThunk.into()) };
+                    let V::Thunk(i) = get!(x).v() else { return Err(Trap::notThunk.into()) };
                     match self.thunks.get(i as usize).ok_or(Trap::danglingRef)? {
                         Thunk::Done(v) => push!(v.clone()),
                         Thunk::Suspended(f) => {
@@ -719,7 +721,7 @@ impl<'p> Machine<'p> {
                     }
                 }
                 Instr::Wait { tail, x } => {
-                    let Val::Cell(i) = get!(x) else { return Err(Trap::notRef.into()) };
+                    let V::Cell(i) = get!(x).v() else { return Err(Trap::notRef.into()) };
                     self.suspend(tail, self.pc);
                     let v = self.wait(i)?;
                     self.ret(v)?;
@@ -819,26 +821,26 @@ impl<'p> Machine<'p> {
             xs.iter().take(12).map(|x| self.show(x, depth - 1)).collect::<Vec<_>>().join(" ") + &more
         };
         let v = &*v.view();
-        match v {
-            Val::Erased(_) => "_".into(),
-            Val::Nat(n) => n.to_string(),
-            Val::BigNat(b) => format!("{b:x?}"),
-            Val::Int(n) => format!("{n}i"),
-            Val::BigInt(b) => format!("{b:x?}i"),
-            Val::U8(n) | Val::U16(n) | Val::U32(n) | Val::U64(n) | Val::Usize(n) => format!("{n}u"),
-            Val::Float(b) => format!("{}", f64::from_bits(*b)),
-            Val::Float32(b) => format!("{}", f32::from_bits(*b as u32)),
-            Val::Enum(t) => format!("#{t}"),
-            Val::Clo(c) => {
+        match v.v() {
+            V::Erased(_) => "_".into(),
+            V::Nat(n) => n.to_string(),
+            V::BigNat(b) => format!("{b:x?}"),
+            V::Int(n) => format!("{n}i"),
+            V::BigInt(b) => format!("{b:x?}i"),
+            V::U8(n) | V::U16(n) | V::U32(n) | V::U64(n) | V::Usize(n) => format!("{n}u"),
+            V::Float(b) => format!("{}", f64::from_bits(b)),
+            V::Float32(b) => format!("{}", f32::from_bits(b as u32)),
+            V::Enum(t) => format!("#{t}"),
+            V::Clo(c) => {
                 let name = self.prog.names.get(c.f as usize).map_or("unknown", |s| s);
                 format!("<{name} {}>", all(&c.args))
             }
-            Val::Ref(i) => format!("ref{i}"),
-            Val::Cell(i) => format!("cell{i}"),
-            Val::Thunk(i) => format!("thunk{i}"),
-            Val::Str(s) => format!("{:?}", s.chars().take(60).collect::<String>()),
-            Val::Array(xs) => format!("[{}]", all(xs)),
-            Val::Bytes(b) => format!("bytes{}", b.len()),
+            V::Ref(i) => format!("ref{i}"),
+            V::Cell(i) => format!("cell{i}"),
+            V::Thunk(i) => format!("thunk{i}"),
+            V::Str(s) => format!("{:?}", s.chars().take(60).collect::<String>()),
+            V::Array(xs) => format!("[{}]", all(xs)),
+            V::Bytes(b) => format!("bytes{}", b.len()),
             _ => {
                 let Some(c) = v.as_ctor() else { return "?".into() };
                 let fs: Vec<Val> = (0..c.len()).map(|i| c.field(i).val()).collect();

@@ -2,7 +2,7 @@
 //! describes. A compiled program has it in its binary, and reads it where it is: nothing is made of
 //! it before a name is looked up, and a lookup only reads the entries with the same hash.
 
-use crate::val::{Clo, Head, Rc, Res, Scalars, Val, B};
+use crate::val::{Clo, Head, Res, Scalars, Val, B, V};
 
 fn get32(b: &[u8], p: usize) -> Option<u64> {
     Some(u32::from_le_bytes(b.get(p..p.checked_add(4)?)?.try_into().ok()?) as u64)
@@ -13,7 +13,7 @@ fn get64(b: &[u8], p: usize) -> Option<u64> {
 }
 
 fn anonymous(v: B<'_>) -> bool {
-    matches!(v, B::N(0) | B::R(Val::Nat(0) | Val::Enum(0))) || matches!(v.as_ctor(), Some(c) if c.len() == 0 && c.tag == 0)
+    (matches!(v, B::N(0)) || matches!(v, B::R(x) if matches!(x.v(), V::Nat(0) | V::Enum(0)))) || matches!(v.as_ctor(), Some(c) if c.len() == 0 && c.tag == 0)
 }
 
 /// The hash of a name, which Lean keeps in it.
@@ -91,7 +91,7 @@ pub fn find(table: &[u8], set: &[u8], v: &Val) -> Option<(u64, u64)> {
 /// next allocation numbers, the outer one last.
 pub fn found(table: &[u8], set: &Val, v: &Val, place: impl Fn(u64) -> u32, ids: &mut u64) -> Res<Val> {
     let Some((arity, f)) = find(table, set.as_bytes()?, v) else { return Ok(Val::Enum(0)) };
-    let clo = Val::Clo(Rc::new(Clo { f: place(f), args: Default::default() }));
+    let clo = Val::Clo(Clo { f: place(f), args: Default::default() });
     let mut fields = [v.clone(), Val::Nat(arity), clo].into_iter();
     *ids += 1;
     let one = Val::ctor(Head::new(0, *ids, Scalars::NONE), 3, |_| fields.next().unwrap_or_default());
@@ -200,15 +200,15 @@ mod tests {
     fn the_result_is_some_of_the_entry() {
         let t = table(&mut [(&[S("f")], 5, 0, 1, 10)]);
         let mut ids = 40;
-        let v = found(&t, &Val::Bytes(Rc::new(vec![1])), &name(&[S("f")], 5), |f| f as u32 + 1, &mut ids).unwrap();
+        let v = found(&t, &Val::Bytes(vec![1]), &name(&[S("f")], 5), |f| f as u32 + 1, &mut ids).unwrap();
         assert_eq!(ids, 42);
         let c = v.as_ctor().unwrap();
         assert_eq!((c.tag, c.id, c.len()), (1, 42, 1));
         let b = c.field(0).as_ctor().unwrap();
         assert_eq!((b.tag, b.id, b.len()), (0, 41, 3));
-        assert!(matches!(b.field(1), B::R(Val::Nat(1))));
-        assert!(matches!(b.field(2), B::R(Val::Clo(c)) if c.f == 11));
-        let none = found(&t, &Val::Bytes(Rc::new(vec![1])), &name(&[S("g")], 5), |f| f as u32, &mut ids).unwrap();
-        assert!(matches!(none, Val::Enum(0)) && ids == 42);
+        assert!(matches!(b.field(1), B::R(x) if x.as_nat() == Some(1)));
+        assert!(matches!(b.field(2), B::R(x) if matches!(x.v(), V::Clo(c) if c.f == 11)));
+        let none = found(&t, &Val::Bytes(vec![1]), &name(&[S("g")], 5), |f| f as u32, &mut ids).unwrap();
+        assert!(matches!(none.v(), V::Enum(0)) && ids == 42);
     }
 }

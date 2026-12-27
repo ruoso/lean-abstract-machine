@@ -8,7 +8,7 @@
 
 use lean_machine_runtime::image::{self, Reader};
 use lean_machine_runtime::run::{Cell, Machine, Stop};
-use lean_machine_runtime::val::{Ctor, Trap, Val};
+use lean_machine_runtime::val::{Ctor, Trap, Val, V};
 use lean_machine_runtime::{arguments, fail, olean, input, prim, with_stack, Outputs};
 use std::time::Instant;
 
@@ -122,19 +122,19 @@ fn same(a: &Val, b: &Val, exact: bool) -> bool {
     if let (Some(a), Some(b)) = (a.as_num(), b.as_num()) {
         return a == b;
     }
-    match (a, b) {
-        (Val::Erased(_), Val::Erased(_)) => true,
-        (Val::Nat(a), Val::Nat(b)) => a == b,
-        (Val::Enum(a), Val::Nat(b)) | (Val::Nat(a), Val::Enum(b)) => !exact && a == b,
-        (Val::BigNat(a), Val::BigNat(b)) => a == b,
-        (Val::Int(a), Val::Int(b)) => a == b,
-        (Val::BigInt(a), Val::BigInt(b)) => a == b,
-        (Val::Float(a), Val::Float(b)) => a == b,
-        (Val::Float32(a), Val::Float32(b)) => a == b,
-        (Val::Enum(a), Val::Enum(b)) => a == b,
-        (Val::Str(a), Val::Str(b)) => a == b,
-        (Val::Array(a), Val::Array(b)) => all(a, b),
-        (Val::Bytes(a), Val::Bytes(b)) => a == b,
+    match (a.v(), b.v()) {
+        (V::Erased(_), V::Erased(_)) => true,
+        (V::Nat(a), V::Nat(b)) => a == b,
+        (V::Enum(a), V::Nat(b)) | (V::Nat(a), V::Enum(b)) => !exact && a == b,
+        (V::BigNat(a), V::BigNat(b)) => a == b,
+        (V::Int(a), V::Int(b)) => a == b,
+        (V::BigInt(a), V::BigInt(b)) => a == b,
+        (V::Float(a), V::Float(b)) => a == b,
+        (V::Float32(a), V::Float32(b)) => a == b,
+        (V::Enum(a), V::Enum(b)) => a == b,
+        (V::Str(a), V::Str(b)) => a == b,
+        (V::Array(a), V::Array(b)) => all(a, b),
+        (V::Bytes(a), V::Bytes(b)) => a == b,
         _ => match (a.as_ctor(), b.as_ctor()) {
             (Some(h), Some(k)) => {
                 let fields = |c: Ctor| (0..c.len()).map(|i| c.field(i).val()).collect::<Vec<_>>();

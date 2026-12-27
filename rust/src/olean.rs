@@ -14,8 +14,8 @@ use crate::big;
 use crate::val::*;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 
 /// What says that a file is the same: where it is, its length and when it was changed.
 #[derive(PartialEq)]
@@ -45,6 +45,25 @@ pub struct Region {
     first: AtomicU64,
     /// The files before this one of the same module, to which it can refer.
     deps: Vec<&'static Region>,
+    /// Its number in `REGIONS`, by which a value refers to its objects.
+    index: u32,
+}
+
+/// Every file kept, by number: a value of one of its objects is one word, with this number in it.
+/// In blocks that are made when the first file of each is kept.
+const BLOCK: usize = 1 << 12;
+type Block = [OnceLock<&'static Region>; BLOCK];
+static REGIONS: [OnceLock<Box<Block>>; 1 << 13] = [const { OnceLock::new() }; 1 << 13];
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+/// The file with this number, which a value has.
+#[inline(always)]
+pub fn region(i: u32) -> &'static Region {
+    let i = i as usize;
+    match REGIONS.get(i / BLOCK).and_then(OnceLock::get).and_then(|b| b[i % BLOCK].get()) {
+        Some(r) => r,
+        None => crate::fail("a value of a file that is not there"),
+    }
 }
 
 /// All files that were opened, to look at again at the end.
@@ -136,14 +155,24 @@ impl Region {
         let b = bytes;
         let (base, stop) = bounds(b)?;
         let (gmp, root) = (b[6] & 1 == 1, word(b, 96)?);
-        Ok(Region { path: path.into(), file, bytes, base, stop, gmp, root, first: AtomicU64::new(0), deps })
+        Ok(Region { path: path.into(), file, bytes, base, stop, gmp, root, first: AtomicU64::new(0), deps, index: 0 })
     }
 
     /// Kept until the program ends.
-    fn keep(self) -> &'static Region {
+    fn keep(mut self) -> &'static Region {
+        let i = NEXT.fetch_add(1, Relaxed);
+        let Some(block) = REGIONS.get(i as usize / BLOCK) else { crate::fail("too many files") };
+        self.index = i;
         let r: &'static Region = Box::leak(Box::new(self));
+        let block = block.get_or_init(|| Box::new([const { OnceLock::new() }; BLOCK]));
+        let _ = block[i as usize % BLOCK].set(r);
         OPENED.lock().unwrap_or_else(|e| e.into_inner()).push(r);
         r
+    }
+
+    #[inline(always)]
+    pub fn index(&self) -> u32 {
+        self.index
     }
 
     #[inline(always)]
@@ -286,7 +315,7 @@ impl Region {
                 Val::ctor(Head::new(tag, self.id(at), scalars), n, |i| self.get(at, 8 + 8 * i).val())
             }
             Kind::Array(n) => Val::array((0..n).map(|i| self.get(at, 24 + 8 * i).val()).collect()),
-            Kind::Bytes(b) => Val::Bytes(Rc::new(b.to_vec())),
+            Kind::Bytes(b) => Val::Bytes(b.to_vec()),
             Kind::Str(b) => Val::str(self.str(b).to_string()),
             Kind::Big => self.big(at),
         }
@@ -375,7 +404,7 @@ pub fn files(groups: &[Vec<(String, String)>], ids: &mut u64, threads: usize) ->
 pub fn written(v: &Val) -> Option<Val> {
     static NEXT: AtomicU64 = AtomicU64::new(1 << 40);
     // A word is not an object of a file.
-    if v.is_flat() && !matches!(v, Val::Mapped(..)) {
+    if v.is_flat() && !matches!(v.v(), V::Mapped(..)) {
         return None;
     }
     let mut b = vec![0; START];
@@ -410,23 +439,23 @@ fn write(b: &mut Vec<u8>, base: u64, v: &Val, seen: &mut std::collections::HashM
         let words: Vec<u64> = [(size as u32 as u64) << 32 | d.len() as u64, 0].into_iter().chain(d.iter().copied()).collect();
         object(b, 250 << 56, &words, &[])
     };
-    match v {
-        Val::Nat(n) | Val::Enum(n) => boxed(*n),
-        Val::BigNat(d) => Some(digits(b, false, d)),
-        Val::BigInt(x) => Some(digits(b, x.0, &x.1)),
-        Val::Str(s) => {
+    match v.v() {
+        V::Nat(n) | V::Enum(n) => boxed(n),
+        V::BigNat(d) => Some(digits(b, false, d)),
+        V::BigInt(x) => Some(digits(b, x.0, &x.1)),
+        V::Str(s) => {
             let mut bytes = s.as_bytes().to_vec();
             bytes.push(0);
             let n = bytes.len() as u64;
             Some(object(b, 249 << 56, &[n, n, s.chars().count() as u64], &bytes))
         }
-        Val::Bytes(xs) => Some(object(b, 248 << 56 | 1 << 48, &[xs.len() as u64, xs.len() as u64], xs)),
-        Val::Array(xs) => {
+        V::Bytes(xs) => Some(object(b, 248 << 56 | 1 << 48, &[xs.len() as u64, xs.len() as u64], xs)),
+        V::Array(xs) => {
             let words = xs.iter().map(|x| write(b, base, x, seen)).collect::<Option<Vec<_>>>()?;
             let n = words.len() as u64;
             Some(object(b, 246 << 56, &[[n, n].as_slice(), &words].concat(), &[]))
         }
-        Val::Mapped(..) => write(b, base, &v.view(), seen),
+        V::Mapped(..) => write(b, base, &v.view(), seen),
         _ => {
             let c = v.as_ctor()?;
             if let Some(w) = seen.get(&c.id).filter(|_| c.id != 0) {
@@ -533,13 +562,13 @@ mod tests {
         });
         let big = Val::big_nat(vec![1, 2, 3]);
         let neg = Val::big_int(true, vec![5, 6]);
-        Val::plain(3, vec![name, Val::array(vec![Val::Nat(4), big, neg]), Val::Bytes(Rc::new(vec![9, 8, 7])), Val::Enum(2)])
+        Val::plain(3, vec![name, Val::array(vec![Val::Nat(4), big, neg]), Val::Bytes(vec![9, 8, 7]), Val::Enum(2)])
     }
 
     #[test]
     fn values_are_read_where_they_are() {
         let v = written(&sample()).unwrap();
-        let Val::Mapped(r, at) = v else { panic!("not in the file") };
+        let V::Mapped(r, at) = v.v() else { panic!("not in the file") };
         let c = v.as_ctor().unwrap();
         assert_eq!((c.tag, c.len(), c.id), (3, 4, r.id(at)));
         let name = c.get(0).unwrap();
@@ -553,7 +582,7 @@ mod tests {
         assert_eq!(xs.get(0).unwrap().val().small_nat(), Ok(Some(4)));
         let mut s = [0];
         assert_eq!(xs.get(1).unwrap().val().nat_digits(&mut s).unwrap(), &[1, 2, 3]);
-        assert!(matches!(xs.get(2).unwrap().val(), Val::BigInt(x) if x.0 && x.1 == vec![5, 6]));
+        assert!(matches!(xs.get(2).unwrap().val().v(), V::BigInt(x) if x.0 && x.1 == vec![5, 6]));
         assert_eq!(c.get(2).unwrap().val().as_bytes().unwrap(), &[9, 8, 7]);
         assert_eq!(c.get(3).unwrap().val().small_nat(), Ok(Some(2)));
         // The same object is the same each time.
@@ -565,10 +594,10 @@ mod tests {
     fn values_of_files_can_be_changed() {
         let mut v = written(&sample()).unwrap();
         v.set_field(3, Val::Nat(5)).unwrap();
-        assert!(!matches!(v, Val::Mapped(..)));
+        assert!(!matches!(v.v(), V::Mapped(..)));
         assert_eq!(v.field(3).unwrap().small_nat(), Ok(Some(5)));
         // The rest is still in the file.
-        assert!(matches!(v.field(0).unwrap(), Val::Mapped(..)));
+        assert!(matches!(v.field(0).unwrap().v(), V::Mapped(..)));
         let mut s = v.field(0).unwrap().field(1).unwrap();
         s.str_mut().unwrap().push('!');
         assert_eq!(s.as_str(), Ok("héllo!"));

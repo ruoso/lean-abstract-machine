@@ -431,7 +431,7 @@ mod tests {
         for p in ["M.olean", "M.olean.server", "M.olean.private", "M.ir.sig", "M.ir", "M.ndjson"] {
             assert!(dir.join(p).exists(), "{p} is opened at the start");
         }
-        let bytes = |b: &[u8]| Val::Bytes(val::Rc::new(b.to_vec()));
+        let bytes = |b: &[u8]| Val::Bytes(b.to_vec());
         // The export is the last name; writes may come out of order.
         out.write(&Val::Nat(5), &Val::Nat(3), &bytes(b"def")).unwrap();
         out.write(&Val::Nat(5), &Val::Nat(0), &bytes(b"abc")).unwrap();
@@ -452,7 +452,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("x.ilean").to_string_lossy().into_owned();
         let (mut out, _) = Outputs::open(&[format!("--ilean={path}")]).unwrap();
-        out.write(&Val::Nat(0), &Val::Nat(0), &Val::Bytes(val::Rc::new(b"{}".to_vec()))).unwrap();
+        out.write(&Val::Nat(0), &Val::Nat(0), &Val::Bytes(b"{}".to_vec())).unwrap();
         out.finish(false).unwrap();
         assert!(!dir.join("x.ilean").exists());
         std::fs::remove_dir_all(&dir).unwrap();

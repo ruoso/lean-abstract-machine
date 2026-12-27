@@ -218,18 +218,84 @@ impl From<Vec<Val>> for Args {
     }
 }
 
-/// Every variant has at most one field, of 8 bytes. So Rust passes a value in two registers, and
-/// not in memory, which matters a lot for compiled programs.
-///
-/// The order matters too. Those that own no memory are first, and then constructors are together,
-/// so that one comparison tells them apart.
-pub enum Val {
-    /// The number means nothing. It is here so that all values can be copied in the same way.
+/// The kinds of values that are immediate: in the word itself (`obj::Word::imm`). Those that do
+/// not fit are boxed (`Wide`), with the same kind.
+mod imm {
+    pub const ERASED: u32 = 0;
+    pub const ENUM: u32 = 1;
+    pub const U8: u32 = 2;
+    pub const U16: u32 = 3;
+    pub const U32: u32 = 4;
+    pub const U64: u32 = 5;
+    pub const USIZE: u32 = 6;
+    pub const INT: u32 = 7;
+    pub const FLOAT: u32 = 8;
+    pub const FLOAT32: u32 = 9;
+    #[allow(dead_code)]
+    pub const REF: u32 = 10;
+    #[allow(dead_code)]
+    pub const CELL: u32 = 11;
+    #[allow(dead_code)]
+    pub const THUNK: u32 = 12;
+    #[allow(dead_code)]
+    pub const HELD: u32 = 13;
+    /// An object of a file: the number of its region (`olean::region`), and its place.
+    pub const MAPPED: u32 = 14;
+    /// Only boxed: a natural number of 2^63 or more that fits in 64 bits.
+    pub const NAT: u32 = 15;
+    /// The largest number in an immediate value, plus one.
+    pub const LIMIT: u64 = 1 << 57;
+}
+
+/// What a boxed value is, other than a number: its tag (`obj::Word::boxed`).
+mod tag {
+    pub const ARRAY: u8 = 0;
+    pub const STR: u8 = 1;
+    pub const CLO: u8 = 2;
+    pub const BYTES: u8 = 3;
+    pub const BIG_NAT: u8 = 4;
+    pub const BIG_INT: u8 = 5;
+    #[cfg(feature = "threads")]
+    pub const REF: u8 = 6;
+    #[cfg(feature = "threads")]
+    pub const CELL: u8 = 7;
+    #[cfg(feature = "threads")]
+    pub const THUNK: u8 = 8;
+    #[cfg(feature = "threads")]
+    pub const GUARD: u8 = 9;
+}
+
+/// A value: one word, as in Lean's runtime (`obj::Word`). Natural numbers below 2^63, and other
+/// numbers that fit in 57 bits, are in the word; anything else is in an object that it refers to,
+/// whose fields are values too. It is read with `v`, and made with the functions below that are
+/// named after what it is (`Val::Nat`, `Val::Str` ...).
+#[repr(transparent)]
+pub struct Val(obj::Word<Val>);
+
+const _: () = assert!(std::mem::size_of::<Val>() == 8 && std::mem::size_of::<Option<Val>>() == 8);
+
+#[cfg(not(feature = "threads"))]
+pub type RefV<'a> = u64;
+#[cfg(feature = "threads")]
+pub type RefV<'a> = &'a kinds::Ref;
+#[cfg(not(feature = "threads"))]
+pub type CellV<'a> = u64;
+#[cfg(feature = "threads")]
+pub type CellV<'a> = &'a kinds::Cell;
+#[cfg(not(feature = "threads"))]
+pub type ThunkV<'a> = u64;
+#[cfg(feature = "threads")]
+pub type ThunkV<'a> = &'a kinds::Thunk;
+
+/// What a value is: `Val::v`.
+#[derive(Clone, Copy)]
+pub enum V<'a> {
+    /// The number means nothing.
     Erased(u64),
     Nat(u64),
     /// A constructor without fields, scalars or allocation number.
     Enum(u64),
-    /// Fixed-width numbers: see `num` and `as_num`.
+    /// Fixed-width numbers: see `Val::num` and `Val::as_num`.
     U8(u64),
     U16(u64),
     U32(u64),
@@ -242,32 +308,27 @@ pub enum Val {
     /// what its fields are. They are in `Rt::held`, and this is the allocation number.
     #[cfg(feature = "threads")]
     Held(u64),
-    Ref(kinds::Ref),
-    Cell(kinds::Cell),
-    Thunk(kinds::Thunk),
+    Ref(RefV<'a>),
+    Cell(CellV<'a>),
+    Thunk(ThunkV<'a>),
     /// Part of a promise.
     #[cfg(feature = "threads")]
-    Guard(Rc<crate::threads::Guard>),
+    Guard(&'a Rc<crate::threads::Guard>),
     /// At least 2^64.
-    BigNat(Rc<Big>),
+    BigNat(&'a Big),
     /// Whether it is negative, and the size, for a number outside the range of `Int`.
-    BigInt(Rc<(bool, Big)>),
-    Clo(Rc<Clo>),
-    Str(Rc<String>),
-    Array(Rc<Vec<Val>>),
-    Bytes(Rc<Vec<u8>>),
+    BigInt(&'a (bool, Big)),
+    Clo(&'a Clo),
+    Str(&'a String),
+    Array(&'a Vec<Val>),
+    Bytes(&'a Vec<u8>),
     /// An object of a file, where it is: the file and the place of the object in it. It is never a
     /// number. See `olean.rs`.
     Mapped(&'static Region, u32),
     /// A constructor with fields, scalars or an allocation number.
-    C(Object),
+    C(&'a Object),
 }
 
-const _: () = assert!(std::mem::size_of::<Val>() == 16);
-
-// Rust makes a jump table of a `match` with more than two outcomes. Each is in another place of the
-// program every time, so the processor often guesses wrong where it goes. The functions here that
-// compiled programs use everywhere therefore test for the common cases, one at a time.
 impl Default for Val {
     #[inline(always)]
     fn default() -> Val {
@@ -276,96 +337,295 @@ impl Default for Val {
 }
 
 impl Clone for Val {
-    /// A call: compiled programs copy values in hundreds of thousands of places, and the copy of
-    /// each variant takes code of its own (Rust does not see that most of them do the same), about
-    /// 400 bytes each time if it is written out there.
     #[inline(always)]
     fn clone(&self) -> Val {
-        if self.is_flat() {
-            self.copy_flat()
-        } else {
-            self.share()
-        }
+        Val(self.0.clone())
     }
 }
 
+#[allow(non_snake_case)]
 impl Val {
+    #[inline(always)]
+    fn imm(kind: u32, n: u64) -> Val {
+        match obj::Word::imm(kind, n) {
+            Some(w) => Val(w),
+            None => Val::wide(kind, n),
+        }
+    }
+    #[inline(never)]
+    fn wide(kind: u32, n: u64) -> Val {
+        Val(obj::Word::wide(kind as u8, n))
+    }
+    #[inline(always)]
+    fn heap<T: obj::Payload>(tag: u8, x: T) -> Val {
+        Val(obj::Word::boxed(tag, x))
+    }
+    pub fn Erased(n: u64) -> Val {
+        Val::imm(imm::ERASED, n)
+    }
+    #[inline(always)]
+    pub fn Nat(n: u64) -> Val {
+        match obj::Word::nat(n) {
+            Some(w) => Val(w),
+            None => Val::wide(imm::NAT, n),
+        }
+    }
+    /// Tags are below 2^32, so this is always in the word.
+    #[inline(always)]
+    pub const fn Enum(n: u64) -> Val {
+        Val(obj::Word::imm_const(imm::ENUM, n))
+    }
+    #[inline(always)]
+    pub fn U8(n: u64) -> Val {
+        Val::imm(imm::U8, n)
+    }
+    #[inline(always)]
+    pub fn U16(n: u64) -> Val {
+        Val::imm(imm::U16, n)
+    }
+    #[inline(always)]
+    pub fn U32(n: u64) -> Val {
+        Val::imm(imm::U32, n)
+    }
+    #[inline(always)]
+    pub fn U64(n: u64) -> Val {
+        Val::imm(imm::U64, n)
+    }
+    #[inline(always)]
+    pub fn Usize(n: u64) -> Val {
+        Val::imm(imm::USIZE, n)
+    }
+    /// In 57 bits if it fits, as two's complement.
+    #[inline(always)]
+    pub fn Int(n: i64) -> Val {
+        if (-(imm::LIMIT as i64 / 2)..imm::LIMIT as i64 / 2).contains(&n) {
+            Val::imm(imm::INT, n as u64 & (imm::LIMIT - 1))
+        } else {
+            Val::wide(imm::INT, n as u64)
+        }
+    }
+    #[inline(always)]
+    pub fn Float(bits: u64) -> Val {
+        Val::imm(imm::FLOAT, bits)
+    }
+    #[inline(always)]
+    pub fn Float32(bits: u64) -> Val {
+        Val::imm(imm::FLOAT32, bits)
+    }
+    #[cfg(feature = "threads")]
+    #[inline(always)]
+    pub fn Held(n: u64) -> Val {
+        Val::imm(imm::HELD, n)
+    }
+    #[cfg(not(feature = "threads"))]
+    pub fn Ref(i: kinds::Ref) -> Val {
+        Val::imm(imm::REF, i)
+    }
+    #[cfg(not(feature = "threads"))]
+    pub fn Cell(i: kinds::Cell) -> Val {
+        Val::imm(imm::CELL, i)
+    }
+    #[cfg(not(feature = "threads"))]
+    pub fn Thunk(i: kinds::Thunk) -> Val {
+        Val::imm(imm::THUNK, i)
+    }
+    #[cfg(feature = "threads")]
+    pub fn Ref(r: kinds::Ref) -> Val {
+        Val::heap(tag::REF, r)
+    }
+    #[cfg(feature = "threads")]
+    pub fn Cell(r: kinds::Cell) -> Val {
+        Val::heap(tag::CELL, r)
+    }
+    #[cfg(feature = "threads")]
+    pub fn Thunk(r: kinds::Thunk) -> Val {
+        Val::heap(tag::THUNK, r)
+    }
+    #[cfg(feature = "threads")]
+    pub fn Guard(g: Rc<crate::threads::Guard>) -> Val {
+        Val::heap(tag::GUARD, g)
+    }
+    pub fn BigNat(n: Big) -> Val {
+        Val::heap(tag::BIG_NAT, n)
+    }
+    pub fn BigInt(n: (bool, Big)) -> Val {
+        Val::heap(tag::BIG_INT, n)
+    }
+    pub fn Clo(c: Clo) -> Val {
+        Val::heap(tag::CLO, c)
+    }
+    pub fn Str(s: String) -> Val {
+        Val::heap(tag::STR, s)
+    }
+    pub fn Array(xs: Vec<Val>) -> Val {
+        Val::heap(tag::ARRAY, xs)
+    }
+    pub fn Bytes(b: Vec<u8>) -> Val {
+        Val::heap(tag::BYTES, b)
+    }
+    #[inline(always)]
+    pub fn Mapped(r: &'static Region, at: u32) -> Val {
+        Val::imm(imm::MAPPED, (r.index() as u64) << 32 | at as u64)
+    }
+    #[inline(always)]
+    pub fn C(o: Object) -> Val {
+        Val(obj::Word::from_obj(o))
+    }
+
+    /// What it is.
+    #[inline(always)]
+    pub fn v(&self) -> V<'_> {
+        match self.0.is() {
+            obj::Is::Nat(n) => V::Nat(n),
+            obj::Is::Imm(k, n) => imm_v(k, n),
+            obj::Is::Obj(o) => V::C(o),
+            obj::Is::Wide(k, n) => wide_v(k as u32, n),
+            obj::Is::Boxed(t) => self.boxed_v(t),
+        }
+    }
+    #[inline(never)]
+    fn boxed_v(&self, t: u8) -> V<'_> {
+        let w = &self.0;
+        let v = match t {
+            tag::ARRAY => w.downcast::<Vec<Val>>().map(V::Array),
+            tag::STR => w.downcast::<String>().map(V::Str),
+            tag::CLO => w.downcast::<Clo>().map(V::Clo),
+            tag::BYTES => w.downcast::<Vec<u8>>().map(V::Bytes),
+            tag::BIG_NAT => w.downcast::<Big>().map(V::BigNat),
+            tag::BIG_INT => w.downcast::<(bool, Big)>().map(V::BigInt),
+            #[cfg(feature = "threads")]
+            tag::REF => w.downcast::<kinds::Ref>().map(V::Ref),
+            #[cfg(feature = "threads")]
+            tag::CELL => w.downcast::<kinds::Cell>().map(V::Cell),
+            #[cfg(feature = "threads")]
+            tag::THUNK => w.downcast::<kinds::Thunk>().map(V::Thunk),
+            #[cfg(feature = "threads")]
+            tag::GUARD => w.downcast::<Rc<crate::threads::Guard>>().map(V::Guard),
+            _ => None,
+        };
+        v.unwrap_or_else(|| unreachable!("a boxed value of the wrong type"))
+    }
+    /// A natural number below 2^63, which is in the word.
+    #[inline(always)]
+    pub fn as_nat(&self) -> Option<u64> {
+        let w = self.0.bits();
+        (w & 1 == 1).then_some(w >> 1)
+    }
+    /// A constructor without fields, which is in the word.
+    #[inline(always)]
+    pub fn as_enum(&self) -> Option<u64> {
+        let w = self.0.bits();
+        (w & 0x7f == (imm::ENUM as u64) << 2 | 2).then_some(w >> 7)
+    }
+    /// The closure it is.
+    #[inline(always)]
+    pub fn as_clo(&self) -> Option<&Clo> {
+        self.0.downcast::<Clo>()
+    }
+    /// Whether it is boxed as a `T`.
+    #[inline(always)]
+    pub fn v_is<T: obj::Payload>(&self) -> bool {
+        self.0.downcast::<T>().is_some()
+    }
+    /// The object of a constructor.
+    #[inline(always)]
+    pub fn as_obj(&self) -> Option<&Object> {
+        self.0.as_obj()
+    }
+    #[inline(always)]
+    pub fn as_obj_mut(&mut self) -> Option<&mut Object> {
+        self.0.as_obj_mut()
+    }
+    /// What it is boxed as, to change, if nothing else refers to it.
+    #[inline(always)]
+    pub fn get_mut<T: obj::Payload>(&mut self) -> Option<&mut T> {
+        self.0.downcast_mut::<T>()
+    }
+    /// The same, copied first if something else refers to it.
+    #[inline(always)]
+    pub fn make_mut<T: obj::Payload + Clone>(&mut self) -> Option<&mut T> {
+        self.0.make_mut::<T>()
+    }
+    /// What it is boxed as, if nothing else refers to it.
+    #[inline(always)]
+    pub fn try_unwrap<T: obj::Payload>(self) -> Result<T, Val> {
+        self.0.try_unwrap::<T>().map_err(Val)
+    }
     /// The same as `clone`, but always a call. It is for functions with very many copies, which take
     /// long to compile otherwise: see `manyCopies` in `ToRust.lean`.
     #[inline(never)]
     pub fn dup(&self) -> Val {
         self.clone()
     }
-    /// A copy of a value that owns memory. This is a function of its own because the compiler
-    /// otherwise makes one jump table of both cases. There is still one here, but for all values
-    /// that come here it goes to the same place.
-    #[inline(never)]
-    fn share(&self) -> Val {
-        self.copy()
-    }
-    #[inline(never)]
-    fn copy_flat(&self) -> Val {
-        self.copy()
-    }
+    /// Whether two values are the same object, or the same immediate value.
     #[inline(always)]
-    fn copy(&self) -> Val {
-        match self {
-            Val::Erased(n) => Val::Erased(*n),
-            Val::Nat(x) => Val::Nat(*x),
-            Val::Enum(x) => Val::Enum(*x),
-            Val::U8(x) => Val::U8(*x),
-            Val::U16(x) => Val::U16(*x),
-            Val::U32(x) => Val::U32(*x),
-            Val::U64(x) => Val::U64(*x),
-            Val::Usize(x) => Val::Usize(*x),
-            Val::Int(x) => Val::Int(*x),
-            Val::Float(x) => Val::Float(*x),
-            Val::Float32(x) => Val::Float32(*x),
-            #[cfg(feature = "threads")]
-            Val::Held(x) => Val::Held(*x),
-            Val::Ref(x) => Val::Ref(x.clone()),
-            Val::Cell(x) => Val::Cell(x.clone()),
-            Val::Thunk(x) => Val::Thunk(x.clone()),
-            #[cfg(feature = "threads")]
-            Val::Guard(x) => Val::Guard(x.clone()),
-            Val::BigNat(x) => Val::BigNat(x.clone()),
-            Val::BigInt(x) => Val::BigInt(x.clone()),
-            Val::Clo(x) => Val::Clo(x.clone()),
-            Val::Str(x) => Val::Str(x.clone()),
-            Val::Array(x) => Val::Array(x.clone()),
-            Val::Bytes(x) => Val::Bytes(x.clone()),
-            Val::Mapped(r, at) => Val::Mapped(r, *at),
-            Val::C(x) => Val::C(x.clone()),
-        }
+    pub fn same(&self, other: &Val) -> bool {
+        obj::Word::ptr_eq(&self.0, &other.0)
+    }
+    /// Where its object is, to tell objects apart while they are alive, or its bits.
+    #[inline(always)]
+    pub fn bits(&self) -> u64 {
+        self.0.bits()
+    }
+}
+
+/// The kind of immediate value of a fixed-width number.
+#[inline(always)]
+const fn num_kind(ty: Ty) -> u32 {
+    match ty {
+        Ty::U8 => imm::U8,
+        Ty::U16 => imm::U16,
+        Ty::U32 => imm::U32,
+        Ty::U64 => imm::U64,
+        Ty::Usize => imm::USIZE,
+    }
+}
+
+#[inline(always)]
+fn wide_v(k: u32, n: u64) -> V<'static> {
+    match k {
+        imm::NAT => V::Nat(n),
+        imm::INT => V::Int(n as i64),
+        _ => imm_v(k, n),
+    }
+}
+
+#[inline(always)]
+fn imm_v(k: u32, n: u64) -> V<'static> {
+    match k {
+        imm::ENUM => V::Enum(n),
+        imm::U8 => V::U8(n),
+        imm::U16 => V::U16(n),
+        imm::U32 => V::U32(n),
+        imm::U64 => V::U64(n),
+        imm::USIZE => V::Usize(n),
+        // Sign-extended from 57 bits.
+        imm::INT => V::Int(((n << 7) as i64) >> 7),
+        imm::FLOAT => V::Float(n),
+        imm::FLOAT32 => V::Float32(n),
+        #[cfg(not(feature = "threads"))]
+        imm::REF => V::Ref(n),
+        #[cfg(not(feature = "threads"))]
+        imm::CELL => V::Cell(n),
+        #[cfg(not(feature = "threads"))]
+        imm::THUNK => V::Thunk(n),
+        #[cfg(feature = "threads")]
+        imm::HELD => V::Held(n),
+        imm::MAPPED => V::Mapped(crate::olean::region((n >> 32) as u32), n as u32),
+        _ => V::Erased(n),
     }
 }
 
 impl Val {
-    /// Forget this value. The same as `drop`, which is a call even for a number.
+    /// Forget this value: the same as `drop`, without a call for one that has no object.
     #[inline(always)]
     pub fn done(self) {
-        #[inline(never)]
-        fn free(v: Val) {
-            drop(v)
-        }
-        if self.is_flat() {
-            std::mem::forget(self)
-        } else {
-            free(self)
-        }
+        drop(self)
     }
     /// Whether this value owns no memory.
     #[inline(always)]
     pub fn is_flat(&self) -> bool {
-        use Val::*;
-        #[cfg(feature = "threads")]
-        if matches!(self, Held(_)) {
-            return true;
-        }
-        matches!(
-            self,
-            Erased(_) | Nat(_) | Enum(_) | U8(_) | U16(_) | U32(_) | U64(_) | Usize(_) | Int(_) | Float(_) | Float32(_) | Mapped(..)
-        ) || cfg!(not(feature = "threads")) && matches!(self, Ref(_) | Cell(_) | Thunk(_))
+        !self.0.is_ptr()
     }
 }
 
@@ -373,9 +633,9 @@ impl Val {
 #[macro_export]
 macro_rules! object {
     ($v:expr, $o:ident => $e:expr, $other:expr) => {
-        match $v {
-            Val::C($o) => $e,
-            _ => $other,
+        match $v.as_obj() {
+            Some($o) => $e,
+            None => $other,
         }
     };
 }
@@ -404,28 +664,22 @@ impl Val {
         let mut it = fields.into_iter();
         Val::ctor(Head::new(tag, 0, Scalars::NONE), it.len(), |_| it.next().unwrap_or_default())
     }
-    pub const UNIT: Val = Val::Enum(0);
-    pub const ERASED: Val = Val::Erased(0);
+    pub const UNIT: Val = Val(obj::Word::imm_const(imm::ENUM, 0));
+    pub const ERASED: Val = Val(obj::Word::imm_const(imm::ERASED, 0));
 
     /// A fixed-width number, which has to fit.
     #[inline(always)]
     pub fn num(ty: Ty, n: u64) -> Val {
-        match ty {
-            Ty::U8 => Val::U8(n),
-            Ty::U16 => Val::U16(n),
-            Ty::U32 => Val::U32(n),
-            Ty::U64 => Val::U64(n),
-            Ty::Usize => Val::Usize(n),
-        }
+        Val::imm(num_kind(ty), n)
     }
     #[inline(always)]
     pub fn as_num(&self) -> Option<(Ty, u64)> {
-        Some(match self {
-            Val::U8(n) => (Ty::U8, *n),
-            Val::U16(n) => (Ty::U16, *n),
-            Val::U32(n) => (Ty::U32, *n),
-            Val::U64(n) => (Ty::U64, *n),
-            Val::Usize(n) => (Ty::Usize, *n),
+        Some(match self.v() {
+            V::U8(n) => (Ty::U8, n),
+            V::U16(n) => (Ty::U16, n),
+            V::U32(n) => (Ty::U32, n),
+            V::U64(n) => (Ty::U64, n),
+            V::Usize(n) => (Ty::Usize, n),
             _ => return None,
         })
     }
@@ -442,7 +696,7 @@ impl Val {
         match n[..] {
             [] => Val::Nat(0),
             [x] => Val::Nat(x),
-            _ => Val::BigNat(Rc::new(n)),
+            _ => Val::BigNat(n),
         }
     }
     pub fn big_int(neg: bool, n: Big) -> Val {
@@ -450,7 +704,7 @@ impl Val {
             [] => Val::Int(0),
             [x] if !neg && x < 1 << 63 => Val::Int(x as i64),
             [x] if neg && x <= 1 << 63 => Val::Int((x as i64).wrapping_neg()),
-            _ => Val::BigInt(Rc::new((neg, n))),
+            _ => Val::BigInt((neg, n)),
         }
     }
     pub fn int128(n: i128) -> Val {
@@ -470,26 +724,26 @@ impl Val {
         Val::Float32(if x.is_nan() { 0x7fc0 << 16 } else { x.to_bits() as u64 })
     }
     pub fn str(s: String) -> Val {
-        Val::Str(Rc::new(s))
+        Val::Str(s)
     }
     pub fn array(xs: Vec<Val>) -> Val {
-        Val::Array(Rc::new(xs))
+        Val::Array(xs)
     }
 
     /// The value as an object of its own: an object of a file is copied, but not what it refers to.
     /// For code that looks at few values, and would otherwise need a case for those of files.
     #[inline]
     pub fn view(&self) -> Tmp<'_> {
-        match self {
-            Val::Mapped(r, at) => Tmp::V(r.copy(*at)),
-            v => Tmp::R(v),
+        match self.v() {
+            V::Mapped(r, at) => Tmp::V(r.copy(at)),
+            _ => Tmp::R(self),
         }
     }
     /// An object of a file is copied first, to write to it.
     #[inline(never)]
     fn unmap(&mut self) -> bool {
-        if let Val::Mapped(r, at) = self {
-            *self = r.copy(*at);
+        if let V::Mapped(r, at) = self.v() {
+            *self = r.copy(at);
             return true;
         }
         false
@@ -511,21 +765,22 @@ impl Val {
         match self.parts() {
             Some((h, fs, data)) => Some(Ctor { tag: h.tag(), id: h.id(), data, fs: Fs::R(fs) }),
             // Mostly a constructor without fields: there is nothing to call for.
-            None => match self {
-                Val::Mapped(..) => self.mapped_ctor(),
-                _ => None,
-            },
+            None if self.is_flat() => self.mapped_ctor(),
+            None => None,
         }
     }
     #[inline(never)]
     fn mapped_ctor(&self) -> Option<Ctor<'static>> {
-        let Val::Mapped(r, at) = self else { return None };
-        Ctor::mapped(r, *at)
+        let V::Mapped(r, at) = self.v() else { return None };
+        Ctor::mapped(r, at)
     }
     /// The same, to write to. Copies the object first if something else refers to it.
     #[inline]
     pub fn parts_mut(&mut self) -> Option<(&mut Info, &mut [Val], &mut [u8])> {
-        object!(self, o => Some(o.make_mut()), self.mapped_parts_mut())
+        if self.as_obj().is_some() {
+            return self.as_obj_mut().map(|o| o.make_mut());
+        }
+        self.mapped_parts_mut()
     }
     #[inline(never)]
     fn mapped_parts_mut(&mut self) -> Option<(&mut Info, &mut [Val], &mut [u8])> {
@@ -538,9 +793,9 @@ impl Val {
     /// Field `i`, which is in this value, or stands for itself.
     #[inline(always)]
     pub fn field_ref(&self, i: usize) -> Res<B<'_>> {
-        let here = match self {
-            Val::C(o) => o.fields().get(i).map(B::R),
-            _ => None,
+        let here = match self.as_obj() {
+            Some(o) => o.fields().get(i).map(B::R),
+            None => None,
         };
         match here.or_else(|| self.field_of_many(i)) {
             Some(v) => Ok(v),
@@ -549,45 +804,37 @@ impl Val {
     }
     #[inline(never)]
     fn field_of_many(&self, i: usize) -> Option<B<'_>> {
-        match self {
-            Val::Mapped(r, at) => mapped_field(r, *at, i),
+        match self.v() {
+            V::Mapped(r, at) => mapped_field(r, at, i),
             _ => None,
         }
     }
     #[cold]
     pub(crate) fn no_field(&self) -> Trap {
-        if matches!(self, Val::Enum(_)) || self.as_ctor().is_some() { Trap::fieldOutOfRange } else { Trap::notCtor }
+        if matches!(self.v(), V::Enum(_)) || self.as_ctor().is_some() { Trap::fieldOutOfRange } else { Trap::notCtor }
     }
     /// How many references there are to what this one refers to, at least if there is only one. The
     /// count is at the same place in all of them, so this needs no jump table.
     #[cfg(feature = "threads")]
     #[inline(always)]
     pub(crate) fn count(&self) -> usize {
-        macro_rules! count {
-            ($($c:ident),*) => {
-                match self {
-                    $(Val::$c(x) => Rc::strong_count(x),)*
-                    Val::C(o) => o.count(),
-                    _ => 0,
-                }
-            };
-        }
-        count!(Ref, Cell, Thunk, Guard, BigNat, BigInt, Clo, Str, Array, Bytes)
+        self.0.count()
     }
     /// The object of a constructor.
+    #[inline(always)]
+    pub fn into_obj(self) -> Result<Object, Val> {
+        self.0.into_obj().map_err(Val)
+    }
     #[cfg(feature = "threads")]
     #[inline(always)]
     pub(crate) fn object(self) -> Result<Object, Val> {
-        match self {
-            Val::C(o) => Ok(o),
-            v => Err(v),
-        }
+        self.0.into_obj().map_err(Val)
     }
     /// Move the given fields out of this constructor, or copy them if something else refers to it.
     #[cfg(feature = "threads")]
     #[inline(never)]
     pub(crate) fn take_fields(&mut self, fields: &[usize], out: &mut [Val]) -> bool {
-        if let Some(fs) = object!(self, o => o.get_mut().map(|(_, fs, _)| fs), None) {
+        if let Some(fs) = self.as_obj_mut().and_then(|o| o.get_mut().map(|(_, fs, _)| fs)) {
             return fields.iter().zip(out).all(|(i, v)| fs.get_mut(*i).map(|f| std::mem::swap(v, f)).is_some());
         }
         let Some(c) = self.as_ctor() else { return false };
@@ -600,10 +847,10 @@ impl Val {
     }
     #[inline]
     pub fn set_field(&mut self, i: usize, v: Val) -> Res<()> {
-        let fs = match self {
-            Val::Enum(_) => return Err(Trap::fieldOutOfRange),
-            x => x.parts_mut().ok_or(Trap::notCtor)?.1,
-        };
+        if let V::Enum(_) = self.v() {
+            return Err(Trap::fieldOutOfRange);
+        }
+        let fs = self.parts_mut().ok_or(Trap::notCtor)?.1;
         std::mem::replace(fs.get_mut(i).ok_or(Trap::fieldOutOfRange)?, v).done();
         Ok(())
     }
@@ -611,8 +858,8 @@ impl Val {
     #[inline(always)]
     pub fn scalar(&self, word: usize, offset: usize, width: usize) -> Res<u64> {
         // Nearly always the fields are all words before it, so `word` says which variant this is.
-        match self {
-            Val::C(o) if o.len() == word => read_bytes(o.scalars(), offset, width),
+        match self.as_obj() {
+            Some(o) if o.len() == word => read_bytes(o.scalars(), offset, width),
             _ => self.other_scalar(word, offset, width),
         }
     }
@@ -629,9 +876,9 @@ impl Val {
     }
     #[inline]
     pub fn set_tag(&mut self, tag: u32) -> Res<()> {
-        match self {
-            Val::Enum(t) => *t = tag as u64,
-            x => x.parts_mut().ok_or(Trap::notCtor)?.0.set_tag(tag),
+        match self.v() {
+            V::Enum(_) => *self = Val::Enum(tag as u64),
+            _ => self.parts_mut().ok_or(Trap::notCtor)?.0.set_tag(tag),
         }
         Ok(())
     }
@@ -666,12 +913,10 @@ impl Val {
     }
     #[inline(never)]
     fn other_addr(&self, ids: &mut u64) -> u64 {
-        match self {
-            Val::Enum(t) => 2 * t + 1,
-            Val::Nat(n) | Val::U8(n) | Val::U16(n) | Val::U32(n) | Val::U64(n) | Val::Usize(n) if *n < 1 << 63 => {
-                2 * n + 1
-            }
-            Val::Erased(_) => 1,
+        match self.v() {
+            V::Enum(t) => 2 * t + 1,
+            V::Nat(n) | V::U8(n) | V::U16(n) | V::U32(n) | V::U64(n) | V::Usize(n) if n < 1 << 63 => 2 * n + 1,
+            V::Erased(_) => 1,
             _ => match self.as_ctor() {
                 Some(c) if c.id != 0 => 8 * c.id,
                 // Without an allocation number, but with scalars and no fields.
@@ -697,20 +942,25 @@ impl Val {
     /// The tag to branch on. A number too large to be one has no alternative.
     #[inline]
     pub fn branch(&self) -> Res<u64> {
-        match self.head() {
-            Some(h) => Ok(h.tag() as u64),
-            None => match self {
-                Val::Enum(n) => Ok(*n),
-                _ => self.other_branch().ok_or(Trap::notCtor),
-            },
+        if let Some(o) = self.as_obj() {
+            return Ok(o.info().tag() as u64);
         }
+        // A natural number, or an immediate constructor or fixed-width number.
+        let w = self.0.bits();
+        if w & 1 == 1 {
+            return Ok(w >> 1);
+        }
+        if w & 3 == 2 && (imm::ENUM as u64..=imm::USIZE as u64).contains(&(w >> 2 & 31)) {
+            return Ok(w >> 7);
+        }
+        self.other_branch().ok_or(Trap::notCtor)
     }
     #[inline(never)]
     fn other_branch(&self) -> Option<u64> {
-        match self {
-            Val::U8(n) | Val::Nat(n) | Val::U16(n) | Val::U32(n) | Val::U64(n) | Val::Usize(n) => Some(*n),
-            Val::BigNat(_) => Some(u64::MAX),
-            Val::Mapped(..) => self.as_ctor().map(|c| c.tag as u64),
+        match self.v() {
+            V::U8(n) | V::Nat(n) | V::U16(n) | V::U32(n) | V::U64(n) | V::Usize(n) => Some(n),
+            V::BigNat(_) => Some(u64::MAX),
+            V::Mapped(..) => self.as_ctor().map(|c| c.tag as u64),
             _ => None,
         }
     }
@@ -718,13 +968,16 @@ impl Val {
     /// A natural number, if it fits: `None` is a larger one.
     #[inline]
     pub fn small_nat(&self) -> Res<Option<u64>> {
-        match self {
-            Val::Nat(n) => Ok(Some(*n)),
-            Val::Enum(t) => Ok(Some(*t)),
-            Val::Erased(_) => Ok(Some(0)),
-            Val::BigNat(_) => Ok(None),
-            Val::C(o) if o.is_empty() => Ok(Some(o.info().tag() as u64)),
-            Val::Mapped(..) => match self.as_ctor() {
+        if let Some(n) = self.as_nat() {
+            return Ok(Some(n));
+        }
+        match self.v() {
+            V::Nat(n) => Ok(Some(n)),
+            V::Enum(t) => Ok(Some(t)),
+            V::Erased(_) => Ok(Some(0)),
+            V::BigNat(_) => Ok(None),
+            V::C(o) if o.is_empty() => Ok(Some(o.info().tag() as u64)),
+            V::Mapped(..) => match self.as_ctor() {
                 Some(c) if c.len() == 0 => Ok(Some(c.tag as u64)),
                 _ => Err(Trap::notNat),
             },
@@ -738,8 +991,8 @@ impl Val {
     }
     /// The digits of a natural number.
     pub fn nat_digits<'a>(&'a self, small: &'a mut [u64; 1]) -> Res<&'a [u64]> {
-        match self {
-            Val::BigNat(b) => Ok(b),
+        match self.v() {
+            V::BigNat(b) => Ok(b),
             _ => {
                 small[0] = self.small_nat()?.ok_or(Trap::notNat)?;
                 Ok(if small[0] == 0 { &[] } else { small })
@@ -749,26 +1002,35 @@ impl Val {
     /// The same number as an integer value.
     #[inline]
     pub fn int(&self) -> Res<Val> {
-        match self {
-            Val::Int(_) | Val::BigInt(_) => Ok(self.clone()),
-            Val::Nat(n) if *n < 1 << 63 => Ok(Val::Int(*n as u32 as i32 as i64)),
-            Val::Nat(n) => Ok(Val::big_int(false, vec![*n])),
-            Val::BigNat(b) => Ok(Val::big_int(false, (**b).clone())),
+        match self.v() {
+            V::Int(_) | V::BigInt(_) => Ok(self.clone()),
+            V::Nat(n) if n < 1 << 63 => Ok(Val::Int(n as u32 as i32 as i64)),
+            V::Nat(n) => Ok(Val::big_int(false, vec![n])),
+            V::BigNat(b) => Ok(Val::big_int(false, b.clone())),
             _ => Err(Trap::notInt),
         }
     }
     #[cold]
     fn boxed(&self, ty: Ty) -> Res<u64> {
-        match self {
-            Val::Nat(n) if *n & !ty.mask() == 0 => Ok(*n),
+        match self.v() {
+            V::Nat(n) if n & !ty.mask() == 0 => Ok(n),
             _ => match self.as_ctor() {
                 Some(c) if c.tag == 0 && c.len() == 0 && ty.bytes() == 8 && c.data.len() == 8 => read_bytes(c.data, 0, 8),
                 _ => Err(Trap::notUInt),
             },
         }
     }
-    #[inline]
+    /// Mostly the number is in the word.
+    #[inline(always)]
     pub fn uint(&self, ty: Ty) -> Res<u64> {
+        let w = self.0.bits();
+        if w & 0x7f == (num_kind(ty) as u64) << 2 | 2 {
+            return Ok(w >> 7);
+        }
+        self.uint_other(ty)
+    }
+    #[inline(never)]
+    fn uint_other(&self, ty: Ty) -> Res<u64> {
         match self.as_num() {
             Some((t, n)) if t == ty => Ok(n),
             Some(_) => Err(Trap::notUInt),
@@ -776,14 +1038,14 @@ impl Val {
         }
     }
     pub fn f64(&self) -> Res<f64> {
-        match self {
-            Val::Float(b) => Ok(f64::from_bits(*b)),
+        match self.v() {
+            V::Float(b) => Ok(f64::from_bits(b)),
             _ => Ok(f64::from_bits(self.boxed(Ty::U64)?)),
         }
     }
     pub fn f32(&self) -> Res<f32> {
-        match self {
-            Val::Float32(b) => Ok(f32::from_bits(*b as u32)),
+        match self.v() {
+            V::Float32(b) => Ok(f32::from_bits(b as u32)),
             _ => Err(Trap::notFloat),
         }
     }
@@ -800,9 +1062,11 @@ impl Val {
     }
     #[inline]
     pub fn as_str(&self) -> Res<&str> {
-        match self {
-            Val::Str(s) => Ok(s),
-            Val::Mapped(r, at) => match r.kind_of(*at) {
+        if let Some(s) = self.0.downcast::<String>() {
+            return Ok(s);
+        }
+        match self.v() {
+            V::Mapped(r, at) => match r.kind_of(at) {
                 Kind::Str(b) => Ok(r.str(b)),
                 _ => Err(Trap::notString),
             },
@@ -811,10 +1075,12 @@ impl Val {
     }
     #[inline]
     pub fn as_array(&self) -> Res<Arr<'_>> {
-        match self {
-            Val::Array(xs) => Ok(Arr::R(xs)),
-            Val::Mapped(r, at) => match r.kind_of(*at) {
-                Kind::Array(n) => Ok(Arr::M(r, *at, n)),
+        if let Some(xs) = self.0.downcast::<Vec<Val>>() {
+            return Ok(Arr::R(xs));
+        }
+        match self.v() {
+            V::Mapped(r, at) => match r.kind_of(at) {
+                Kind::Array(n) => Ok(Arr::M(r, at, n)),
                 _ => Err(Trap::notArray),
             },
             _ => Err(Trap::notArray),
@@ -822,9 +1088,11 @@ impl Val {
     }
     #[inline]
     pub fn as_bytes(&self) -> Res<&[u8]> {
-        match self {
-            Val::Bytes(xs) => Ok(xs),
-            Val::Mapped(r, at) => match r.kind_of(*at) {
+        if let Some(xs) = self.0.downcast::<Vec<u8>>() {
+            return Ok(xs);
+        }
+        match self.v() {
+            V::Mapped(r, at) => match r.kind_of(at) {
                 Kind::Bytes(b) => Ok(b),
                 _ => Err(Trap::notBytes),
             },
@@ -834,46 +1102,43 @@ impl Val {
     /// The same three to write to, copied first if something else refers to them.
     #[inline]
     pub fn str_mut(&mut self) -> Res<&mut String> {
-        match self {
-            Val::Str(s) => Ok(Rc::make_mut(s)),
-            Val::Mapped(..) => {
-                // The copy is not in the file.
-                self.unmap();
-                self.str_mut()
-            }
-            _ => Err(Trap::notString),
+        if self.v_is::<String>() {
+            return self.make_mut::<String>().ok_or(Trap::notString);
         }
+        if self.unmap() {
+            // The copy is not in the file.
+            return self.str_mut();
+        }
+        Err(Trap::notString)
     }
     #[inline]
     pub fn array_mut(&mut self) -> Res<&mut Vec<Val>> {
-        match self {
-            Val::Array(xs) => Ok(Rc::make_mut(xs)),
-            Val::Mapped(..) => {
-                // The copy is not in the file.
-                self.unmap();
-                self.array_mut()
-            }
-            _ => Err(Trap::notArray),
+        if self.v_is::<Vec<Val>>() {
+            return self.make_mut::<Vec<Val>>().ok_or(Trap::notArray);
         }
+        if self.unmap() {
+            // The copy is not in the file.
+            return self.array_mut();
+        }
+        Err(Trap::notArray)
     }
     #[inline]
     pub fn bytes_mut(&mut self) -> Res<&mut Vec<u8>> {
-        match self {
-            Val::Bytes(xs) => Ok(Rc::make_mut(xs)),
-            Val::Mapped(..) => {
-                // The copy is not in the file.
-                self.unmap();
-                self.bytes_mut()
-            }
-            _ => Err(Trap::notBytes),
+        if self.v_is::<Vec<u8>>() {
+            return self.make_mut::<Vec<u8>>().ok_or(Trap::notBytes);
         }
+        if self.unmap() {
+            // The copy is not in the file.
+            return self.bytes_mut();
+        }
+        Err(Trap::notBytes)
     }
     /// The elements of a Lean list.
     pub fn list(&self) -> Res<Vec<Val>> {
         let mut out = vec![];
         let mut v = B::R(self);
         loop {
-            if matches!(v, B::N(0) | B::R(Val::Enum(0) | Val::Nat(0))) {
+            if matches!(v, B::N(0)) || matches!(v, B::R(x) if matches!(x.v(), V::Enum(0) | V::Nat(0))) {
                 return Ok(out);
             }
             match v.as_ctor() {
@@ -932,6 +1197,15 @@ fn mapped_field(r: &'static Region, at: u32, i: usize) -> Option<B<'static>> {
 // Compiled programs use these everywhere. Only the case of a reference is in place: the others are
 // calls, so that the code for objects of files is not copied into every function.
 impl<'a> B<'a> {
+    /// A natural number below 2^63, if it is one without a call.
+    #[inline(always)]
+    pub fn as_nat(self) -> Option<u64> {
+        match self {
+            B::R(v) => v.as_nat(),
+            B::N(n) => Some(n),
+            B::M(..) => None,
+        }
+    }
     /// The value, to read.
     #[inline(always)]
     pub fn v(self) -> Tmp<'a> {
@@ -1095,7 +1369,6 @@ impl<'a> B<'a> {
         match c {
             Some(c) => Ok(c.tag as u64),
             None => match x {
-                B::R(Val::Enum(n)) => Ok(*n),
                 _ => x.branch(),
             },
         }
@@ -1113,8 +1386,11 @@ impl<'a> B<'a> {
     #[inline]
     pub fn str_bytes(self) -> Option<&'a [u8]> {
         match self {
-            B::R(Val::Str(s)) => Some(s.as_bytes()),
-            B::R(Val::Mapped(r, at)) => B::M(r, *at).str_bytes(),
+            B::R(x) => match x.v() {
+                V::Str(s) => Some(s.as_bytes()),
+                V::Mapped(r, at) => B::M(r, at).str_bytes(),
+                _ => None,
+            },
             B::M(r, at) => match r.kind(at) {
                 Kind::Str(b) => Some(b),
                 _ => None,
@@ -1305,22 +1581,22 @@ pub fn scalar_at(fields: usize, word: usize, offset: usize) -> Res<usize> {
 /// Write a scalar field that is `width` bytes wide.
 pub fn write_scalar(b: &mut [u8], at: usize, width: usize, v: &Val) -> Res<()> {
     let fits = |ok: bool, e: Trap| if ok { Ok(()) } else { Err(e) };
-    let n = match v {
-        Val::U8(n) | Val::U16(n) | Val::U32(n) | Val::U64(n) | Val::Usize(n) => {
+    let n = match v.v() {
+        V::U8(n) | V::U16(n) | V::U32(n) | V::U64(n) | V::Usize(n) => {
             fits(v.as_num().is_some_and(|(ty, _)| ty.bytes() == width), Trap::notUInt)?;
-            *n
+            n
         }
-        Val::Float(n) => {
+        V::Float(n) => {
             fits(width == 8, Trap::notFloat)?;
-            *n
+            n
         }
-        Val::Float32(n) => {
+        V::Float32(n) => {
             fits(width == 4, Trap::notFloat)?;
-            *n
+            n
         }
-        Val::Nat(n) => {
-            fits(width >= 8 || *n >> (8 * width) == 0, Trap::notUInt)?;
-            *n
+        V::Nat(n) => {
+            fits(width >= 8 || n >> (8 * width) == 0, Trap::notUInt)?;
+            n
         }
         _ => match v.as_ctor() {
             Some(c) if c.tag == 0 && c.len() == 0 && width == 8 && c.data.len() == 8 => read_bytes(c.data, 0, 8)?,

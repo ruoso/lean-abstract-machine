@@ -334,7 +334,7 @@ impl Rt {
 
     /// The result of a task or promise.
     pub fn wait(&mut self, x: Val) -> Val {
-        let Val::Cell(c) = &x else { self.stop(Trap::notRef) };
+        let V::Cell(c) = x.v() else { self.stop(Trap::notRef) };
         if let Some(v) = c.value.get() {
             return v.clone();
         }
@@ -422,7 +422,7 @@ impl Rt {
                 Val::Cell(cell)
             }
             (Sys::ThreadMap | Sys::ThreadBind | Sys::ThreadMapIO | Sys::ThreadBindIO, 2) => {
-                let Val::Cell(source) = &y else { return Err(Trap::notRef) };
+                let V::Cell(source) = y.v() else { return Err(Trap::notRef) };
                 let cell = shared.cell(None);
                 let job = Waiter::Job(Job {
                     f: x,
@@ -446,8 +446,8 @@ impl Rt {
                 }
                 Val::Cell(cell)
             }
-            (Sys::ThreadState, 1) => match &x {
-                Val::Cell(c) => Val::num(Ty::U8, if c.value.get().is_some() { 2 } else { 0 }),
+            (Sys::ThreadState, 1) => match x.v() {
+                V::Cell(c) => Val::num(Ty::U8, if c.value.get().is_some() { 2 } else { 0 }),
                 _ => return Err(Trap::notRef),
             },
             (Sys::NewCell, 0) => {
@@ -456,8 +456,9 @@ impl Rt {
                 self.ctor2(PROMISE, 0, [Val::Cell(cell), guard])
             }
             (Sys::ResolveCell, 2) => {
-                let Val::C(o) = &y else { return Err(Trap::notPromise) };
-                let (PROMISE, 2, [Val::Cell(cell), ..]) = (o.info().tag(), o.len(), o.fields()) else { return Err(Trap::notPromise) };
+                let V::C(o) = y.v() else { return Err(Trap::notPromise) };
+                let (PROMISE, 2, [c, ..]) = (o.info().tag(), o.len(), o.fields()) else { return Err(Trap::notPromise) };
+                let V::Cell(cell) = c.v() else { return Err(Trap::notPromise) };
                 let v = self.ctor1(1, 0, [x]);
                 shared.finish(cell, v);
                 Val::UNIT

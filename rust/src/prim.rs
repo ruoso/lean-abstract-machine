@@ -355,8 +355,8 @@ fn small_bin(op: Bin, a: u64, b: u64) -> Option<u64> {
 
 #[inline(always)]
 fn nat_bin(op: Bin, x: &Val, y: &Val) -> Res<Val> {
-    if let (Val::Nat(a), Val::Nat(b)) = (x, y) {
-        if let Some(r) = small_bin(op, *a, *b) {
+    if let (Some(a), Some(b)) = (x.as_nat(), y.as_nat()) {
+        if let Some(r) = small_bin(op, a, b) {
             return Ok(Val::Nat(r));
         }
     }
@@ -368,8 +368,8 @@ fn nat_bin(op: Bin, x: &Val, y: &Val) -> Res<Val> {
 /// call, so that there is little code at each use, which the compiler would take long over.
 #[inline(always)]
 pub fn fast_nat_bin(op: Bin, x: B<'_>, y: B<'_>) -> Res<Val> {
-    if let (B::R(Val::Nat(a)), B::R(Val::Nat(b))) = (x, y) {
-        if let Some(r) = small_bin(op, *a, *b) {
+    if let (Some(a), Some(b)) = (x.as_nat(), y.as_nat()) {
+        if let Some(r) = small_bin(op, a, b) {
             return Ok(Val::Nat(r));
         }
     }
@@ -383,8 +383,8 @@ fn slow_nat_bin(op: Bin, x: B<'_>, y: B<'_>) -> Res<Val> {
 
 #[inline(always)]
 pub fn fast_nat_cmp(op: Cmp, x: B<'_>, y: B<'_>) -> Res<u64> {
-    if let (B::R(Val::Nat(a)), B::R(Val::Nat(b))) = (x, y) {
-        return Ok(op.holds(a.cmp(b)) as u64);
+    if let (Some(a), Some(b)) = (x.as_nat(), y.as_nat()) {
+        return Ok(op.holds(a.cmp(&b)) as u64);
     }
     slow_nat_cmp(op, x, y)
 }
@@ -445,8 +445,8 @@ fn nat_bin_any(op: Bin, x: &Val, y: &Val) -> Res<Val> {
 
 #[inline(always)]
 fn nat_cmp(x: &Val, y: &Val) -> Res<Ordering> {
-    match (x, y) {
-        (Val::Nat(a), Val::Nat(b)) => Ok(a.cmp(b)),
+    match (x.as_nat(), y.as_nat()) {
+        (Some(a), Some(b)) => Ok(a.cmp(&b)),
         _ => nat_cmp_any(x, y),
     }
 }
@@ -464,9 +464,9 @@ fn nat_cmp_any(x: &Val, y: &Val) -> Res<Ordering> {
 
 /// Sign and size.
 fn int_digits(v: &Val) -> Res<(bool, big::Big)> {
-    match v.int()? {
-        Val::Int(n) => Ok((n < 0, big::norm(vec![n.unsigned_abs()]))),
-        Val::BigInt(b) => Ok((*b).clone()),
+    match v.int()?.v() {
+        V::Int(n) => Ok((n < 0, big::norm(vec![n.unsigned_abs()]))),
+        V::BigInt(b) => Ok(b.clone()),
         _ => Err(Trap::notInt),
     }
 }
@@ -483,8 +483,8 @@ fn int_add(a: (bool, &[u64]), b: (bool, &[u64])) -> Val {
 
 fn int_bin(op: IntOp, x: &Val, y: &Val) -> Res<Val> {
     let (x, y) = (x.int()?, y.int()?);
-    if let (Val::Int(a), Val::Int(b)) = (&x, &y) {
-        let (a, b) = (*a as i128, *b as i128);
+    if let (V::Int(a), V::Int(b)) = (x.v(), y.v()) {
+        let (a, b) = (a as i128, b as i128);
         return Ok(Val::int128(match op {
             IntOp::Add => a + b,
             IntOp::Sub => a - b,
@@ -520,8 +520,8 @@ fn int_bin(op: IntOp, x: &Val, y: &Val) -> Res<Val> {
 
 fn int_cmp(x: &Val, y: &Val) -> Res<Ordering> {
     let (x, y) = (x.int()?, y.int()?);
-    if let (Val::Int(a), Val::Int(b)) = (&x, &y) {
-        return Ok(a.cmp(b));
+    if let (V::Int(a), V::Int(b)) = (x.v(), y.v()) {
+        return Ok(a.cmp(&b));
     }
     let ((s, a), (t, b)) = (int_digits(&x)?, int_digits(&y)?);
     Ok(match (s, t) {
@@ -680,14 +680,16 @@ impl<'a> Term<'a> for B<'a> {
     type C = Ctor<'a>;
     #[inline(always)]
     fn ctor_view(self) -> Option<Ctor<'a>> {
-        match self {
-            B::R(Val::Enum(t)) => Some(Ctor::number(*t as u32)),
-            _ => self.as_ctor(),
+        if let B::R(v) = self {
+            if let V::Enum(t) = v.v() {
+                return Some(Ctor::number(t as u32));
+            }
         }
+        self.as_ctor()
     }
     #[inline(always)]
     fn is_zero(self) -> bool {
-        matches!(self, B::N(0) | B::R(Val::Nat(0)))
+        self.as_nat() == Some(0)
     }
     #[inline(always)]
     fn str_bytes(self) -> Option<&'a [u8]> {
@@ -698,10 +700,8 @@ impl<'a> Term<'a> for B<'a> {
             return Some(a == b);
         }
         let (x, y) = (self.v(), y.v());
-        match (&*x, &*y) {
-            (x @ (Val::Nat(_) | Val::BigNat(_)), y @ (Val::Nat(_) | Val::BigNat(_))) => nat_cmp(x, y).ok().map(|o| o.is_eq()),
-            _ => None,
-        }
+        let nat = |v: &Val| matches!(v.v(), V::Nat(_) | V::BigNat(_));
+        if nat(&x) && nat(&y) { nat_cmp(&x, &y).ok().map(|o| o.is_eq()) } else { None }
     }
     #[inline(always)]
     fn files(a: Self, b: Self) -> Option<(F, F)> {
@@ -747,7 +747,11 @@ impl F {
     #[inline(always)]
     fn of(b: B<'_>) -> Option<F> {
         match b {
-            B::M(r, at) | B::R(&Val::Mapped(r, at)) => Some(F::M(r, at)),
+            B::M(r, at) => Some(F::M(r, at)),
+            B::R(v) => match v.v() {
+                V::Mapped(r, at) => Some(F::M(r, at)),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -1158,8 +1162,8 @@ fn scalar_kind(v: &Val) -> Res<(Kind, usize)> {
 /// The view of a constructor, with or without an object.
 #[inline]
 fn ctor_of(v: &Val) -> Res<Ctor<'_>> {
-    match v {
-        Val::Enum(t) => Ok(Ctor::number(*t as u32)),
+    match v.v() {
+        V::Enum(t) => Ok(Ctor::number(t as u32)),
         _ => v.as_ctor().ok_or(Trap::notCtor),
     }
 }
@@ -1168,31 +1172,31 @@ fn ctor_of(v: &Val) -> Res<Ctor<'_>> {
 fn shape(x: &Val) -> Val {
     let x = &*x.view();
     let boxed = |n: u64| Val::plain(0, vec![Val::Nat(n.wrapping_mul(2) + 1)]);
-    let scalars = |b: &[u8]| Val::plain(1, vec![Val::Nat(0), Val::array(vec![]), Val::Bytes(Rc::new(b.to_vec()))]);
+    let scalars = |b: &[u8]| Val::plain(1, vec![Val::Nat(0), Val::array(vec![]), Val::Bytes(b.to_vec())]);
     let other = |kind: &str| Val::plain(7, vec![Val::str(kind.into())]);
-    match x {
-        Val::Nat(n) if *n < 1 << 63 => boxed(*n),
-        Val::Nat(_) | Val::BigNat(_) => Val::plain(5, vec![x.clone()]),
-        Val::Int(n) if (-(1 << 31)..1 << 31).contains(n) => boxed(*n as u32 as u64),
-        Val::Int(n) => Val::plain(if *n < 0 { 6 } else { 5 }, vec![Val::Nat(n.unsigned_abs())]),
-        Val::BigInt(b) => Val::plain(if b.0 { 6 } else { 5 }, vec![Val::big_nat(b.1.clone())]),
-        Val::U8(n) | Val::U16(n) | Val::U32(n) => boxed(*n),
-        Val::U64(n) | Val::Usize(n) | Val::Float(n) => scalars(&n.to_le_bytes()),
-        Val::Float32(n) => scalars(&(*n as u32).to_le_bytes()),
-        Val::Enum(t) => boxed(*t),
-        Val::Erased(_) => boxed(0),
-        Val::Str(_) => Val::plain(4, vec![x.clone()]),
-        Val::Array(_) => Val::plain(2, vec![x.clone()]),
-        Val::Bytes(_) => Val::plain(3, vec![x.clone()]),
-        Val::Clo(_) => other("a closure"),
-        Val::Ref(_) => other("a reference"),
-        Val::Cell(_) => other("a task or promise"),
-        Val::Thunk(_) => other("a thunk"),
+    match x.v() {
+        V::Nat(n) if n < 1 << 63 => boxed(n),
+        V::Nat(_) | V::BigNat(_) => Val::plain(5, vec![x.clone()]),
+        V::Int(n) if (-(1 << 31)..1 << 31).contains(&n) => boxed(n as u32 as u64),
+        V::Int(n) => Val::plain(if n < 0 { 6 } else { 5 }, vec![Val::Nat(n.unsigned_abs())]),
+        V::BigInt(b) => Val::plain(if b.0 { 6 } else { 5 }, vec![Val::big_nat(b.1.clone())]),
+        V::U8(n) | V::U16(n) | V::U32(n) => boxed(n),
+        V::U64(n) | V::Usize(n) | V::Float(n) => scalars(&n.to_le_bytes()),
+        V::Float32(n) => scalars(&(n as u32).to_le_bytes()),
+        V::Enum(t) => boxed(t),
+        V::Erased(_) => boxed(0),
+        V::Str(_) => Val::plain(4, vec![x.clone()]),
+        V::Array(_) => Val::plain(2, vec![x.clone()]),
+        V::Bytes(_) => Val::plain(3, vec![x.clone()]),
+        V::Clo(_) => other("a closure"),
+        V::Ref(_) => other("a reference"),
+        V::Cell(_) => other("a task or promise"),
+        V::Thunk(_) => other("a thunk"),
         _ => match x.as_ctor() {
             Some(c) if c.len() == 0 && c.data.is_empty() => boxed(c.tag as u64),
             Some(c) => Val::plain(
                 1,
-                vec![Val::Nat(c.tag as u64), Val::array((0..c.len()).map(|i| c.field(i).val()).collect()), Val::Bytes(Rc::new(c.data.to_vec()))],
+                vec![Val::Nat(c.tag as u64), Val::array((0..c.len()).map(|i| c.field(i).val()).collect()), Val::Bytes(c.data.to_vec())],
             ),
             None => other("a task or promise"),
         },
@@ -1255,8 +1259,8 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
         UIntNot(ty) => Val::wrap(ty, !x.uint(ty)?),
         UIntNeg(ty) => Val::wrap(ty, x.uint(ty)?.wrapping_neg()),
         UIntLog2(ty) => Val::wrap(ty, x.uint(ty)?.checked_ilog2().unwrap_or(0) as u64),
-        UIntOfNat(ty) => match x {
-            Val::BigNat(b) => Val::wrap(ty, b[0]),
+        UIntOfNat(ty) => match x.v() {
+            V::BigNat(b) => Val::wrap(ty, b[0]),
             _ => Val::wrap(ty, x.small_nat()?.unwrap_or(0)),
         },
         UIntToNat(ty) => Val::Nat(x.uint(ty)?),
@@ -1267,28 +1271,34 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
         FloatIsNaN => Val::bool(x.f64()?.is_nan()),
         FloatIsInf => Val::bool(x.f64()?.is_infinite()),
         FloatOfBits => Val::float(f64::from_bits(x.uint(Ty::U64)?)),
-        FloatToBits => match Val::float(x.f64()?) {
-            Val::Float(b) => Val::num(Ty::U64, b),
-            v => v,
-        },
+        FloatToBits => {
+            let v = Val::float(x.f64()?);
+            match v.v() {
+                V::Float(b) => Val::num(Ty::U64, b),
+                _ => v,
+            }
+        }
         FloatToString => Val::str(format!("{:.6}", x.f64()?)),
         FloatToU64 => Val::num(Ty::U64, x.f64()? as u64),
         FloatOfU64 => Val::float(x.uint(Ty::U64)? as f64),
         FloatRound => Val::float(x.f64()?.round()),
         Float32Neg => Val::float32(-x.f32()?),
         Float32OfBits => Val::float32(f32::from_bits(x.uint(Ty::U32)? as u32)),
-        Float32ToBits => match Val::float32(x.f32()?) {
-            Val::Float32(b) => Val::num(Ty::U32, b),
-            v => v,
-        },
+        Float32ToBits => {
+            let v = Val::float32(x.f32()?);
+            match v.v() {
+                V::Float32(b) => Val::num(Ty::U32, b),
+                _ => v,
+            }
+        }
         Float32OfU64 => Val::float32(x.uint(Ty::U64)? as f32),
-        Tag => match x {
-            x @ Val::BigNat(_) => x.clone(),
+        Tag => match x.v() {
+            V::BigNat(_) => x.clone(),
             _ => Val::Nat(x.branch()?),
         },
-        PromiseResult => match x {
+        PromiseResult => match x.v() {
             // In compiled programs there is something else in it, as a second field.
-            Val::C(o) if o.info().tag() == PROMISE && matches!(o.len(), 1 | 2) => o.fields()[0].clone(),
+            V::C(o) if o.info().tag() == PROMISE && matches!(o.len(), 1 | 2) => o.fields()[0].clone(),
             _ => return Err(Trap::notPromise),
         },
         FirstScalar => Val::num(Ty::U64, read_bytes(ctor_of(x)?.data, 0, 8)?),
@@ -1298,7 +1308,7 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
         StrByteSize => Val::Nat(x.as_str()?.len() as u64),
         StrHash => Val::num(Ty::U64, hash_bytes(x.as_str()?.as_bytes(), 11)),
         StrOfUSize => Val::str(x.uint(Ty::Usize)?.to_string()),
-        StrToBytes => Val::Bytes(Rc::new(x.as_str()?.as_bytes().to_vec())),
+        StrToBytes => Val::Bytes(x.as_str()?.as_bytes().to_vec()),
         StrOfBytes => match String::from_utf8(x.as_bytes()?.to_vec()) {
             Ok(s) => Val::str(s),
             Err(_) => return Err(Trap::outOfRange),
@@ -1314,11 +1324,11 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
         ArrUSize => Val::num(Ty::Usize, x.as_array()?.len() as u64),
         BytesOfArray => {
             let bytes: Res<Vec<u8>> = x.as_array()?.iter().map(|v| Ok(v.uint(Ty::U8)? as u8)).collect();
-            Val::Bytes(Rc::new(bytes?))
+            Val::Bytes(bytes?)
         }
         BytesEmpty => {
             x.small_nat()?;
-            Val::Bytes(Rc::new(vec![]))
+            Val::Bytes(vec![])
         }
         BytesSize => Val::Nat(x.as_bytes()?.len() as u64),
         BytesValid => Val::bool(std::str::from_utf8(x.as_bytes()?).is_ok()),
@@ -1577,10 +1587,7 @@ pub fn consume(p: Prim, args: &mut [Val]) -> Res<Val> {
         (ObjSetTag, [x, y]) => {
             ctor_of(x)?;
             let tag = y.small_nat()?.filter(|t| *t < 1 << 16).ok_or(Trap::tooLarge)? as u32;
-            match x {
-                Val::Enum(t) => *t = tag as u64,
-                _ => x.parts_mut().ok_or(Trap::notCtor)?.0.set_tag(tag),
-            }
+            x.set_tag(tag)?;
             Ok(take(x))
         }
         (ObjSetScalar, [x, kind, word, offset, v]) => {
