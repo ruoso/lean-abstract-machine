@@ -399,6 +399,32 @@ pub fn fast_uint_bin(ty: Ty, op: Bin, a: u64, b: u64) -> Res<u64> {
     Ok(uint_bin(ty, op, a, b) & ty.mask())
 }
 
+/// Operations on fixed-width numbers that compiled programs keep in registers: without values.
+#[inline(always)]
+pub fn fast_uint_cast(to: Ty, x: u64) -> Res<u64> {
+    Ok(x & to.mask())
+}
+#[inline(always)]
+pub fn fast_uint_to_nat(x: u64) -> Res<Val> {
+    Ok(Val::Nat(x))
+}
+#[inline(always)]
+pub fn fast_mix_hash(a: u64, b: u64) -> Res<u64> {
+    Ok(mix_hash(a, b))
+}
+#[inline(always)]
+pub fn fast_mix_hash32(a: u64, b: u64) -> Res<u64> {
+    Ok(mix_hash32(a as u32, b as u32) as u64)
+}
+#[inline(always)]
+pub fn fast_sint_cmp(ty: Ty, op: Cmp, a: u64, b: u64) -> Res<u64> {
+    Ok(op.holds(signed(ty, a).cmp(&signed(ty, b))) as u64)
+}
+#[inline(always)]
+pub fn fast_sint_bin(ty: Ty, op: Bin, a: u64, b: u64) -> Res<u64> {
+    Ok(sint_bin_u64(ty, op, a, b))
+}
+
 /// The first scalar of a constructor: where Lean keeps what it knows of an expression, which is
 /// read very often, also of expressions in files.
 #[inline(always)]
@@ -579,6 +605,11 @@ fn signed(ty: Ty, n: u64) -> i64 {
 }
 
 fn sint_bin(ty: Ty, op: Bin, a: u64, b: u64) -> Val {
+    Val::num(ty, sint_bin_u64(ty, op, a, b))
+}
+
+#[inline(always)]
+fn sint_bin_u64(ty: Ty, op: Bin, a: u64, b: u64) -> u64 {
     let (x, y) = (signed(ty, a), signed(ty, b));
     let r = match op {
         Bin::Div => x.checked_div(y).unwrap_or(if y == 0 { 0 } else { x }),
@@ -586,7 +617,7 @@ fn sint_bin(ty: Ty, op: Bin, a: u64, b: u64) -> Val {
         Bin::Shr => x >> y.rem_euclid(ty.bits() as i64),
         _ => uint_bin(ty, op, a, b) as i64,
     };
-    Val::wrap(ty, r as u64)
+    r as u64 & ty.mask()
 }
 
 /// The lowest 64 bits in two's complement.

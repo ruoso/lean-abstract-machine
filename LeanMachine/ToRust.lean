@@ -150,6 +150,12 @@ def fast : Prim → Option String
   | .natCmp op => some s!"fast_nat_cmp({constant op}, x0, x1)"
   | .uintBin t op => some s!"fast_uint_bin({tyName t}, {constant op}, x0, x1)"
   | .uintCmp _ op => some s!"fast_uint_cmp({constant op}, x0, x1)"
+  | .uintCast _ t => some s!"fast_uint_cast({tyName t}, x0)"
+  | .uintToNat _ => some "fast_uint_to_nat(x0)"
+  | .mixHash => some "fast_mix_hash(x0, x1)"
+  | .mixHash32 => some "fast_mix_hash32(x0, x1)"
+  | .sintCmp t op => some s!"fast_sint_cmp({tyName t}, {constant op}, x0, x1)"
+  | .sintBin t op => some s!"fast_sint_bin({tyName t}, {constant op}, x0, x1)"
   | .firstScalar => some "fast_first_scalar(x0)"
   | _ => none
 
