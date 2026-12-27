@@ -1,5 +1,6 @@
 import Lean
 import LeanMachine.Address
+import LeanMachine.Proofs
 
 /-!
 # The files that a program can read and write
@@ -149,6 +150,7 @@ def openFile (p : @& String) (mode : UInt8) : IO Handle := do
     | .dir => throw (.inappropriateType (some p) 21 "is a directory")
     | .none => noFile p
   -- `IO.FS.Mode.write` and `writeNew`.
+  Proofs.ensure
   let some file := (← outputsRef.get).idxOf? p | throw (.permissionDenied (some p) 13 "the abstract machine cannot write this file")
   if mode != 1 && mode != 2 then throw (.permissionDenied (some p) 13 "the abstract machine can only write this file")
   return { file, pos := ← IO.mkRef 0 }
@@ -304,6 +306,7 @@ when it writes a module. Closures are not supported either. -/
 unsafe def saveRegion (fname : @& System.FilePath) (key : @& Name) (data : @& Obj)
     (depRegions : @& Array Region) (prev : Option Compactor) (allowClosures : Bool) : IO Compactor := do
   let fail (why : String) : IO.Error := .userError s!"failed to write '{fname}': {why}"
+  Proofs.ensure
   let some k := (← outputsRef.get).idxOf? fname.toString
     | throw (fail "the abstract machine can only write the files that the host opened for it")
   if !depRegions.isEmpty then throw (fail "objects of other files are not supported")

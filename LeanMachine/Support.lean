@@ -2,6 +2,7 @@ import LeanMachine.Kernel
 import Lean4Lean.Environment
 import LeanMachine.InstantiateMVars
 import LeanMachine.Files
+import LeanMachine.Proofs
 
 /-!
 # Lean replacements for C functions
@@ -609,16 +610,41 @@ def byteSliceBeq (a b : @& ByteSlice) : Bool := Id.run do
 @[extern "lean_elab_environment_update_base_after_kernel_add"]
 opaque updateBase (env : Environment) (kenv : Kernel.Environment) : Environment
 
+open Lean4Lean Lean4Lean.TypeChecker in
+/-- The part of `Lean4Lean.addTheorem` that checks a theorem's statement. -/
+def checkStatement (env : Kernel.Environment) (v : TheoremVal) : Except Kernel.Exception Unit :=
+  M.run env (safety := .safe) (lctx := {}) (lparams := v.levelParams) (fuel := {}) do
+    checkConstantVal env v.toConstantVal
+    if !(← isProp v.type) then
+      throw <| .thmTypeIsNotProp env v.name v.type
+
+/-- Add a declaration, and check a theorem's proof in a task of its own: see `LeanMachine.Proofs`. -/
+unsafe def addLaterImpl (env : Kernel.Environment) (d : @& Declaration) :
+    Except Kernel.Exception Kernel.Environment :=
+  unsafeBaseIO do
+    match d with
+    | .thmDecl v =>
+      if !(← Proofs.deferRef.get) then return Lean4Lean.addDecl env d
+      if let .error e := checkStatement env v then return .error e
+      let t := Task.spawn fun _ => (Lean4Lean.addTheorem env v).map fun _ => ()
+      Proofs.pending.modify (·.push t)
+      return .ok (env.addConst (.thmInfo v))
+    | d => return Lean4Lean.addDecl env d
+
+@[implemented_by addLaterImpl]
+opaque addLater (env : Kernel.Environment) (d : @& Declaration) :
+    Except Kernel.Exception Kernel.Environment
+
 /-- Lean limits the time and the depth of the recursion. The checker has limits of its own. -/
 def kernelAddDecl (env : Kernel.Environment) (_ _ : USize) (d : @& Declaration)
     (_ : @& Option IO.CancelToken) : Except Kernel.Exception Kernel.Environment :=
-  Lean4Lean.addDecl env d
+  addLater env d
 def kernelAddUnchecked (env : Kernel.Environment) (d : @& Declaration) :
     Except Kernel.Exception Kernel.Environment :=
   Lean4Lean.addDecl env d (check := false)
 def elabAddDecl (env : Environment) (_ _ : USize) (d : @& Declaration)
     (_ : @& Option IO.CancelToken) : Except Kernel.Exception Environment :=
-  updateBase env <$> Lean4Lean.addDecl env.toKernelEnv d
+  updateBase env <$> addLater env.toKernelEnv d
 def elabAddUnchecked (env : Environment) (d : @& Declaration) : Except Kernel.Exception Environment :=
   updateBase env <$> Lean4Lean.addDecl env.toKernelEnv d (check := false)
 

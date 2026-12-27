@@ -77,6 +77,9 @@ structure Outputs where
   ilean? : Option System.FilePath := none
   c? : Option System.FilePath := none
   export? : Option System.FilePath := none
+  /-- Whether proofs are checked in tasks of their own: see `LeanMachine.Proofs`. Only on the
+  machine: Lean's own kernel does not. -/
+  deferProofs : Bool := false
 
 /-- Compile a Lean file, and write what it declares in the format of proof checkers. -/
 unsafe def compileFile (input : String) (out : Outputs := {}) : IO Export.State := do
@@ -85,9 +88,22 @@ unsafe def compileFile (input : String) (out : Outputs := {}) : IO Export.State 
   let h ← IO.ofExcept (Header.parse line)
   let fileName := h.file?.getD (h.module.toString ++ ".lean")
   Lean.enableInitializersExecution
-  let some env ← Lean.Elab.runFrontend source {} fileName h.module (oleanFileName? := out.olean?)
+  let frontend := Lean.Elab.runFrontend source {} fileName h.module (oleanFileName? := out.olean?)
       (ileanFileName? := out.ilean?) (jsonOutput := h.json) (setup? := h.setup?)
-    | throw (.userError "the file has errors")
+  -- With proofs checked in tasks of their own, and what Lean prints held back until they are all
+  -- accepted. If one is not, again with each in the kernel's chain, to report it as Lean does.
+  let r ← if !out.deferProofs then frontend else do
+    Proofs.deferRef.set true
+    let (printed, r) ← IO.FS.withIsolatedStreams frontend.toBaseIO
+    Proofs.deferRef.set false
+    if ← Proofs.rejected then
+      Proofs.pending.set #[]
+      Lean.enableInitializersExecution
+      frontend
+    else
+      IO.print printed
+      IO.ofExcept r
+  let some env := r | throw (.userError "the file has errors")
   if let some c := out.c? then
     let code ← (Compiler.LCNF.emitC h.module).toIO' { fileName, fileMap := default } { env }
     IO.FS.writeFile c code
@@ -136,6 +152,7 @@ unsafe def compileWith (input : String) (files : Array Files.File)
   let has (p? : Option System.FilePath) := p?.filter (outputs.contains ·.toString)
   let n := outputNames
   leftover.set (← compileFile input
-    { olean? := has n.olean?, ilean? := has n.ilean?, c? := has n.c?, export? := has n.export? })
+    { olean? := has n.olean?, ilean? := has n.ilean?, c? := has n.c?, export? := has n.export?,
+      deferProofs := true })
 
 end LeanMachine.Compile
