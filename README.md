@@ -191,6 +191,7 @@ Without `--read`, a file can read nothing besides its imports. Each request, and
 | [`docs/SHARED-STATE.md`](docs/SHARED-STATE.md) | What Lean and Mathlib share between tasks today, and how it fits |
 | [`docs/UPGRADING.md`](docs/UPGRADING.md) | How the project follows Lean upstream: what depends on Lean's version, and the steps of a bump |
 | [`docs/PRECOMPILE.md`](docs/PRECOMPILE.md) | An idea for later: translating modules beyond Lean's own, such as Mathlib's tactics, which are interpreted today |
+| [`docs/VALUES.md`](docs/VALUES.md) | A proposal: values in one word, as in Lean's runtime, and what has to be decided first |
 | [`Core.lean`](LeanMachine/Core.lean), [`Value.lean`](LeanMachine/Value.lean), [`Prim.lean`](LeanMachine/Prim.lean) | The instruction set, its values and its primitive operations |
 | [`Run.lean`](LeanMachine/Run.lean) | Runners: several schedules, and a fast one proved to be a run of the machine |
 | [`FromIR.lean`](LeanMachine/FromIR.lean), [`Load.lean`](LeanMachine/Load.lean) | Translation from Lean's compiler IR, and building one program from all of Lean |
