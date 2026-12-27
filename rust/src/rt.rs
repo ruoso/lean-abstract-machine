@@ -5,7 +5,7 @@
 //! trap ends the process.
 
 pub use crate::image::Sys;
-pub use crate::prim::{look, look1, look2, look3, Bin, Cmp, IntOp, Prim};
+pub use crate::prim::{fast_nat_bin, fast_nat_cmp, fast_uint_bin, fast_uint_cmp, look, look1, look2, look3, Bin, Cmp, IntOp, Prim};
 pub use crate::val::*;
 use crate::image::Index;
 use crate::threads::{lock, Lazy, Shared, Slot};

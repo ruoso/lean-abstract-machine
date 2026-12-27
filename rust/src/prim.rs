@@ -285,13 +285,17 @@ impl Prim {
 }
 
 impl Cmp {
-    #[inline]
-    fn of(self, o: Ordering) -> Val {
-        Val::bool(match self {
+    #[inline(always)]
+    fn holds(self, o: Ordering) -> bool {
+        match self {
             Cmp::Eq => o.is_eq(),
             Cmp::Lt => o.is_lt(),
             Cmp::Le => o.is_le(),
-        })
+        }
+    }
+    #[inline]
+    fn of(self, o: Ordering) -> Val {
+        Val::bool(self.holds(o))
     }
 }
 
@@ -332,26 +336,72 @@ fn nat_bin_slow(op: Bin, x: &Val, y: &Val) -> Res<Val> {
     }))
 }
 
+/// An operation on two small natural numbers, unless the result is not one.
+#[inline(always)]
+fn small_bin(op: Bin, a: u64, b: u64) -> Option<u64> {
+    match op {
+        Bin::Add => a.checked_add(b),
+        Bin::Sub => Some(a.saturating_sub(b)),
+        Bin::Mul => a.checked_mul(b),
+        Bin::Div => Some(a.checked_div(b).unwrap_or(0)),
+        Bin::Mod => Some(a.checked_rem(b).unwrap_or(a)),
+        Bin::And => Some(a & b),
+        Bin::Or => Some(a | b),
+        Bin::Xor => Some(a ^ b),
+        Bin::Shr => Some(if b < 64 { a >> b } else { 0 }),
+        Bin::Shl | Bin::Pow | Bin::Gcd => None,
+    }
+}
+
 #[inline(always)]
 fn nat_bin(op: Bin, x: &Val, y: &Val) -> Res<Val> {
     if let (Val::Nat(a), Val::Nat(b)) = (x, y) {
-        let r = match op {
-            Bin::Add => a.checked_add(*b),
-            Bin::Sub => Some(a.saturating_sub(*b)),
-            Bin::Mul => a.checked_mul(*b),
-            Bin::Div => Some(a.checked_div(*b).unwrap_or(0)),
-            Bin::Mod => Some(a.checked_rem(*b).unwrap_or(*a)),
-            Bin::And => Some(a & b),
-            Bin::Or => Some(a | b),
-            Bin::Xor => Some(a ^ b),
-            Bin::Shr => Some(if *b < 64 { a >> b } else { 0 }),
-            Bin::Shl | Bin::Pow | Bin::Gcd => None,
-        };
-        if let Some(r) = r {
+        if let Some(r) = small_bin(op, *a, *b) {
             return Ok(Val::Nat(r));
         }
     }
     nat_bin_any(op, x, y)
+}
+
+/// For compiled programs, the operations on numbers that are mostly a few instructions. Only the
+/// usual case is where they are used: the operands then stay in registers. Anything else is one
+/// call, so that there is little code at each use, which the compiler would take long over.
+#[inline(always)]
+pub fn fast_nat_bin(op: Bin, x: B<'_>, y: B<'_>) -> Res<Val> {
+    if let (B::R(Val::Nat(a)), B::R(Val::Nat(b))) = (x, y) {
+        if let Some(r) = small_bin(op, *a, *b) {
+            return Ok(Val::Nat(r));
+        }
+    }
+    slow_nat_bin(op, x, y)
+}
+
+#[inline(never)]
+fn slow_nat_bin(op: Bin, x: B<'_>, y: B<'_>) -> Res<Val> {
+    nat_bin(op, &x.v(), &y.v())
+}
+
+#[inline(always)]
+pub fn fast_nat_cmp(op: Cmp, x: B<'_>, y: B<'_>) -> Res<u64> {
+    if let (B::R(Val::Nat(a)), B::R(Val::Nat(b))) = (x, y) {
+        return Ok(op.holds(a.cmp(b)) as u64);
+    }
+    slow_nat_cmp(op, x, y)
+}
+
+#[inline(never)]
+fn slow_nat_cmp(op: Cmp, x: B<'_>, y: B<'_>) -> Res<u64> {
+    Ok(op.holds(nat_cmp(&x.v(), &y.v())?) as u64)
+}
+
+#[inline(always)]
+pub fn fast_uint_bin(ty: Ty, op: Bin, a: u64, b: u64) -> Res<u64> {
+    Ok(uint_bin(ty, op, a, b) & ty.mask())
+}
+
+#[inline(always)]
+pub fn fast_uint_cmp(op: Cmp, a: u64, b: u64) -> Res<u64> {
+    Ok(op.holds(a.cmp(&b)) as u64)
 }
 
 #[inline(never)]

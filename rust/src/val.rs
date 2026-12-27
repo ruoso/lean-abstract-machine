@@ -555,7 +555,11 @@ impl Val {
     pub fn as_ctor(&self) -> Option<Ctor<'_>> {
         match self.parts() {
             Some((h, fs)) => Some(Ctor { tag: h.tag(), id: h.id(), data: h.scalars.bytes(), fs: Fs::R(fs) }),
-            None => self.mapped_ctor(),
+            // Mostly a constructor without fields: there is nothing to call for.
+            None => match self {
+                Val::Mapped(..) => self.mapped_ctor(),
+                _ => None,
+            },
         }
     }
     #[inline(never)]
@@ -1153,7 +1157,10 @@ impl<'a> B<'a> {
     pub fn branch_in(c: &Option<Ctor<'a>>, x: B<'a>) -> Res<u64> {
         match c {
             Some(c) => Ok(c.tag as u64),
-            None => x.branch(),
+            None => match x {
+                B::R(Val::Enum(n)) => Ok(*n),
+                _ => x.branch(),
+            },
         }
     }
     /// A constructor, but not one without fields or scalars that is a number.

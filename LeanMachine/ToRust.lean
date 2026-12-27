@@ -141,6 +141,17 @@ def primParams (p : Prim) (n : Nat) : Array (Option IntTy) :=
   | .arrSet t => #[none, t, none]
   | _ => .replicate n none
 
+/-- The operations that mostly take a few instructions, those on small numbers: what to call
+instead, which has only that case where it is used. Their functions are always put where they are
+used, so that their operands can stay in registers. The compiler otherwise often leaves them as
+calls, which pass every operand through memory. -/
+def fast : Prim → Option String
+  | .natBin op => some s!"fast_nat_bin({constant op}, x0, x1)"
+  | .natCmp op => some s!"fast_nat_cmp({constant op}, x0, x1)"
+  | .uintBin t op => some s!"fast_uint_bin({tyName t}, {constant op}, x0, x1)"
+  | .uintCmp _ op => some s!"fast_uint_cmp({constant op}, x0, x1)"
+  | _ => none
+
 /-- A Rust function for one operation. The compiler sees which one it is, and so makes no more
 code than that operation needs. -/
 def primFn (id : Nat) (p : Prim) (n : Nat) : String :=
@@ -159,7 +170,10 @@ def primFn (id : Nat) (p : Prim) (n : Nat) : String :=
   let (ret, call) := match primRep p with
     | some t => ("u64", s!"uint({tyName t}, {call})")
     | none => ("Val", call)
-  s!"#[inline]\nfn p{id}({", ".intercalate params.toList}) -> Res<{ret}> \{\n{call}\n}\n"
+  let (inline, call) := match fast p with
+    | some f => ("#[inline(always)]", f)
+    | none => ("#[inline]", call)
+  s!"{inline}\nfn p{id}({", ".intercalate params.toList}) -> Res<{ret}> \{\n{call}\n}\n"
 
 def sysRep : Sys → Option IntTy
   | .addr => some .usize
