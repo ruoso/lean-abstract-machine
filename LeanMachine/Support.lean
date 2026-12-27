@@ -512,6 +512,11 @@ unsafe def hasLooseBVar (e : @& Expr) (i : @& Nat) : Bool :=
         else some (.bvar (i - n))
       | _ => none) e 0).run' {}
 
+/-- The machine's operation `instantiate`: `instantiateCore` with `vs`, from the last if `rev`, or
+`none` where it leaves it to `instantiateCore`. Only on the machine. -/
+@[extern "lean_machine_instantiate"] opaque instantiatePrim (e : Expr) (vs : Array Expr) (rev : Bool) :
+  Option Expr
+
 unsafe def instantiate1 (e v : @& Expr) : Expr := instantiateCore e 1 fun _ => v
 unsafe def instantiate (e : @& Expr) (vs : @& Array Expr) : Expr :=
   instantiateCore e vs.size fun i => vs[i]!
@@ -523,6 +528,25 @@ unsafe def instantiateRange (e : @& Expr) (b n : @& Nat) (vs : @& Array Expr) : 
 unsafe def instantiateRevRange (e : @& Expr) (b n : @& Nat) (vs : @& Array Expr) : Expr :=
   if b > n || n > vs.size then panic! "invalid range for Expr.instantiateRevRange"
   else instantiateCore e (n - b) fun i => vs[n - 1 - i]!
+
+/-! The same by the machine's operation, and by `instantiateCore` where it leaves them to it. These
+are the machine's; the ones above stay for Lean's own runtime, which has no such operation. -/
+
+@[inline] unsafe def instantiateBy (e : @& Expr) (vs : Array Expr) (rev : Bool) : Expr :=
+  if vs.size = 0 || e.looseBVarRange = 0 then e
+  else match instantiatePrim e vs rev with
+    | some r => r
+    | none => instantiateCore e vs.size fun i => if rev then vs[vs.size - 1 - i]! else vs[i]!
+
+unsafe def instantiate1Fast (e v : @& Expr) : Expr := instantiateBy e #[v] false
+unsafe def instantiateFast (e : @& Expr) (vs : @& Array Expr) : Expr := instantiateBy e vs false
+unsafe def instantiateRevFast (e : @& Expr) (vs : @& Array Expr) : Expr := instantiateBy e vs true
+unsafe def instantiateRangeFast (e : @& Expr) (b n : @& Nat) (vs : @& Array Expr) : Expr :=
+  if b > n || n > vs.size then panic! "invalid range for Expr.instantiateRange"
+  else instantiateBy e (vs.extract b n) false
+unsafe def instantiateRevRangeFast (e : @& Expr) (b n : @& Nat) (vs : @& Array Expr) : Expr :=
+  if b > n || n > vs.size then panic! "invalid range for Expr.instantiateRevRange"
+  else instantiateBy e (vs.extract b n) true
 
 unsafe def abstractRange (e : @& Expr) (n : @& Nat) (xs : @& Array Expr) : Expr :=
   if !e.hasFVar && !e.hasMVar then e

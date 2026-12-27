@@ -1,4 +1,5 @@
 import Std.Data.HashSet
+import Std.Data.HashMap
 import LeanMachine.Prim
 import LeanMachine.Functions
 
@@ -70,6 +71,9 @@ inductive Sys where
   (`Functions.lean`), as the name, its number of arguments and a closure of it, if one of the
   modules has it. -/
   | findFunction
+  /-- Lean's `Expr.instantiate`: given a term, an array to substitute and whether from its last,
+  `some` of the result, or `none` where the machine leaves it to `instantiateCore`. -/
+  | instantiate
   deriving Repr, BEq
 
 inductive Expr where
@@ -425,6 +429,188 @@ def addrOf (v : Val) (ids : Nat) : Val × Nat :=
   | .erased => (.uint .usize 1, ids)
   | _ => fresh
 
+/-! ## The operation `instantiate`
+
+Lean's `Expr.instantiate`, as `LeanMachine.Support.instantiateCore` does it: the same traversal,
+the same cache, the same results. A term is told apart by its allocation number, as
+`ptrAddrUnsafe` tells it apart; each term made gets the next one, children before their parent,
+and the `some` around the result last. Where `instantiateCore` would need anything else (a large
+number, too many bound variables, a term without an allocation number) the operation gives up
+(`none`), and the program goes on with `instantiateCore`; the allocation numbers it used until then
+stay used. `rust/src/instantiate.rs` is the same, step for step. -/
+
+namespace Inst
+
+/-- Allocation numbers; an error is giving up. -/
+abbrev M := ExceptT Unit (StateM Nat)
+
+instance : MonadLiftT Option M where
+  monadLift | some a => pure a | none => throw ()
+
+def make (tag : Nat) (fs : Array Val) (s : ByteArray) : M Val :=
+  modifyGet fun i => (.ctor tag fs s (i + 1), i + 1)
+
+def ctorOf : Val → Option (Nat × Array Val × ByteArray × Nat)
+  | .ctor t fs s id => some (t, fs, s, id)
+  | _ => none
+
+def idOf (id : Nat) : Option Nat := if id = 0 then none else some id
+
+def dataOf (s : ByteArray) : Option UInt64 := (readBytes s 0 8).toOption
+def range (d : UInt64) : Nat := (d >>> 44).toNat
+def depth (d : UInt64) : UInt64 := (d >>> 32) &&& 255
+def flags (d : UInt64) : UInt64 := d &&& ((15 : UInt64) <<< 40)
+
+def le (d : UInt64) : ByteArray := ⟨(Array.range 8).map fun i => (d >>> (8 * i).toUInt64).toUInt8⟩
+
+def mkData (h : UInt32) (range : Nat) (depth flags : UInt64) : Option UInt64 :=
+  if range > 1048575 then none
+  else some (h.toUInt64 ||| (min depth 255 <<< 32) ||| flags ||| (range.toUInt64 <<< 44))
+
+/-- Whether `x` is the same term as `y`. -/
+def same (x y : Val) : Option Bool := do
+  let (_, _, _, i) ← ctorOf x
+  let (_, _, _, j) ← ctorOf y
+  return (← idOf i) == (← idOf j)
+
+/-- A natural number below 2^64, as the runtime reads one (`B::small_nat`). -/
+def smallNat : Val → Option Nat
+  | .nat n => if n < 2 ^ 64 then some n else none
+  | .ctor t #[] _ _ => some t
+  | .erased => some 0
+  | _ => none
+
+def bvar (i : Nat) : M Val := do
+  if i ≥ 2 ^ 62 then throw ()
+  let d ← mkData (mixHash 7 i.toUInt64).toUInt32 (i + 1) 0 0
+  make 0 #[.nat i] (le d)
+
+def nameHash (n : Val) : Option UInt64 := do
+  if let .nat 0 := n then return 1723
+  let (_, fs, s, _) ← ctorOf n
+  if fs.isEmpty then return 1723
+  (readBytes s 0 8).toOption
+
+inductive Leaf where
+  | inst (subst : Array Val) (rev : Bool)
+  | lift (s d : Nat)
+
+def Leaf.skip : Leaf → UInt64 → Nat → Bool
+  | .inst .., d, o => o ≥ range d
+  | .lift s _, d, o => s + o ≥ range d
+
+abbrev Run := StateT (Std.HashMap (Nat × Nat) Val) M
+
+mutual
+
+partial def lift (e : Val) (s d : Nat) : M Val := do
+  let (_, _, sc, _) ← ctorOf e
+  let dd ← dataOf sc
+  if d = 0 || s ≥ range dd then return e
+  (go (.lift s d) e 0).run' {}
+
+partial def go (leaf : Leaf) (e : Val) (o : Nat) : Run Val := do
+  let (tag, fs, sc, id) ← ctorOf e
+  let d ← dataOf sc
+  if leaf.skip d o then return e
+  let key := (← idOf id, o)
+  if let some r := (← get)[key]? then return r
+  let r ← node leaf e tag fs sc o
+  modify (·.insert key r)
+  return r
+
+partial def node (leaf : Leaf) (e : Val) (tag : Nat) (fs : Array Val) (sc : ByteArray) (o : Nat) :
+    Run Val := do
+  let field (i : Nat) : Run Val := fs[i]?
+  let data (x : Val) : Run UInt64 := do let (_, _, s, _) ← ctorOf x; dataOf s
+  let sameAs (x y : Val) : Run Bool := same x y
+  let isCtor (x : Val) : Run Unit := do let _ ← ctorOf x
+  match tag with
+  | 0 =>
+    let i ← smallNat (← field 0)
+    match leaf with
+    | .inst subst rev =>
+      let n := subst.size
+      if i < o then return e
+      else if i < o + n then
+        let k := i - o
+        let v ← if rev then subst[n - 1 - k]? else subst[k]?
+        lift v 0 o
+      else bvar (i - n)
+    | .lift s d => if i ≥ s + o then bvar (i + d) else return e
+  | 5 =>
+    let f ← field 0; let a ← field 1
+    isCtor f; isCtor a
+    let f2 ← go leaf f o
+    let a2 ← go leaf a o
+    if ← sameAs f2 f then if ← sameAs a2 a then return e
+    let df ← data f2; let da ← data a2
+    let dep := max (depth df) (depth da) + 1
+    let r := max (range df) (range da)
+    let h := mixHash32 df.toUInt32 da.toUInt32
+    let nd := flags (df ||| da) ||| h.toUInt64 ||| (min dep 255 <<< 32) ||| (r.toUInt64 <<< 44)
+    make 5 #[f2, a2] (le nd)
+  | 6 | 7 =>
+    let n ← field 0; let t ← field 1; let b ← field 2
+    isCtor t; isCtor b
+    let t2 ← go leaf t o
+    let b2 ← go leaf b (o + 1)
+    if ← sameAs t2 t then if ← sameAs b2 b then return e
+    let dt ← data t2; let db ← data b2
+    let h := mixHash32 (mixHash32 (if tag = 6 then 29 else 31) dt.toUInt32) db.toUInt32
+    let nd ← mkData h (max (range dt) (range db - 1)) (max (depth dt) (depth db) + 1) (flags (dt ||| db))
+    let bi ← sc[8]?
+    make tag #[n, t2, b2] ((le nd).push bi)
+  | 8 =>
+    let n ← field 0; let t ← field 1; let v ← field 2; let b ← field 3
+    isCtor t; isCtor v; isCtor b
+    let t2 ← go leaf t o
+    let v2 ← go leaf v o
+    let b2 ← go leaf b (o + 1)
+    if ← sameAs t2 t then if ← sameAs v2 v then if ← sameAs b2 b then return e
+    let dt ← data t2; let dv ← data v2; let db ← data b2
+    let nondep ← sc[8]?
+    let h := mixHash32 (mixHash32 (mixHash32 (if nondep != 0 then 41 else 37) dt.toUInt32) dv.toUInt32)
+      db.toUInt32
+    let r := max (max (range dt) (range dv)) (range db - 1)
+    let nd ← mkData h r (max (max (depth dt) (depth dv)) (depth db) + 1) (flags (dt ||| dv ||| db))
+    make 8 #[n, t2, v2, b2] ((le nd).push nondep)
+  | 10 =>
+    let k ← field 0; let b ← field 1
+    isCtor b
+    let b2 ← go leaf b o
+    if ← sameAs b2 b then return e
+    let db ← data b2
+    let nd ← mkData (mixHash32 19 db.toUInt32) (range db) (depth db + 1) (flags db)
+    make 10 #[k, b2] (le nd)
+  | 11 =>
+    let s ← field 0; let i ← field 1; let b ← field 2
+    isCtor b
+    let b2 ← go leaf b o
+    if ← sameAs b2 b then return e
+    let db ← data b2
+    let hs ← nameHash s
+    let hi ← smallNat i
+    let h := mixHash32 (mixHash 23 (mixHash hs hi.toUInt64)).toUInt32 db.toUInt32
+    let nd ← mkData h (range db) (depth db + 1) (flags db)
+    make 11 #[s, i, b2] (le nd)
+  | _ => return e
+
+end
+
+/-- `instantiate` with `vs`, from the last if `rev`: `some` of the result, or `none`. -/
+def run (e : Val) (vs : Array Val) (rev : Bool) (ids : Nat) : Val × Nat :=
+  let act : M Val := do
+    let (_, _, sc, _) ← ctorOf e
+    let d ← dataOf sc
+    let r ← if vs.isEmpty || range d = 0 then pure e else (go (.inst vs rev) e 0).run' {}
+    make 1 #[r] .empty
+  match act.run.run ids with
+  | (.ok v, ids) => (v, ids)
+  | (.error _, ids) => (.ctor 0 #[], ids)
+
+end Inst
+
 def Sys.eval (t : TaskId) (op : Sys) (args : Array Val) (ids : Nat) (h : Heap) :
     Except CoreTrap (Val × Nat × Heap) :=
   match op, args with
@@ -494,6 +680,9 @@ def Sys.eval (t : TaskId) (op : Sys) (args : Array Val) (ids : Nat) (h : Heap) :
     let fs ← fs.array?; let n ← n.nat?
     return (.ctor (← tag.nat?) fs (if n = 0 then .empty else zeros n) (ids + 1), ids + 1, h)
   | .endInit, #[] => .ok (.unit, ids, { h with initialized := true })
+  | .instantiate, #[e, vs, rev] => do
+    let (r, ids) := Inst.run e (← vs.array?) ((← rev.uint? .u8) != 0) ids
+    return (r, ids, h)
   | .findFunction, #[set, n] => do
     match Functions.find h.functions (← set.bytes?) n with
     | none => return (.ctor 0 #[], ids, h)

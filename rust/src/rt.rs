@@ -813,7 +813,26 @@ impl Rt {
                 Val::UNIT
             }
             (Sys::MkCtor, 3) => Val::make(&x, &y, &z, self.ids())?,
+            (Sys::Instantiate, 3) => {
+                let r = crate::instantiate::run(self, x.b(), y.b(), z.branch()? != 0)?;
+                self.done(x);
+                self.done(y);
+                r
+            }
             _ => return self.thread_op(op, n, [x, y]),
         })
+    }
+}
+
+impl crate::instantiate::Alloc for Rt {
+    #[inline]
+    fn make<const N: usize>(&mut self, tag: u32, scalars: &[u8], fields: [Val; N]) -> Val {
+        let head = Head::new(tag, self.id(), Scalars::of(scalars));
+        let mut it = fields.into_iter();
+        Val::ctor(head, N, |_| it.next().unwrap_or_default())
+    }
+    #[inline]
+    fn forget(&mut self, v: Val) {
+        self.done(v)
     }
 }

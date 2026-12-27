@@ -492,6 +492,7 @@ impl<'p> Machine<'p> {
                 Val::UNIT
             }
             (Sys::MkCtor, 3) => Val::make(&x, &y, &z, &mut self.ids)?,
+            (Sys::Instantiate, 3) => crate::instantiate::run(&mut crate::instantiate::Ids(&mut self.ids), x.b(), y.b(), z.branch()? != 0)?,
             _ => return Err(Trap::primArity.into()),
         })
     }

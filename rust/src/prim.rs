@@ -647,7 +647,7 @@ pub fn mix_hash(h: u64, k: u64) -> u64 {
     (h ^ k).wrapping_mul(M)
 }
 
-fn mix_hash32(h: u32, k: u32) -> u32 {
+pub(crate) fn mix_hash32(h: u32, k: u32) -> u32 {
     let k = k.wrapping_mul(0xcc9e2d51);
     let k = (k ^ k >> 15).wrapping_mul(0x1b873593);
     (h ^ k).rotate_left(13).wrapping_mul(5).wrapping_add(0xe6546b64)

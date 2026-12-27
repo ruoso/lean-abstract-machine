@@ -5,6 +5,7 @@
 pub mod big;
 pub mod functions;
 pub mod image;
+mod instantiate;
 pub mod olean;
 pub mod prim;
 #[cfg(feature = "threads")]
