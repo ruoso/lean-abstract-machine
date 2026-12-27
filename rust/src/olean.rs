@@ -49,6 +49,19 @@ pub struct Region {
     index: u32,
 }
 
+thread_local! {
+    /// The large numbers of files that fields refer to, as values, by file and place: a borrowed
+    /// value of a file is one word, which has no room for them (`Region::get`). They are few.
+    static BIGS: std::cell::RefCell<std::collections::HashMap<(u32, u32), &'static Val>> = Default::default();
+}
+
+/// A word of a file, as it is there: a reference to an object, or a natural number.
+#[derive(Clone, Copy)]
+pub enum Raw {
+    M(&'static Region, u32),
+    N(u64),
+}
+
 /// Every file kept, by number: a value of one of its objects is one word, with this number in it.
 /// In blocks that are made when the first file of each is kept.
 const BLOCK: usize = 1 << 12;
@@ -244,33 +257,54 @@ impl Region {
     /// object before it, in this file or an earlier one. So no value can contain itself. The caller
     /// has checked that the object has this word.
     #[inline(always)]
-    pub fn get(&'static self, at: u32, off: usize) -> B<'static> {
+    pub fn raw(&'static self, at: u32, off: usize) -> Raw {
         let i = at as usize + off;
         let w = match self.bytes.get(i..i + 8) {
             Some(w) => u64::from_le_bytes(w.try_into().unwrap_or_default()),
             None => self.bad("the file is too short"),
         };
         if w & 1 == 1 {
-            return B::N(w >> 1);
+            return Raw::N(w >> 1);
         }
         // Mostly in this file.
         if let Some(a) = w.checked_sub(self.base).filter(|a| a % 8 == 0 && *a >= START as u64 && *a < at as u64) {
-            return B::M(self, a as u32);
+            return Raw::M(self, a as u32);
         }
         self.find(w, at as usize).unwrap_or_else(|| self.bad(&format!("reference to an unknown address {w}")))
+    }
+    /// The same as a borrowed value.
+    #[inline(always)]
+    pub fn get(&'static self, at: u32, off: usize) -> B<'static> {
+        match self.raw(at, off) {
+            Raw::N(n) => B::N(n),
+            Raw::M(r, a) => r.at(a),
+        }
+    }
+    /// The object at `at` as a borrowed value: itself, unless it is a large number.
+    #[inline(always)]
+    pub fn at(&'static self, at: u32) -> B<'static> {
+        if self.bytes.get(at as usize + 7) == Some(&250) {
+            return self.big_ref(at);
+        }
+        B::M(self, at)
+    }
+    #[cold]
+    fn big_ref(&'static self, at: u32) -> B<'static> {
+        let v: &'static Val = BIGS.with(|b| *b.borrow_mut().entry((self.index, at)).or_insert_with(|| Box::leak(Box::new(self.big(at)))));
+        B::R(v)
     }
 
     /// The object at address `w`, which is before `p` if it is in this file.
     #[inline(never)]
-    fn find(&'static self, w: u64, p: usize) -> Option<B<'static>> {
+    fn find(&'static self, w: u64, p: usize) -> Option<Raw> {
         let inside = |r: &Region, stop: usize| {
             let at = w.checked_sub(r.base)?;
             (at % 8 == 0 && at >= START as u64 && at < stop as u64).then_some(at as u32)
         };
         if let Some(at) = inside(self, p) {
-            return Some(B::M(self, at));
+            return Some(Raw::M(self, at));
         }
-        self.deps.iter().find_map(|d| Some(B::M(d, inside(d, d.stop)?)))
+        self.deps.iter().find_map(|d| Some(Raw::M(d, inside(d, d.stop)?)))
     }
 
     /// The string at `at`, which has to be text.
@@ -371,7 +405,10 @@ fn root(r: &'static Region) -> Result<Val, String> {
         return Ok(Val::Nat(r.root >> 1));
     }
     let at = r.find(r.root, r.stop).ok_or_else(|| format!("reference to an unknown address {}", r.root))?;
-    Ok(at.val())
+    Ok(match at {
+        Raw::M(r, a) => r.value(a),
+        Raw::N(n) => Val::Nat(n),
+    })
 }
 
 /// All files, as the array that the program expects. `ids` is the last allocation number in use.

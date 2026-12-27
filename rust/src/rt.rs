@@ -722,18 +722,15 @@ impl Rt {
 
     #[inline(always)]
     fn slot<'a>(&mut self, x: B<'a>) -> &'a Mutex<Option<Val>> {
-        match x {
-            B::R(v) => match v.v() {
-                V::Ref(r) => &r.0,
-                _ => self.stop(Trap::notRef),
-            },
+        match x.v() {
+            V::Ref(r) => &r.0,
             _ => self.stop(Trap::notRef),
         }
     }
 
     #[inline(always)]
     pub fn addr(&mut self, x: B<'_>) -> u64 {
-        x.v().addr(self.ids())
+        x.addr(self.ids())
     }
     #[inline]
     pub fn get_ref(&mut self, x: B<'_>) -> Val {

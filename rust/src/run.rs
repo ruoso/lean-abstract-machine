@@ -519,7 +519,7 @@ impl<'p> Machine<'p> {
         let prog = self.prog;
         macro_rules! at {
             ($x:expr) => {
-                &self.thread.stack[self.base + ($x >> 1) as usize]
+                self.thread.stack[self.base + ($x >> 1) as usize].b()
             };
         }
         macro_rules! get {
@@ -594,12 +594,12 @@ impl<'p> Machine<'p> {
                     push!(v)
                 }
                 Instr::Prim2(Prim::NatBin(op), x, y) => {
-                    let v = prim::fast_nat_bin(op, B::R(at!(x)), B::R(at!(y)))?;
+                    let v = prim::fast_nat_bin(op, at!(x), at!(y))?;
                     forget!(x, y);
                     push!(v)
                 }
                 Instr::Prim2(Prim::NatCmp(op), x, y) => {
-                    let v = Val::bool(prim::fast_nat_cmp(op, B::R(at!(x)), B::R(at!(y)))? != 0);
+                    let v = Val::bool(prim::fast_nat_cmp(op, at!(x), at!(y))? != 0);
                     forget!(x, y);
                     push!(v)
                 }
@@ -615,7 +615,7 @@ impl<'p> Machine<'p> {
                 }
                 Instr::PrimN { p, n, args } => {
                     let uses = &prog.uses[args as usize..args as usize + n as usize];
-                    let vs: Vec<&Val> = uses.iter().map(|x| at!(x)).collect();
+                    let vs: Vec<B<'_>> = uses.iter().map(|x| at!(x)).collect();
                     let v = prim::look(p, &vs)?;
                     for x in uses {
                         forget!(*x);
@@ -636,7 +636,7 @@ impl<'p> Machine<'p> {
                     push!(v)
                 }
                 Instr::ArrGetD(d, xs, i) => {
-                    let v = at!(xs).get_or(B::R(at!(i)), B::R(at!(d)))?;
+                    let v = at!(xs).get_or(at!(i), at!(d))?;
                     forget!(d, xs, i);
                     push!(v)
                 }
@@ -749,11 +749,11 @@ impl<'p> Machine<'p> {
                 }
                 Instr::Drop(x) => take(&mut self.thread.stack[self.base + x as usize]).done(),
                 Instr::SetField { x, i, y } => {
-                    let v = if y >> 1 == x { at!(y).clone() } else { get!(y) };
+                    let v = if y >> 1 == x { at!(y).val() } else { get!(y) };
                     self.thread.stack[self.base + x as usize].set_field(i as usize, v)?;
                 }
                 Instr::SetScalar { width, word, offset, x, y } => {
-                    let v = if y >> 1 == x { at!(y).clone() } else { get!(y) };
+                    let v = if y >> 1 == x { at!(y).val() } else { get!(y) };
                     let x = &mut self.thread.stack[self.base + x as usize];
                     x.set_scalar(word as usize, offset as usize, width as usize, &v)?;
                 }

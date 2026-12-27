@@ -93,6 +93,75 @@ fn too_large() -> ! {
     panic!("an object too large to allocate")
 }
 
+/// An object borrowed from a reference to it, for `'a`: what can be read of it, by value.
+pub struct ObjRef<'a, F> {
+    ptr: NonNull<Header>,
+    _fields: PhantomData<&'a Obj<F>>,
+}
+
+impl<F> Clone for ObjRef<'_, F> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<F> Copy for ObjRef<'_, F> {}
+
+#[cfg(feature = "atomic")]
+unsafe impl<F: Send + Sync> Send for ObjRef<'_, F> {}
+#[cfg(feature = "atomic")]
+unsafe impl<F: Send + Sync> Sync for ObjRef<'_, F> {}
+
+impl<'a, F> ObjRef<'a, F> {
+    #[inline(always)]
+    fn header(self) -> &'a Header {
+        // SAFETY: the object lives while the reference it was borrowed from does, for `'a`.
+        unsafe { self.ptr.as_ref() }
+    }
+    #[inline(always)]
+    pub fn info(self) -> Info {
+        self.header().info
+    }
+    #[inline(always)]
+    pub fn len(self) -> usize {
+        self.header().fields as usize
+    }
+    #[inline(always)]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+    #[inline(always)]
+    fn places(self) -> (*mut F, *mut u8, usize, usize) {
+        let h = self.header();
+        let (n, m) = (h.fields as usize, h.scalars as usize);
+        let (_, at_fields, at_scalars) = layout::<F>(n, m);
+        let p = self.ptr.as_ptr() as *mut u8;
+        // SAFETY: both are within the allocation, which `layout` gave for these numbers.
+        unsafe { (p.add(at_fields) as *mut F, p.add(at_scalars), n, m) }
+    }
+    #[inline(always)]
+    pub fn fields(self) -> &'a [F] {
+        let (fs, _, n, _) = self.places();
+        // SAFETY: `n` fields were written by `new`, and can only change through a `&mut Obj`,
+        // which there is not while this is borrowed.
+        unsafe { std::slice::from_raw_parts(fs, n) }
+    }
+    #[inline(always)]
+    pub fn scalars(self) -> &'a [u8] {
+        let (_, s, _, m) = self.places();
+        // SAFETY: as for the fields.
+        unsafe { std::slice::from_raw_parts(s, m) }
+    }
+    #[inline(always)]
+    pub fn count(self) -> usize {
+        count_get(&self.header().count)
+    }
+    #[inline(always)]
+    pub fn addr(self) -> usize {
+        self.ptr.as_ptr() as usize
+    }
+}
+
 impl<F> Obj<F> {
     /// An object of `fields` fields, `f(i)` for each in order, and `scalars` bytes of scalars, all 0.
     #[inline]
@@ -122,13 +191,18 @@ impl<F> Obj<F> {
         // SAFETY: the header lives as long as a reference to the object.
         unsafe { self.ptr.as_ref() }
     }
+    /// The object, borrowed for as long as this reference.
+    #[inline(always)]
+    pub fn borrow(&self) -> ObjRef<'_, F> {
+        ObjRef { ptr: self.ptr, _fields: PhantomData }
+    }
     #[inline(always)]
     pub fn info(&self) -> Info {
-        self.header().info
+        self.borrow().info()
     }
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.header().fields as usize
+        self.borrow().len()
     }
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
@@ -136,32 +210,20 @@ impl<F> Obj<F> {
     }
     #[inline(always)]
     fn places(&self) -> (*mut F, *mut u8, usize, usize) {
-        let h = self.header();
-        let (n, m) = (h.fields as usize, h.scalars as usize);
-        let (_, at_fields, at_scalars) = layout::<F>(n, m);
-        let p = self.ptr.as_ptr() as *mut u8;
-        // SAFETY: both are within the allocation, which `layout` gave for these numbers.
-        unsafe { (p.add(at_fields) as *mut F, p.add(at_scalars), n, m) }
+        self.borrow().places()
     }
     #[inline(always)]
     pub fn fields(&self) -> &[F] {
-        let (fs, _, n, _) = self.places();
-        // SAFETY: `n` fields were written by `new`, and can only change through `&mut self`.
-        unsafe { std::slice::from_raw_parts(fs, n) }
+        self.borrow().fields()
     }
     #[inline(always)]
     pub fn scalars(&self) -> &[u8] {
-        let (_, s, _, m) = self.places();
-        // SAFETY: as for the fields.
-        unsafe { std::slice::from_raw_parts(s, m) }
+        self.borrow().scalars()
     }
     /// How many references there are to the object.
     #[inline(always)]
     pub fn count(&self) -> usize {
-        #[cfg(not(feature = "atomic"))]
-        return self.header().count.get();
-        #[cfg(feature = "atomic")]
-        return self.header().count.load(std::sync::atomic::Ordering::Acquire);
+        self.borrow().count()
     }
     /// Where the object is in memory: the same for all references to it while one is left.
     #[inline(always)]
@@ -430,12 +492,128 @@ unsafe impl<F: Send + Sync> Send for Word<F> {}
 #[cfg(feature = "atomic")]
 unsafe impl<F: Send + Sync> Sync for Word<F> {}
 
+/// A word borrowed from a `Word` for `'a`, or an immediate one: a copy that is not counted, so it
+/// can be passed by value, in a register, and read as the word is.
+#[repr(transparent)]
+pub struct Ref<'a, F> {
+    ptr: NonNull<Prefix>,
+    _fields: PhantomData<&'a Word<F>>,
+}
+
+impl<F> Clone for Ref<'_, F> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<F> Copy for Ref<'_, F> {}
+
+#[cfg(feature = "atomic")]
+unsafe impl<F: Send + Sync> Send for Ref<'_, F> {}
+#[cfg(feature = "atomic")]
+unsafe impl<F: Send + Sync> Sync for Ref<'_, F> {}
+
+impl<'a, F> Ref<'a, F> {
+    #[inline(always)]
+    const fn of_bits(w: u64) -> Ref<'static, F> {
+        match std::num::NonZeroUsize::new(w as usize) {
+            Some(n) => Ref { ptr: NonNull::without_provenance(n), _fields: PhantomData },
+            None => panic!("a word is never 0"),
+        }
+    }
+    /// A natural number below 2^63, which needs nothing to borrow from.
+    #[inline(always)]
+    pub fn nat(n: u64) -> Option<Ref<'static, F>> {
+        (n < 1 << 63).then(|| Ref::of_bits(n << 1 | 1))
+    }
+    /// An immediate value: see `Word::imm`.
+    #[inline(always)]
+    pub fn imm(kind: u32, n: u64) -> Option<Ref<'static, F>> {
+        (kind < 32 && n < 1 << 57).then(|| Ref::of_bits(n << 7 | (kind as u64) << 2 | 0b10))
+    }
+    #[inline(always)]
+    pub fn bits(self) -> u64 {
+        self.ptr.as_ptr() as usize as u64
+    }
+    #[inline(always)]
+    pub fn is_ptr(self) -> bool {
+        self.bits() & 3 == 0
+    }
+    #[inline(always)]
+    fn kind(self) -> Option<u8> {
+        // SAFETY: a word whose lowest bits are 00 refers to an object, which lives while the word it
+        // was borrowed from does, for `'a`.
+        self.is_ptr().then(|| unsafe { self.ptr.as_ref().kind })
+    }
+    #[inline(always)]
+    pub fn is(self) -> Is<'a, F> {
+        let w = self.bits();
+        if w & 1 == 1 {
+            Is::Nat(w >> 1)
+        } else if w & 2 == 2 {
+            Is::Imm((w >> 2) as u32 & 31, w >> 7)
+        } else {
+            // SAFETY: as for `kind`. Each kind of object starts with the same `Prefix`.
+            unsafe {
+                match self.ptr.as_ref().kind {
+                    CTOR => Is::Obj(ObjRef { ptr: self.ptr.cast::<Header>(), _fields: PhantomData }),
+                    WIDE => {
+                        let o = self.ptr.cast::<WideObj>().as_ref();
+                        Is::Wide(o.sub, o.n)
+                    }
+                    _ => Is::Boxed(self.ptr.cast::<BoxHeader>().as_ref().tag),
+                }
+            }
+        }
+    }
+    /// The constructor it refers to.
+    #[inline(always)]
+    pub fn as_obj(self) -> Option<ObjRef<'a, F>> {
+        (self.kind() == Some(CTOR)).then(|| ObjRef { ptr: self.ptr.cast::<Header>(), _fields: PhantomData })
+    }
+    #[inline(always)]
+    fn boxed_of<T: Payload>(self) -> Option<NonNull<BoxObj<T>>> {
+        if self.kind() != Some(BOXED) {
+            return None;
+        }
+        let p = self.ptr.cast::<BoxObj<T>>();
+        // SAFETY: a boxed object starts with a `BoxHeader`, whatever its payload.
+        let vt = unsafe { p.cast::<BoxHeader>().as_ref().vt };
+        (vt.id == std::any::TypeId::of::<T>()).then_some(p)
+    }
+    /// The boxed value, if it is of type `T`.
+    #[inline(always)]
+    pub fn downcast<T: Payload>(self) -> Option<&'a T> {
+        // SAFETY: the type was checked, and the object lives for `'a`.
+        self.boxed_of::<T>().map(|p| unsafe { &(*p.as_ptr()).value })
+    }
+    /// How many references there are to its object, or 0.
+    #[inline(always)]
+    pub fn count(self) -> usize {
+        // SAFETY: as for `kind`.
+        if self.is_ptr() { count_get(unsafe { &self.ptr.as_ref().count }) } else { 0 }
+    }
+    /// A reference of its own to the same: counted.
+    #[inline(always)]
+    pub fn to_owned(self) -> Word<F> {
+        if self.is_ptr() {
+            // SAFETY: as for `kind`.
+            count_inc(unsafe { &self.ptr.as_ref().count });
+        }
+        Word { ptr: self.ptr, _fields: PhantomData }
+    }
+    #[inline(always)]
+    pub fn ptr_eq(a: Ref<'_, F>, b: Ref<'_, F>) -> bool {
+        a.ptr == b.ptr
+    }
+}
+
 /// What a word is.
 pub enum Is<'a, F> {
     Nat(u64),
     /// The kind and the number of an immediate value.
     Imm(u32, u64),
-    Obj(&'a Obj<F>),
+    Obj(ObjRef<'a, F>),
     /// A number of 64 bits, with the kind it was made with (`Word::wide`).
     Wide(u8, u64),
     /// Another boxed value, with the tag it was made with: see `Word::downcast`.
@@ -465,41 +643,28 @@ impl<F> Word<F> {
     pub fn imm(kind: u32, n: u64) -> Option<Word<F>> {
         (kind < 32 && n < 1 << 57).then(|| Word::of_bits(n << 7 | (kind as u64) << 2 | 0b10))
     }
+    /// The word, borrowed for as long as this reference: what can be read of it, by value.
+    #[inline(always)]
+    pub fn borrow(&self) -> Ref<'_, F> {
+        Ref { ptr: self.ptr, _fields: PhantomData }
+    }
     /// The bits of the word: for an object, where it is.
     #[inline(always)]
     pub fn bits(&self) -> u64 {
-        self.ptr.as_ptr() as usize as u64
+        self.borrow().bits()
     }
     #[inline(always)]
     pub fn is_ptr(&self) -> bool {
-        self.bits() & 3 == 0
+        self.borrow().is_ptr()
     }
     #[inline(always)]
     fn kind(&self) -> Option<u8> {
-        // SAFETY: a word whose lowest bits are 00 refers to an object, which lives while it does.
-        self.is_ptr().then(|| unsafe { self.ptr.as_ref().kind })
+        self.borrow().kind()
     }
     /// What it is.
     #[inline(always)]
     pub fn is(&self) -> Is<'_, F> {
-        let w = self.bits();
-        if w & 1 == 1 {
-            Is::Nat(w >> 1)
-        } else if w & 2 == 2 {
-            Is::Imm((w >> 2) as u32 & 31, w >> 7)
-        } else {
-            // SAFETY: as for `kind`. Each kind of object starts with the same `Prefix`.
-            unsafe {
-                match self.ptr.as_ref().kind {
-                    CTOR => Is::Obj(&*(self as *const Word<F> as *const Obj<F>)),
-                    WIDE => {
-                        let o = self.ptr.cast::<WideObj>().as_ref();
-                        Is::Wide(o.sub, o.n)
-                    }
-                    _ => Is::Boxed(self.ptr.cast::<BoxHeader>().as_ref().tag),
-                }
-            }
-        }
+        self.borrow().is()
     }
     #[inline(always)]
     pub fn as_obj(&self) -> Option<&Obj<F>> {
@@ -550,19 +715,12 @@ impl<F> Word<F> {
     }
     #[inline(always)]
     fn boxed_of<T: Payload>(&self) -> Option<NonNull<BoxObj<T>>> {
-        if self.kind() != Some(BOXED) {
-            return None;
-        }
-        let p = self.ptr.cast::<BoxObj<T>>();
-        // SAFETY: a boxed object starts with a `BoxHeader`, whatever its payload.
-        let vt = unsafe { p.cast::<BoxHeader>().as_ref().vt };
-        (vt.id == std::any::TypeId::of::<T>()).then_some(p)
+        self.borrow().boxed_of::<T>()
     }
     /// The boxed value, if it is of type `T`.
     #[inline(always)]
     pub fn downcast<T: Payload>(&self) -> Option<&T> {
-        // SAFETY: the type was checked, and the object lives while this word does.
-        self.boxed_of::<T>().map(|p| unsafe { &(*p.as_ptr()).value })
+        self.borrow().downcast::<T>()
     }
     /// The same, to change, if this is the only reference.
     #[inline(always)]
@@ -596,8 +754,7 @@ impl<F> Word<F> {
     /// How many references there are to its object, or 0.
     #[inline(always)]
     pub fn count(&self) -> usize {
-        // SAFETY: as for `kind`.
-        if self.is_ptr() { count_get(unsafe { &self.ptr.as_ref().count }) } else { 0 }
+        self.borrow().count()
     }
     #[inline(always)]
     pub fn ptr_eq(a: &Word<F>, b: &Word<F>) -> bool {
@@ -768,5 +925,29 @@ mod tests {
             matches!(w.is(), Is::Wide(1, 2))
         });
         assert!(t.join().unwrap());
+    }
+
+    #[test]
+    fn refs() {
+        type W = Word<u64>;
+        let o = W::from_obj(Obj::new(Info::new(4, 1), 2, 3, |i| i as u64 + 5));
+        let r = o.borrow();
+        let fs = match r.is() {
+            Is::Obj(x) => x.fields(),
+            _ => panic!(),
+        };
+        assert_eq!(fs, &[5, 6]);
+        assert_eq!(r.as_obj().unwrap().scalars(), &[0, 0, 0]);
+        let owned = r.to_owned();
+        assert_eq!((o.count(), r.count()), (2, 2));
+        drop(owned);
+        assert_eq!(o.count(), 1);
+        let b = W::boxed(1, String::from("x"));
+        assert_eq!(b.borrow().downcast::<String>().map(|s| s.as_str()), Some("x"));
+        let n = Ref::<u64>::nat(9).unwrap();
+        assert!(matches!(n.is(), Is::Nat(9)) && n.count() == 0);
+        let w = n.to_owned();
+        assert!(matches!(w.is(), Is::Nat(9)));
+        assert!(matches!(Ref::<u64>::imm(3, 4).unwrap().is(), Is::Imm(3, 4)));
     }
 }

@@ -2,7 +2,7 @@
 //! function is that of the operation. `tests/run.sh` compares all of them with Lean.
 
 use crate::big;
-use crate::olean::{self, Region};
+use crate::olean::{self, Region, Raw};
 use crate::val::*;
 use std::cmp::Ordering;
 
@@ -300,7 +300,7 @@ impl Cmp {
 }
 
 #[cold]
-fn nat_bin_slow(op: Bin, x: &Val, y: &Val) -> Res<Val> {
+fn nat_bin_slow(op: Bin, x: B<'_>, y: B<'_>) -> Res<Val> {
     let (mut s, mut t) = ([0], [0]);
     let (a, b) = (x.nat_digits(&mut s)?, y.nat_digits(&mut t)?);
     // An exponent or a shift. More would not fit in memory, except for these trivial cases.
@@ -354,7 +354,7 @@ fn small_bin(op: Bin, a: u64, b: u64) -> Option<u64> {
 }
 
 #[inline(always)]
-fn nat_bin(op: Bin, x: &Val, y: &Val) -> Res<Val> {
+fn nat_bin(op: Bin, x: B<'_>, y: B<'_>) -> Res<Val> {
     if let (Some(a), Some(b)) = (x.as_nat(), y.as_nat()) {
         if let Some(r) = small_bin(op, a, b) {
             return Ok(Val::Nat(r));
@@ -378,7 +378,7 @@ pub fn fast_nat_bin(op: Bin, x: B<'_>, y: B<'_>) -> Res<Val> {
 
 #[inline(never)]
 fn slow_nat_bin(op: Bin, x: B<'_>, y: B<'_>) -> Res<Val> {
-    nat_bin(op, &x.v(), &y.v())
+    nat_bin(op, x, y)
 }
 
 #[inline(always)]
@@ -391,7 +391,7 @@ pub fn fast_nat_cmp(op: Cmp, x: B<'_>, y: B<'_>) -> Res<u64> {
 
 #[inline(never)]
 fn slow_nat_cmp(op: Cmp, x: B<'_>, y: B<'_>) -> Res<u64> {
-    Ok(op.holds(nat_cmp(&x.v(), &y.v())?) as u64)
+    Ok(op.holds(nat_cmp(x, y)?) as u64)
 }
 
 #[inline(always)]
@@ -437,7 +437,7 @@ pub fn fast_first_scalar(x: B<'_>) -> Res<u64> {
 
 #[inline(never)]
 fn slow_first_scalar(x: B<'_>) -> Res<u64> {
-    look1(Prim::FirstScalar, &x.v())?.uint(Ty::U64)
+    look1(Prim::FirstScalar, x)?.uint(Ty::U64)
 }
 
 #[inline(always)]
@@ -446,7 +446,7 @@ pub fn fast_uint_cmp(op: Cmp, a: u64, b: u64) -> Res<u64> {
 }
 
 #[inline(never)]
-fn nat_bin_any(op: Bin, x: &Val, y: &Val) -> Res<Val> {
+fn nat_bin_any(op: Bin, x: B<'_>, y: B<'_>) -> Res<Val> {
     if let (Some(a), Some(b)) = (x.small_nat()?, y.small_nat()?) {
         let r = match op {
             Bin::Add => a.checked_add(b),
@@ -470,7 +470,7 @@ fn nat_bin_any(op: Bin, x: &Val, y: &Val) -> Res<Val> {
 }
 
 #[inline(always)]
-fn nat_cmp(x: &Val, y: &Val) -> Res<Ordering> {
+fn nat_cmp(x: B<'_>, y: B<'_>) -> Res<Ordering> {
     match (x.as_nat(), y.as_nat()) {
         (Some(a), Some(b)) => Ok(a.cmp(&b)),
         _ => nat_cmp_any(x, y),
@@ -478,7 +478,7 @@ fn nat_cmp(x: &Val, y: &Val) -> Res<Ordering> {
 }
 
 #[inline(never)]
-fn nat_cmp_any(x: &Val, y: &Val) -> Res<Ordering> {
+fn nat_cmp_any(x: B<'_>, y: B<'_>) -> Res<Ordering> {
     match (x.small_nat()?, y.small_nat()?) {
         (Some(a), Some(b)) => Ok(a.cmp(&b)),
         _ => {
@@ -489,7 +489,7 @@ fn nat_cmp_any(x: &Val, y: &Val) -> Res<Ordering> {
 }
 
 /// Sign and size.
-fn int_digits(v: &Val) -> Res<(bool, big::Big)> {
+fn int_digits(v: B<'_>) -> Res<(bool, big::Big)> {
     match v.int()?.v() {
         V::Int(n) => Ok((n < 0, big::norm(vec![n.unsigned_abs()]))),
         V::BigInt(b) => Ok(b.clone()),
@@ -507,7 +507,7 @@ fn int_add(a: (bool, &[u64]), b: (bool, &[u64])) -> Val {
     }
 }
 
-fn int_bin(op: IntOp, x: &Val, y: &Val) -> Res<Val> {
+fn int_bin(op: IntOp, x: B<'_>, y: B<'_>) -> Res<Val> {
     let (x, y) = (x.int()?, y.int()?);
     if let (V::Int(a), V::Int(b)) = (x.v(), y.v()) {
         let (a, b) = (a as i128, b as i128);
@@ -521,7 +521,7 @@ fn int_bin(op: IntOp, x: &Val, y: &Val) -> Res<Val> {
             IntOp::EMod => a.checked_rem_euclid(b).unwrap_or(a),
         }));
     }
-    let ((s, a), (t, b)) = (int_digits(&x)?, int_digits(&y)?);
+    let ((s, a), (t, b)) = (int_digits(x.b())?, int_digits(y.b())?);
     Ok(match op {
         IntOp::Add => int_add((s, &a), (t, &b)),
         IntOp::Sub => int_add((s, &a), (!t, &b)),
@@ -544,12 +544,12 @@ fn int_bin(op: IntOp, x: &Val, y: &Val) -> Res<Val> {
     })
 }
 
-fn int_cmp(x: &Val, y: &Val) -> Res<Ordering> {
+fn int_cmp(x: B<'_>, y: B<'_>) -> Res<Ordering> {
     let (x, y) = (x.int()?, y.int()?);
     if let (V::Int(a), V::Int(b)) = (x.v(), y.v()) {
         return Ok(a.cmp(&b));
     }
-    let ((s, a), (t, b)) = (int_digits(&x)?, int_digits(&y)?);
+    let ((s, a), (t, b)) = (int_digits(x.b())?, int_digits(y.b())?);
     Ok(match (s, t) {
         (false, true) => Ordering::Greater,
         (true, false) => Ordering::Less,
@@ -621,7 +621,7 @@ fn sint_bin_u64(ty: Ty, op: Bin, a: u64, b: u64) -> u64 {
 }
 
 /// The lowest 64 bits in two's complement.
-fn low_bits(v: &Val) -> Res<u64> {
+fn low_bits(v: B<'_>) -> Res<u64> {
     let (neg, n) = int_digits(v)?;
     let x = n.first().copied().unwrap_or(0);
     Ok(if neg { x.wrapping_neg() } else { x })
@@ -670,8 +670,8 @@ pub fn hash_bytes(b: &[u8], seed: u64) -> u64 {
     h ^ h >> 47
 }
 
-pub fn name_eq(a: &Val, b: &Val) -> Res<bool> {
-    names_eq(B::R(a), B::R(b))
+pub fn name_eq(a: B<'_>, b: B<'_>) -> Res<bool> {
+    names_eq(a, b)
 }
 
 // The comparisons below are written once, for any kind of value (`Term`). They are used for two:
@@ -711,10 +711,8 @@ impl<'a> Term<'a> for B<'a> {
     type C = Ctor<'a>;
     #[inline(always)]
     fn ctor_view(self) -> Option<Ctor<'a>> {
-        if let B::R(v) = self {
-            if let V::Enum(t) = v.v() {
-                return Some(Ctor::number(t as u32));
-            }
+        if let Some(t) = self.as_enum() {
+            return Some(Ctor::number(t as u32));
         }
         self.as_ctor()
     }
@@ -727,12 +725,11 @@ impl<'a> Term<'a> for B<'a> {
         B::str_bytes(self)
     }
     fn nat_eq(self, y: Self) -> Option<bool> {
-        if let (B::N(a), B::N(b)) = (self, y) {
+        if let (Some(a), Some(b)) = (self.as_nat(), y.as_nat()) {
             return Some(a == b);
         }
-        let (x, y) = (self.v(), y.v());
-        let nat = |v: &Val| matches!(v.v(), V::Nat(_) | V::BigNat(_));
-        if nat(&x) && nat(&y) { nat_cmp(&x, &y).ok().map(|o| o.is_eq()) } else { None }
+        let nat = |v: B<'_>| matches!(v.v(), V::Nat(_) | V::BigNat(_));
+        if nat(self) && nat(y) { nat_cmp(self, y).ok().map(|o| o.is_eq()) } else { None }
     }
     #[inline(always)]
     fn files(a: Self, b: Self) -> Option<(F, F)> {
@@ -777,22 +774,14 @@ enum F {
 impl F {
     #[inline(always)]
     fn of(b: B<'_>) -> Option<F> {
-        match b {
-            B::M(r, at) => Some(F::M(r, at)),
-            B::R(v) => match v.v() {
-                V::Mapped(r, at) => Some(F::M(r, at)),
-                _ => None,
-            },
-            _ => None,
-        }
+        b.mapped().map(|(r, at)| F::M(r, at))
     }
     /// The word at `off` of the object at `at`, which is a value of a file.
     #[inline(always)]
     fn get(r: &'static Region, at: u32, off: usize) -> F {
-        match r.get(at, off) {
-            B::M(r, at) => F::M(r, at),
-            B::N(n) => F::N(n),
-            B::R(_) => unreachable!("a file refers to objects of files"),
+        match r.raw(at, off) {
+            Raw::M(r, at) => F::M(r, at),
+            Raw::N(n) => F::N(n),
         }
     }
 }
@@ -923,9 +912,9 @@ fn names_eq_of<'a, T: Term<'a>>(mut a: T, mut b: T) -> Res<bool> {
 /// not, 2 if it cannot tell. As in Lean's runtime, it remembers pairs of deep terms that it has
 /// begun to compare, which only saves time: a pair met again has been found equal, or the whole
 /// comparison ended.
-pub fn expr_eq(binders: bool, a: &Val, b: &Val) -> u64 {
+pub fn expr_eq(binders: bool, a: B<'_>, b: B<'_>) -> u64 {
     let mut eq = ExprEq { binders, seen: None };
-    match eq.expr(B::R(a), B::R(b)) {
+    match eq.expr(a, b) {
         Some(true) => 1,
         Some(false) => 0,
         None => 2,
@@ -1170,8 +1159,8 @@ fn extract(s: &str, b: usize, e: usize) -> &str {
 }
 
 /// The position after the one that is too large to represent here.
-fn far_position(v: &Val, op: Bin) -> Option<Res<Val>> {
-    matches!(v.small_nat(), Ok(None)).then(|| nat_bin(op, v, &Val::Nat(1)))
+fn far_position(v: B<'_>, op: Bin) -> Option<Res<Val>> {
+    matches!(v.small_nat(), Ok(None)).then(|| nat_bin(op, v, B::N(1)))
 }
 
 enum Kind {
@@ -1180,7 +1169,7 @@ enum Kind {
     Float32,
 }
 
-fn scalar_kind(v: &Val) -> Res<(Kind, usize)> {
+fn scalar_kind(v: B<'_>) -> Res<(Kind, usize)> {
     let n = v.small_nat()?.unwrap_or(u64::MAX);
     match n {
         0..=4 => ty(n as u8).map(|t| (Kind::Int(t), t.bytes())).ok_or(Trap::outOfRange),
@@ -1192,7 +1181,7 @@ fn scalar_kind(v: &Val) -> Res<(Kind, usize)> {
 
 /// The view of a constructor, with or without an object.
 #[inline]
-fn ctor_of(v: &Val) -> Res<Ctor<'_>> {
+fn ctor_of<'a>(v: B<'a>) -> Res<Ctor<'a>> {
     match v.v() {
         V::Enum(t) => Ok(Ctor::number(t as u32)),
         _ => v.as_ctor().ok_or(Trap::notCtor),
@@ -1200,7 +1189,7 @@ fn ctor_of(v: &Val) -> Res<Ctor<'_>> {
 }
 
 /// How Lean's runtime would store a value, as `shapeOf` in `Prim.lean` says.
-fn shape(x: &Val) -> Val {
+fn shape(x: B<'_>) -> Val {
     let x = &*x.view();
     let boxed = |n: u64| Val::plain(0, vec![Val::Nat(n.wrapping_mul(2) + 1)]);
     let scalars = |b: &[u8]| Val::plain(1, vec![Val::Nat(0), Val::array(vec![]), Val::Bytes(b.to_vec())]);
@@ -1236,7 +1225,7 @@ fn shape(x: &Val) -> Val {
 
 /// An operation that only looks at its arguments.
 #[inline(always)]
-pub fn look(p: Prim, args: &[&Val]) -> Res<Val> {
+pub fn look(p: Prim, args: &[B<'_>]) -> Res<Val> {
     match *args {
         [x] => look1(p, x),
         [x, y] => look2(p, x, y),
@@ -1266,14 +1255,14 @@ pub fn look(p: Prim, args: &[&Val]) -> Res<Val> {
 }
 
 #[inline(always)]
-pub fn look1(p: Prim, x: &Val) -> Res<Val> {
+pub fn look1(p: Prim, x: B<'_>) -> Res<Val> {
     use Prim::*;
     Ok(match p {
         NatLog2 => {
             let mut s = [0];
             Val::Nat(big::bits(x.nat_digits(&mut s)?).saturating_sub(1) as u64)
         }
-        NatPred => nat_bin(Bin::Sub, x, &Val::Nat(1))?,
+        NatPred => nat_bin(Bin::Sub, x, B::N(1))?,
         IntOfNat => {
             let mut s = [0];
             Val::big_int(false, x.nat_digits(&mut s)?.to_vec())
@@ -1324,7 +1313,7 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
         }
         Float32OfU64 => Val::float32(x.uint(Ty::U64)? as f32),
         Tag => match x.v() {
-            V::BigNat(_) => x.clone(),
+            V::BigNat(_) => x.val(),
             _ => Val::Nat(x.branch()?),
         },
         PromiseResult => match x.v() {
@@ -1368,7 +1357,7 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
 }
 
 #[inline(always)]
-pub fn look2(p: Prim, x: &Val, y: &Val) -> Res<Val> {
+pub fn look2(p: Prim, x: B<'_>, y: B<'_>) -> Res<Val> {
     use Prim::*;
     Ok(match p {
         NatBin(op) => nat_bin(op, x, y)?,
@@ -1421,7 +1410,7 @@ pub fn look2(p: Prim, x: &Val, y: &Val) -> Res<Val> {
             };
             match y.small_nat()? {
                 Some(p) if p < s.len() as u64 => Val::Nat(next(s, p as usize) as u64),
-                _ => nat_bin(Bin::Add, y, &Val::Nat(1))?,
+                _ => nat_bin(Bin::Add, y, B::N(1))?,
             }
         }
         StrPrev => {
@@ -1485,7 +1474,7 @@ pub fn look2(p: Prim, x: &Val, y: &Val) -> Res<Val> {
 }
 
 #[inline(always)]
-pub fn look3(p: Prim, x: &Val, y: &Val, z: &Val) -> Res<Val> {
+pub fn look3(p: Prim, x: B<'_>, y: B<'_>, z: B<'_>) -> Res<Val> {
     use Prim::*;
     Ok(match p {
         NatPowMod => {
@@ -1609,22 +1598,22 @@ pub fn consume(p: Prim, args: &mut [Val]) -> Res<Val> {
         (Last(1), [x]) => Ok(take(x)),
         (Last(2), [_, y]) => Ok(take(y)),
         (ObjSetField, [x, y, z]) => {
-            ctor_of(x)?;
+            ctor_of(x.b())?;
             let i = y.pos()?;
             let slot = x.parts_mut().and_then(|(_, fs, _)| fs.get_mut(i)).ok_or(Trap::fieldOutOfRange)?;
             replace(slot, take(z)).done();
             Ok(take(x))
         }
         (ObjSetTag, [x, y]) => {
-            ctor_of(x)?;
+            ctor_of(x.b())?;
             let tag = y.small_nat()?.filter(|t| *t < 1 << 16).ok_or(Trap::tooLarge)? as u32;
             x.set_tag(tag)?;
             Ok(take(x))
         }
         (ObjSetScalar, [x, kind, word, offset, v]) => {
-            let fields = ctor_of(x)?.len();
+            let fields = ctor_of(x.b())?.len();
             let at = scalar_at(fields, word.pos()?, offset.pos()?)?;
-            let width = scalar_kind(kind)?.1;
+            let width = scalar_kind(kind.b())?.1;
             match x.parts_mut() {
                 Some((_, _, data)) => write_scalar(data, at, width, v)?,
                 None => write_scalar(&mut [], at, width, v)?,

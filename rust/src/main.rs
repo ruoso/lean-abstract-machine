@@ -169,7 +169,7 @@ fn prims(bytes: &[u8]) -> Result<i32, String> {
             if p.consumes() {
                 prim::consume(p, &mut args.to_vec())
             } else {
-                prim::look(p, &args.iter().collect::<Vec<_>>())
+                prim::look(p, &args.iter().map(Val::b).collect::<Vec<_>>())
             }
         };
         let right = |got: &Result<Val, Trap>, exact: bool| match (got, &want) {

@@ -167,8 +167,8 @@ def primFn (id : Nat) (p : Prim) (n : Nat) : String :=
   let params := reps.mapIdx fun i r => s!"x{i}: {if r.isSome then "u64" else if own then "Val" else "B<'_>"}"
   let args := reps.mapIdx fun i r =>
     match r with
-    | some t => if own then s!"Val::num({tyName t}, x{i})" else s!"&num({tyName t}, x{i})"
-    | none => if own then s!"x{i}" else s!"&x{i}.v()"
+    | some t => if own then s!"Val::num({tyName t}, x{i})" else s!"B::R(&num({tyName t}, x{i}))"
+    | none => s!"x{i}"
   let args := ", ".intercalate args.toList
   let call :=
     if own then s!"consume({constant p}, [{args}])"
@@ -651,10 +651,8 @@ def tailCall (env : Env) (xs : Array (Var × Mode)) (rep : Rep) (call : Array St
   giveBack (call names) rep
 
 /-- A call of function `f`, with an argument for each parameter, or `""` for one that is erased. A
-borrowed one is given as a reference to the caller's copy: 8 bytes instead of 16. -/
+borrowed one is given as one word, which a register holds. -/
 def call (ctx : Ctx) (f : FnId) (args : Array String) : String :=
-  let params := (ctx.sigs[f]?.map (·.params)).getD #[]
-  let args := args.mapIdx fun i a => if a ≠ "" && (params[i]?.map (·.2)).getD false then s!"&{a}" else a
   s!"{ctx.path f}({list (#["m"] ++ args.filter (· ≠ ""))})"
 
 /-- Apply the last argument to the others. -/
@@ -1071,7 +1069,7 @@ def manyCopies : Nat := 200
 def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State := Id.run do
   let sig := ctx.sigs[ctx.self]!
   let params := sig.params.mapIdx fun i (rep, borrowed) =>
-    let held := if !borrowed then Rep.rust rep else if sig.from_.testBit i then "&B<'r>" else "&B<'a>"
+    let held := if !borrowed then Rep.rust rep else if sig.from_.testBit i then "B<'r>" else "B<'a>"
     if rep == .unit then "" else s!", mut v{i}: {held}"
   -- What the result comes from has to stay for longer than the rest.
   let lifetime := if sig.from_ ≠ 0 then "<'r: 'a, 'a>" else if sig.params.any (·.2) then "<'a>" else ""
@@ -1089,16 +1087,13 @@ def function (ctx : Ctx) (name : Name) (f : Fn) (st : State) : String × State :
   let code := match r with
     | .ok () =>
       let out := if (st.out.splitOn ".clone()").length > manyCopies then st.out.replace ".clone()" ".dup()" else st.out
-      -- The function works with its own copies of what it borrows.
-      let copies := String.join (sig.params.mapIdx fun i (rep, borrowed) =>
-        if borrowed && rep != .unit then s!"let mut v{i} = *v{i};\n" else "").toList
-      copies ++ if st.loops then "'top: loop {\n" ++ out ++ "}\n" else out
+      if st.loops then "'top: loop {\n" ++ out ++ "}\n" else out
     | .error e => s!"m.missing({quote s!"{name}: {e}"})\n"
   let args := sig.params.mapIdx fun i (rep, borrowed) =>
     match rep with
     | .num _ => s!", a{i}"
     | .unit => ""
-    | _ => if borrowed then s!", &B::R(&*a{i})" else s!", take(a{i})"
+    | _ => if borrowed then s!", B::R(&*a{i})" else s!", take(a{i})"
   let numbers := sig.params.mapIdx fun i (rep, _) =>
     match rep with
     | .num t => s!"let a{i} = \{ let n = m.ok(a{i}.uint({tyName t})); m.done(take(a{i})); n };\n"

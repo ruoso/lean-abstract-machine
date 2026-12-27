@@ -98,3 +98,30 @@ Measured on the laptop, the same results everywhere:
 The interpreter keeps every binding as a value, so each `UInt64` that uses all its bits is an
 allocation: that is what 2 would remove. In the translated compiler such numbers are boxed only
 where Lean boxes them too, mostly hashes, about 5% of `Par`.
+
+## What was done: borrowed values in one word
+
+A value that a function borrows (`B`) was a reference to the caller's `Val`, or a pair for an
+object of a file. Passing a reference makes the caller keep the value in memory, where Rust
+could have kept it in a register, and reading it is a load. Now `B` is the borrowed word itself
+(`obj::Ref`): copied without counting, passed by value, and read without a load. An object of a
+file is the immediate value that `Val` uses for one, so `B` has one form, and the readers are on
+`B`; `Val`'s readers call them. A large number of a file, which needs memory, is made once per
+thread and kept (`Region::at`).
+
+Fixed-width operations (casts, signed arithmetic and comparisons, hash mixing) also take and give
+machine words in translated code now, as unsigned arithmetic already did.
+
+Measured on the laptop, best of three, interleaved:
+
+| | before | fixed-width words | B in one word |
+|---|---|---|---|
+| compiler, `Par`, 1 thread | 36.7–36.9 s | 32.5–34.1 s | 23.4 s |
+| compiler, `Par`, 16 threads | 13.2–13.9 s | 12.0–12.3 s | 8.7–8.9 s |
+| translated `fib` | | 368 ms | 132 ms |
+| translated `sort` | | 914 ms | 388 ms |
+| translated `mix` | | 577 ms | 336 ms |
+| translated `strings` | | 1468 ms | 857 ms |
+| translated `sieve` | | 452 ms | 352 ms |
+
+Lean takes 4.4 s on `Par` with one thread and 2.1 s with 16. The interpreter is unchanged.

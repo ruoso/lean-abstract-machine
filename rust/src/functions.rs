@@ -13,7 +13,7 @@ fn get64(b: &[u8], p: usize) -> Option<u64> {
 }
 
 fn anonymous(v: B<'_>) -> bool {
-    (matches!(v, B::N(0)) || matches!(v, B::R(x) if matches!(x.v(), V::Nat(0) | V::Enum(0)))) || matches!(v.as_ctor(), Some(c) if c.len() == 0 && c.tag == 0)
+    matches!(v.v(), V::Nat(0) | V::Enum(0)) || matches!(v.as_ctor(), Some(c) if c.len() == 0 && c.tag == 0)
 }
 
 /// The hash of a name, which Lean keeps in it.
@@ -206,8 +206,8 @@ mod tests {
         assert_eq!((c.tag, c.id, c.len()), (1, 42, 1));
         let b = c.field(0).as_ctor().unwrap();
         assert_eq!((b.tag, b.id, b.len()), (0, 41, 3));
-        assert!(matches!(b.field(1), B::R(x) if x.as_nat() == Some(1)));
-        assert!(matches!(b.field(2), B::R(x) if matches!(x.v(), V::Clo(c) if c.f == 11)));
+        assert!(b.field(1).as_nat() == Some(1));
+        assert!(matches!(b.field(2).v(), V::Clo(c) if c.f == 11));
         let none = found(&t, &Val::Bytes(vec![1]), &name(&[S("g")], 5), |f| f as u32, &mut ids).unwrap();
         assert!(matches!(none.v(), V::Enum(0)) && ids == 42);
     }

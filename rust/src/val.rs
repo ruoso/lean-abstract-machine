@@ -326,7 +326,7 @@ pub enum V<'a> {
     /// number. See `olean.rs`.
     Mapped(&'static Region, u32),
     /// A constructor with fields, scalars or an allocation number.
-    C(&'a Object),
+    C(ObjRef<'a>),
 }
 
 impl Default for Val {
@@ -472,56 +472,6 @@ impl Val {
         Val(obj::Word::from_obj(o))
     }
 
-    /// What it is.
-    #[inline(always)]
-    pub fn v(&self) -> V<'_> {
-        match self.0.is() {
-            obj::Is::Nat(n) => V::Nat(n),
-            obj::Is::Imm(k, n) => imm_v(k, n),
-            obj::Is::Obj(o) => V::C(o),
-            obj::Is::Wide(k, n) => wide_v(k as u32, n),
-            obj::Is::Boxed(t) => self.boxed_v(t),
-        }
-    }
-    #[inline(never)]
-    fn boxed_v(&self, t: u8) -> V<'_> {
-        let w = &self.0;
-        let v = match t {
-            tag::ARRAY => w.downcast::<Vec<Val>>().map(V::Array),
-            tag::STR => w.downcast::<String>().map(V::Str),
-            tag::CLO => w.downcast::<Clo>().map(V::Clo),
-            tag::BYTES => w.downcast::<Vec<u8>>().map(V::Bytes),
-            tag::BIG_NAT => w.downcast::<Big>().map(V::BigNat),
-            tag::BIG_INT => w.downcast::<(bool, Big)>().map(V::BigInt),
-            #[cfg(feature = "threads")]
-            tag::REF => w.downcast::<kinds::Ref>().map(V::Ref),
-            #[cfg(feature = "threads")]
-            tag::CELL => w.downcast::<kinds::Cell>().map(V::Cell),
-            #[cfg(feature = "threads")]
-            tag::THUNK => w.downcast::<kinds::Thunk>().map(V::Thunk),
-            #[cfg(feature = "threads")]
-            tag::GUARD => w.downcast::<Rc<crate::threads::Guard>>().map(V::Guard),
-            _ => None,
-        };
-        v.unwrap_or_else(|| unreachable!("a boxed value of the wrong type"))
-    }
-    /// A natural number below 2^63, which is in the word.
-    #[inline(always)]
-    pub fn as_nat(&self) -> Option<u64> {
-        let w = self.0.bits();
-        (w & 1 == 1).then_some(w >> 1)
-    }
-    /// A constructor without fields, which is in the word.
-    #[inline(always)]
-    pub fn as_enum(&self) -> Option<u64> {
-        let w = self.0.bits();
-        (w & 0x7f == (imm::ENUM as u64) << 2 | 2).then_some(w >> 7)
-    }
-    /// The closure it is.
-    #[inline(always)]
-    pub fn as_clo(&self) -> Option<&Clo> {
-        self.0.downcast::<Clo>()
-    }
     /// Whether it is boxed as a `T`.
     #[inline(always)]
     pub fn v_is<T: obj::Payload>(&self) -> bool {
@@ -672,17 +622,6 @@ impl Val {
     pub fn num(ty: Ty, n: u64) -> Val {
         Val::imm(num_kind(ty), n)
     }
-    #[inline(always)]
-    pub fn as_num(&self) -> Option<(Ty, u64)> {
-        Some(match self.v() {
-            V::U8(n) => (Ty::U8, n),
-            V::U16(n) => (Ty::U16, n),
-            V::U32(n) => (Ty::U32, n),
-            V::U64(n) => (Ty::U64, n),
-            V::Usize(n) => (Ty::Usize, n),
-            _ => return None,
-        })
-    }
 
     #[inline]
     pub fn bool(b: bool) -> Val {
@@ -749,31 +688,6 @@ impl Val {
         false
     }
 
-    /// The tag and allocation number of a constructor that is an object of its own.
-    #[inline(always)]
-    fn head(&self) -> Option<Info> {
-        object!(self, o => Some(o.info()), None)
-    }
-    /// Its tag, allocation number, fields and scalars.
-    #[inline]
-    fn parts(&self) -> Option<(Info, &[Val], &[u8])> {
-        object!(self, o => Some((o.info(), o.fields(), o.scalars())), None)
-    }
-    /// A constructor, wherever it is.
-    #[inline]
-    pub fn as_ctor(&self) -> Option<Ctor<'_>> {
-        match self.parts() {
-            Some((h, fs, data)) => Some(Ctor { tag: h.tag(), id: h.id(), data, fs: Fs::R(fs) }),
-            // Mostly a constructor without fields: there is nothing to call for.
-            None if self.is_flat() => self.mapped_ctor(),
-            None => None,
-        }
-    }
-    #[inline(never)]
-    fn mapped_ctor(&self) -> Option<Ctor<'static>> {
-        let V::Mapped(r, at) = self.v() else { return None };
-        Ctor::mapped(r, at)
-    }
     /// The same, to write to. Copies the object first if something else refers to it.
     #[inline]
     pub fn parts_mut(&mut self) -> Option<(&mut Info, &mut [Val], &mut [u8])> {
@@ -790,29 +704,6 @@ impl Val {
         self.parts_mut()
     }
 
-    /// Field `i`, which is in this value, or stands for itself.
-    #[inline(always)]
-    pub fn field_ref(&self, i: usize) -> Res<B<'_>> {
-        let here = match self.as_obj() {
-            Some(o) => o.fields().get(i).map(B::R),
-            None => None,
-        };
-        match here.or_else(|| self.field_of_many(i)) {
-            Some(v) => Ok(v),
-            None => Err(self.no_field()),
-        }
-    }
-    #[inline(never)]
-    fn field_of_many(&self, i: usize) -> Option<B<'_>> {
-        match self.v() {
-            V::Mapped(r, at) => mapped_field(r, at, i),
-            _ => None,
-        }
-    }
-    #[cold]
-    pub(crate) fn no_field(&self) -> Trap {
-        if matches!(self.v(), V::Enum(_)) || self.as_ctor().is_some() { Trap::fieldOutOfRange } else { Trap::notCtor }
-    }
     /// How many references there are to what this one refers to, at least if there is only one. The
     /// count is at the same place in all of them, so this needs no jump table.
     #[cfg(feature = "threads")]
@@ -840,11 +731,6 @@ impl Val {
         let Some(c) = self.as_ctor() else { return false };
         fields.iter().zip(out).all(|(i, v)| c.get(*i).map(|f| *v = f.val()).is_some())
     }
-    /// A copy of field `i`.
-    #[inline(always)]
-    pub fn field(&self, i: usize) -> Res<Val> {
-        Ok(self.field_ref(i)?.val())
-    }
     #[inline]
     pub fn set_field(&mut self, i: usize, v: Val) -> Res<()> {
         if let V::Enum(_) = self.v() {
@@ -853,20 +739,6 @@ impl Val {
         let fs = self.parts_mut().ok_or(Trap::notCtor)?.1;
         std::mem::replace(fs.get_mut(i).ok_or(Trap::fieldOutOfRange)?, v).done();
         Ok(())
-    }
-    /// An unboxed field: `width` bytes at `offset` after word `word`.
-    #[inline(always)]
-    pub fn scalar(&self, word: usize, offset: usize, width: usize) -> Res<u64> {
-        // Nearly always the fields are all words before it, so `word` says which variant this is.
-        match self.as_obj() {
-            Some(o) if o.len() == word => read_bytes(o.scalars(), offset, width),
-            _ => self.other_scalar(word, offset, width),
-        }
-    }
-    #[inline(never)]
-    fn other_scalar(&self, word: usize, offset: usize, width: usize) -> Res<u64> {
-        let c = self.as_ctor().ok_or(Trap::notCtor)?;
-        read_bytes(c.data, scalar_at(c.len(), word, offset)?, width)
     }
     #[inline(always)]
     pub fn set_scalar(&mut self, word: usize, offset: usize, width: usize, v: &Val) -> Res<()> {
@@ -882,52 +754,7 @@ impl Val {
         }
         Ok(())
     }
-    /// An element of this array, or `d` if there is none.
-    #[inline]
-    pub fn at_or<'a>(&'a self, i: B<'_>, d: B<'a>) -> Res<B<'a>> {
-        let xs = self.as_array()?;
-        Ok(xs.get(i.pos()?).unwrap_or(d))
-    }
-    #[inline]
-    pub fn get_or(&self, i: B<'_>, d: B<'_>) -> Res<Val> {
-        self.at_or(i, d).map(B::val)
-    }
-    /// An element of this array.
-    #[inline]
-    pub fn at(&self, i: B<'_>) -> Res<B<'_>> {
-        self.as_array()?.get(i.pos()?).ok_or(Trap::outOfRange)
-    }
-    #[inline]
-    pub fn at_num(&self, i: u64) -> Res<B<'_>> {
-        self.as_array()?.get(i as usize).ok_or(Trap::outOfRange)
-    }
 
-    /// An object's address is eight times its allocation number, and that of a tagged word is
-    /// odd. Anything else gets a new number each time, so it is never equal to anything.
-    #[inline(always)]
-    pub fn addr(&self, ids: &mut u64) -> u64 {
-        match self.head() {
-            Some(h) if h.id() != 0 => 8 * h.id(),
-            _ => self.other_addr(ids),
-        }
-    }
-    #[inline(never)]
-    fn other_addr(&self, ids: &mut u64) -> u64 {
-        match self.v() {
-            V::Enum(t) => 2 * t + 1,
-            V::Nat(n) | V::U8(n) | V::U16(n) | V::U32(n) | V::U64(n) | V::Usize(n) if n < 1 << 63 => 2 * n + 1,
-            V::Erased(_) => 1,
-            _ => match self.as_ctor() {
-                Some(c) if c.id != 0 => 8 * c.id,
-                // Without an allocation number, but with scalars and no fields.
-                Some(c) if c.len() == 0 => 2 * c.tag as u64 + 1,
-                _ => {
-                    *ids += 1;
-                    8 * *ids
-                }
-            },
-        }
-    }
 
     /// A constructor made from a tag, an array of fields and a number of scalar bytes.
     pub fn make(tag: &Val, fields: &Val, scalars: &Val, ids: &mut u64) -> Res<Val> {
@@ -939,166 +766,7 @@ impl Val {
         Ok(Val::ctor(head, fs.len(), |i| fs.get(i).map_or(Val::ERASED, B::val)))
     }
 
-    /// The tag to branch on. A number too large to be one has no alternative.
-    #[inline]
-    pub fn branch(&self) -> Res<u64> {
-        if let Some(o) = self.as_obj() {
-            return Ok(o.info().tag() as u64);
-        }
-        // A natural number, or an immediate constructor or fixed-width number.
-        let w = self.0.bits();
-        if w & 1 == 1 {
-            return Ok(w >> 1);
-        }
-        if w & 3 == 2 && (imm::ENUM as u64..=imm::USIZE as u64).contains(&(w >> 2 & 31)) {
-            return Ok(w >> 7);
-        }
-        self.other_branch().ok_or(Trap::notCtor)
-    }
-    #[inline(never)]
-    fn other_branch(&self) -> Option<u64> {
-        match self.v() {
-            V::U8(n) | V::Nat(n) | V::U16(n) | V::U32(n) | V::U64(n) | V::Usize(n) => Some(n),
-            V::BigNat(_) => Some(u64::MAX),
-            V::Mapped(..) => self.as_ctor().map(|c| c.tag as u64),
-            _ => None,
-        }
-    }
 
-    /// A natural number, if it fits: `None` is a larger one.
-    #[inline]
-    pub fn small_nat(&self) -> Res<Option<u64>> {
-        if let Some(n) = self.as_nat() {
-            return Ok(Some(n));
-        }
-        match self.v() {
-            V::Nat(n) => Ok(Some(n)),
-            V::Enum(t) => Ok(Some(t)),
-            V::Erased(_) => Ok(Some(0)),
-            V::BigNat(_) => Ok(None),
-            V::C(o) if o.is_empty() => Ok(Some(o.info().tag() as u64)),
-            V::Mapped(..) => match self.as_ctor() {
-                Some(c) if c.len() == 0 => Ok(Some(c.tag as u64)),
-                _ => Err(Trap::notNat),
-            },
-            _ => Err(Trap::notNat),
-        }
-    }
-    /// A position, where all that are too large are the same.
-    #[inline]
-    pub fn pos(&self) -> Res<usize> {
-        Ok(self.small_nat()?.map_or(usize::MAX, |n| n as usize))
-    }
-    /// The digits of a natural number.
-    pub fn nat_digits<'a>(&'a self, small: &'a mut [u64; 1]) -> Res<&'a [u64]> {
-        match self.v() {
-            V::BigNat(b) => Ok(b),
-            _ => {
-                small[0] = self.small_nat()?.ok_or(Trap::notNat)?;
-                Ok(if small[0] == 0 { &[] } else { small })
-            }
-        }
-    }
-    /// The same number as an integer value.
-    #[inline]
-    pub fn int(&self) -> Res<Val> {
-        match self.v() {
-            V::Int(_) | V::BigInt(_) => Ok(self.clone()),
-            V::Nat(n) if n < 1 << 63 => Ok(Val::Int(n as u32 as i32 as i64)),
-            V::Nat(n) => Ok(Val::big_int(false, vec![n])),
-            V::BigNat(b) => Ok(Val::big_int(false, b.clone())),
-            _ => Err(Trap::notInt),
-        }
-    }
-    #[cold]
-    fn boxed(&self, ty: Ty) -> Res<u64> {
-        match self.v() {
-            V::Nat(n) if n & !ty.mask() == 0 => Ok(n),
-            _ => match self.as_ctor() {
-                Some(c) if c.tag == 0 && c.len() == 0 && ty.bytes() == 8 && c.data.len() == 8 => read_bytes(c.data, 0, 8),
-                _ => Err(Trap::notUInt),
-            },
-        }
-    }
-    /// Mostly the number is in the word.
-    #[inline(always)]
-    pub fn uint(&self, ty: Ty) -> Res<u64> {
-        let w = self.0.bits();
-        if w & 0x7f == (num_kind(ty) as u64) << 2 | 2 {
-            return Ok(w >> 7);
-        }
-        self.uint_other(ty)
-    }
-    #[inline(never)]
-    fn uint_other(&self, ty: Ty) -> Res<u64> {
-        match self.as_num() {
-            Some((t, n)) if t == ty => Ok(n),
-            Some(_) => Err(Trap::notUInt),
-            None => self.boxed(ty),
-        }
-    }
-    pub fn f64(&self) -> Res<f64> {
-        match self.v() {
-            V::Float(b) => Ok(f64::from_bits(b)),
-            _ => Ok(f64::from_bits(self.boxed(Ty::U64)?)),
-        }
-    }
-    pub fn f32(&self) -> Res<f32> {
-        match self.v() {
-            V::Float32(b) => Ok(f32::from_bits(b as u32)),
-            _ => Err(Trap::notFloat),
-        }
-    }
-    /// An index, which is a natural number unless a type is given.
-    #[inline]
-    pub fn index(&self, ty: Option<Ty>) -> Res<usize> {
-        match ty {
-            None => self.pos(),
-            Some(ty) => Ok(self.uint(ty)? as usize),
-        }
-    }
-    pub fn char(&self) -> Res<char> {
-        char::from_u32(self.uint(Ty::U32)? as u32).ok_or(Trap::notChar)
-    }
-    #[inline]
-    pub fn as_str(&self) -> Res<&str> {
-        if let Some(s) = self.0.downcast::<String>() {
-            return Ok(s);
-        }
-        match self.v() {
-            V::Mapped(r, at) => match r.kind_of(at) {
-                Kind::Str(b) => Ok(r.str(b)),
-                _ => Err(Trap::notString),
-            },
-            _ => Err(Trap::notString),
-        }
-    }
-    #[inline]
-    pub fn as_array(&self) -> Res<Arr<'_>> {
-        if let Some(xs) = self.0.downcast::<Vec<Val>>() {
-            return Ok(Arr::R(xs));
-        }
-        match self.v() {
-            V::Mapped(r, at) => match r.kind_of(at) {
-                Kind::Array(n) => Ok(Arr::M(r, at, n)),
-                _ => Err(Trap::notArray),
-            },
-            _ => Err(Trap::notArray),
-        }
-    }
-    #[inline]
-    pub fn as_bytes(&self) -> Res<&[u8]> {
-        if let Some(xs) = self.0.downcast::<Vec<u8>>() {
-            return Ok(xs);
-        }
-        match self.v() {
-            V::Mapped(r, at) => match r.kind_of(at) {
-                Kind::Bytes(b) => Ok(b),
-                _ => Err(Trap::notBytes),
-            },
-            _ => Err(Trap::notBytes),
-        }
-    }
     /// The same three to write to, copied first if something else refers to them.
     #[inline]
     pub fn str_mut(&mut self) -> Res<&mut String> {
@@ -1133,39 +801,9 @@ impl Val {
         }
         Err(Trap::notBytes)
     }
-    /// The elements of a Lean list.
-    pub fn list(&self) -> Res<Vec<Val>> {
-        let mut out = vec![];
-        let mut v = B::R(self);
-        loop {
-            if matches!(v, B::N(0)) || matches!(v, B::R(x) if matches!(x.v(), V::Enum(0) | V::Nat(0))) {
-                return Ok(out);
-            }
-            match v.as_ctor() {
-                Some(c) if c.tag == 0 && c.len() == 0 => return Ok(out),
-                Some(c) if c.tag == 1 && c.len() == 2 => {
-                    out.push(c.field(0).val());
-                    v = c.field(1);
-                }
-                _ => return Err(Trap::notCtor),
-            }
-        }
-    }
     pub fn of_list(xs: &[Val]) -> Val {
         xs.iter().rev().fold(Val::Enum(0), |l, x| Val::plain(1, vec![x.clone(), l]))
     }
-}
-
-/// A value that something else holds, for as long as `'a`: a reference to it, or what stands for
-/// it if it is in a file, or a number of a file. It is copied as a reference is. Compiled programs
-/// pass borrowed values like this, so that the objects of files are used where they are.
-#[derive(Clone, Copy)]
-pub enum B<'a> {
-    R(&'a Val),
-    /// An object of a file, which may be a large number.
-    M(&'static Region, u32),
-    /// A natural number, as a file has one in a field.
-    N(u64),
 }
 
 /// A value to read, which may have been made for the purpose.
@@ -1194,148 +832,216 @@ fn mapped_field(r: &'static Region, at: u32, i: usize) -> Option<B<'static>> {
     }
 }
 
-// Compiled programs use these everywhere. Only the case of a reference is in place: the others are
-// calls, so that the code for objects of files is not copied into every function.
+/// A value that something else holds, for as long as `'a`, or an immediate one: one word, copied
+/// without counting, so that it is passed in a register. Compiled programs pass borrowed values
+/// like this. An object of a file is an immediate value (`Val::Mapped`), and so is a number of a
+/// file; a large number of a file is a value that the file keeps (`Region::get`).
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct B<'a>(obj::Ref<'a, Val>);
+
+/// A constructor borrowed as `B` borrows: see `obj::ObjRef`.
+pub type ObjRef<'a> = obj::ObjRef<'a, Val>;
+
+#[allow(non_snake_case)]
 impl<'a> B<'a> {
-    /// A natural number below 2^63, if it is one without a call.
+    #[inline(always)]
+    pub fn R(v: &'a Val) -> B<'a> {
+        B(v.0.borrow())
+    }
+    /// The object of a file at `at`, which is not a large number.
+    #[inline(always)]
+    pub fn M(r: &'static Region, at: u32) -> B<'static> {
+        match obj::Ref::imm(imm::MAPPED, (r.index() as u64) << 32 | at as u64) {
+            Some(w) => B(w),
+            None => unreachable!("a file number has 25 bits"),
+        }
+    }
+    /// A natural number below 2^63, as a file has one in a field.
+    #[inline(always)]
+    pub fn N(n: u64) -> B<'static> {
+        match obj::Ref::nat(n & (u64::MAX >> 1)) {
+            Some(w) => B(w),
+            None => unreachable!(),
+        }
+    }
+
+    /// What it is.
+    #[inline(always)]
+    pub fn v(self) -> V<'a> {
+        match self.0.is() {
+            obj::Is::Nat(n) => V::Nat(n),
+            obj::Is::Imm(k, n) => imm_v(k, n),
+            obj::Is::Obj(o) => V::C(o),
+            obj::Is::Wide(k, n) => wide_v(k as u32, n),
+            obj::Is::Boxed(t) => self.boxed_v(t),
+        }
+    }
+    #[inline(never)]
+    fn boxed_v(self, t: u8) -> V<'a> {
+        let w = self.0;
+        let v = match t {
+            tag::ARRAY => w.downcast::<Vec<Val>>().map(V::Array),
+            tag::STR => w.downcast::<String>().map(V::Str),
+            tag::CLO => w.downcast::<Clo>().map(V::Clo),
+            tag::BYTES => w.downcast::<Vec<u8>>().map(V::Bytes),
+            tag::BIG_NAT => w.downcast::<Big>().map(V::BigNat),
+            tag::BIG_INT => w.downcast::<(bool, Big)>().map(V::BigInt),
+            #[cfg(feature = "threads")]
+            tag::REF => w.downcast::<kinds::Ref>().map(V::Ref),
+            #[cfg(feature = "threads")]
+            tag::CELL => w.downcast::<kinds::Cell>().map(V::Cell),
+            #[cfg(feature = "threads")]
+            tag::THUNK => w.downcast::<kinds::Thunk>().map(V::Thunk),
+            #[cfg(feature = "threads")]
+            tag::GUARD => w.downcast::<Rc<crate::threads::Guard>>().map(V::Guard),
+            _ => None,
+        };
+        v.unwrap_or_else(|| unreachable!("a boxed value of the wrong type"))
+    }
+    /// The bits of the word: for an object, where it is.
+    #[inline(always)]
+    pub fn bits(self) -> u64 {
+        self.0.bits()
+    }
+    /// Whether it owns no memory.
+    #[inline(always)]
+    pub fn is_flat(self) -> bool {
+        !self.0.is_ptr()
+    }
+    /// Whether two are the same object, or the same immediate value.
+    #[inline(always)]
+    pub fn same(self, other: B<'_>) -> bool {
+        self.bits() == other.bits()
+    }
+    /// A natural number below 2^63, which is in the word.
     #[inline(always)]
     pub fn as_nat(self) -> Option<u64> {
-        match self {
-            B::R(v) => v.as_nat(),
-            B::N(n) => Some(n),
-            B::M(..) => None,
-        }
+        let w = self.0.bits();
+        (w & 1 == 1).then_some(w >> 1)
     }
-    /// The value, to read.
+    /// A constructor without fields, which is in the word.
     #[inline(always)]
-    pub fn v(self) -> Tmp<'a> {
-        match self {
-            B::R(v) => Tmp::R(v),
-            _ => Tmp::V(self.made()),
-        }
+    pub fn as_enum(self) -> Option<u64> {
+        let w = self.0.bits();
+        (w & 0x7f == (imm::ENUM as u64) << 2 | 2).then_some(w >> 7)
     }
-    /// A copy of the value.
+    /// The object of a file, if it is one.
+    #[inline(always)]
+    pub fn mapped(self) -> Option<(&'static Region, u32)> {
+        let w = self.0.bits();
+        (w & 0x7f == (imm::MAPPED as u64) << 2 | 2).then(|| (crate::olean::region((w >> 39) as u32), (w >> 7) as u32))
+    }
+    /// The closure it is.
+    #[inline(always)]
+    pub fn as_clo(self) -> Option<&'a Clo> {
+        self.0.downcast::<Clo>()
+    }
+    /// The object of a constructor.
+    #[inline(always)]
+    pub fn as_obj(self) -> Option<ObjRef<'a>> {
+        self.0.as_obj()
+    }
+    /// What it is boxed as, if a `T`.
+    #[inline(always)]
+    pub fn downcast<T: obj::Payload>(self) -> Option<&'a T> {
+        self.0.downcast::<T>()
+    }
+    /// A reference of its own to the same value.
     #[inline(always)]
     pub fn val(self) -> Val {
-        match self {
-            B::R(v) => v.clone(),
-            _ => self.made(),
+        Val(self.0.to_owned())
+    }
+    /// The value as an object of its own: an object of a file is copied, but not what it refers to.
+    #[inline]
+    pub fn view(self) -> Tmp<'a> {
+        match self.mapped() {
+            Some((r, at)) => Tmp::V(r.copy(at)),
+            None => Tmp::V(self.val()),
         }
     }
-    #[inline(never)]
-    fn made(self) -> Val {
-        match self {
-            B::R(v) => v.clone(),
-            B::N(n) => Val::Nat(n),
-            B::M(r, at) => r.value(at),
-        }
+    /// The value, as a reference that lives as long as the result: a copy, counted.
+    #[inline]
+    pub fn tmp(self) -> Tmp<'a> {
+        Tmp::V(self.val())
     }
     #[inline(always)]
-    pub fn field_ref(self, i: usize) -> Res<B<'a>> {
-        match self {
-            B::R(v) => v.field_ref(i),
-            _ => self.other_field_ref(i),
-        }
+    pub fn as_num(self) -> Option<(Ty, u64)> {
+        Some(match self.v() {
+            V::U8(n) => (Ty::U8, n),
+            V::U16(n) => (Ty::U16, n),
+            V::U32(n) => (Ty::U32, n),
+            V::U64(n) => (Ty::U64, n),
+            V::Usize(n) => (Ty::Usize, n),
+            _ => return None,
+        })
     }
-    #[inline(never)]
-    fn other_field_ref(self, i: usize) -> Res<B<'a>> {
-        match self {
-            B::R(v) => v.field_ref(i),
-            B::M(r, at) => mapped_field(r, at, i).ok_or_else(|| self.v().no_field()),
-            B::N(_) => Err(Trap::notCtor),
-        }
-    }
-    #[inline(always)]
-    pub fn field(self, i: usize) -> Res<Val> {
-        Ok(self.field_ref(i)?.val())
-    }
-    #[inline(always)]
-    pub fn scalar(self, word: usize, offset: usize, width: usize) -> Res<u64> {
-        match self {
-            B::R(v) => v.scalar(word, offset, width),
-            _ => self.other_scalar(word, offset, width),
-        }
-    }
-    #[inline(never)]
-    fn other_scalar(self, word: usize, offset: usize, width: usize) -> Res<u64> {
-        if let B::M(r, at) = self {
-            if let Kind::Ctor { n, data, .. } = r.kind(at) {
-                return read_bytes(data, scalar_at(n, word, offset)?, width);
+
+    /// A constructor, wherever it is.
+    #[inline]
+    pub fn as_ctor(self) -> Option<Ctor<'a>> {
+        match self.as_obj() {
+            Some(o) => {
+                let h = o.info();
+                Some(Ctor { tag: h.tag(), id: h.id(), data: o.scalars(), fs: Fs::R(o.fields()) })
             }
-        }
-        self.v().scalar(word, offset, width)
-    }
-    #[inline(always)]
-    pub fn branch(self) -> Res<u64> {
-        match self {
-            B::R(v) => v.branch(),
-            _ => self.other_branch(),
+            // Mostly a constructor without fields: there is nothing to call for.
+            None if self.is_flat() => self.mapped_ctor(),
+            None => None,
         }
     }
     #[inline(never)]
-    fn other_branch(self) -> Res<u64> {
-        match self {
-            B::M(r, at) => match r.kind(at) {
-                Kind::Ctor { tag, .. } => Ok(tag as u64),
-                _ => self.v().branch(),
-            },
-            B::N(n) => Ok(n),
-            B::R(v) => v.branch(),
-        }
-    }
-    #[inline(always)]
-    pub fn uint(self, ty: Ty) -> Res<u64> {
-        match self {
-            B::R(v) => v.uint(ty),
-            _ => self.other_uint(ty),
-        }
-    }
-    #[inline(never)]
-    fn other_uint(self, ty: Ty) -> Res<u64> {
-        // A boxed number of 64 bits: a constructor with its 8 bytes and nothing else.
-        if let B::M(r, at) = self {
-            if let Kind::Ctor { tag: 0, n: 0, data } = r.kind(at) {
-                if ty.bytes() == 8 && data.len() == 8 {
-                    return read_bytes(data, 0, 8);
-                }
-            }
-        }
-        self.v().uint(ty)
-    }
-    #[inline(always)]
-    pub fn small_nat(self) -> Res<Option<u64>> {
-        match self {
-            B::R(v) => v.small_nat(),
-            B::N(n) => Ok(Some(n)),
-            B::M(..) => self.other_small_nat(),
-        }
-    }
-    #[inline(never)]
-    fn other_small_nat(self) -> Res<Option<u64>> {
-        if let B::M(r, at) = self {
-            if let Kind::Ctor { tag, n: 0, .. } = r.kind(at) {
-                return Ok(Some(tag as u64));
-            }
-        }
-        self.v().small_nat()
-    }
-    #[inline(always)]
-    pub fn pos(self) -> Res<usize> {
-        Ok(self.small_nat()?.map_or(usize::MAX, |n| n as usize))
+    fn mapped_ctor(self) -> Option<Ctor<'static>> {
+        let (r, at) = self.mapped()?;
+        Ctor::mapped(r, at)
     }
     /// The constructor, read once for the code that reads several of its fields and scalars:
     /// `field_in`, `scalar_in` and `branch_in` then need not read it again. `None` if it is not
     /// one, and then they ask the value itself, which says what is wrong.
     #[inline(always)]
     pub fn header(self) -> Option<Ctor<'a>> {
-        match self {
-            B::R(v) => v.as_ctor(),
-            _ => self.other_header(),
+        self.as_ctor()
+    }
+
+    /// Field `i`, which is in this value, or stands for itself.
+    #[inline(always)]
+    pub fn field_ref(self, i: usize) -> Res<B<'a>> {
+        if let Some(o) = self.as_obj() {
+            if let Some(f) = o.fields().get(i) {
+                return Ok(B::R(f));
+            }
+        }
+        self.other_field_ref(i)
+    }
+    #[inline(never)]
+    fn other_field_ref(self, i: usize) -> Res<B<'a>> {
+        match self.mapped().and_then(|(r, at)| mapped_field(r, at, i)) {
+            Some(f) => Ok(f),
+            None => Err(self.no_field()),
+        }
+    }
+    #[cold]
+    pub(crate) fn no_field(self) -> Trap {
+        if self.as_enum().is_some() || self.as_ctor().is_some() { Trap::fieldOutOfRange } else { Trap::notCtor }
+    }
+    /// A copy of field `i`.
+    #[inline(always)]
+    pub fn field(self, i: usize) -> Res<Val> {
+        Ok(self.field_ref(i)?.val())
+    }
+    /// An unboxed field: `width` bytes at `offset` after word `word`.
+    #[inline(always)]
+    pub fn scalar(self, word: usize, offset: usize, width: usize) -> Res<u64> {
+        // Nearly always the fields are all words before it, so `word` says which variant this is.
+        match self.as_obj() {
+            Some(o) if o.len() == word => read_bytes(o.scalars(), offset, width),
+            _ => self.other_scalar(word, offset, width),
         }
     }
     #[inline(never)]
-    fn other_header(self) -> Option<Ctor<'a>> {
-        self.as_ctor()
+    fn other_scalar(self, word: usize, offset: usize, width: usize) -> Res<u64> {
+        let c = self.as_ctor().ok_or(Trap::notCtor)?;
+        read_bytes(c.data, scalar_at(c.len(), word, offset)?, width)
     }
     #[inline(always)]
     pub fn field_in(c: &Option<Ctor<'a>>, x: B<'a>, i: usize) -> Res<B<'a>> {
@@ -1368,61 +1074,20 @@ impl<'a> B<'a> {
     pub fn branch_in(c: &Option<Ctor<'a>>, x: B<'a>) -> Res<u64> {
         match c {
             Some(c) => Ok(c.tag as u64),
-            None => match x {
-                _ => x.branch(),
-            },
+            None => x.branch(),
         }
     }
-    /// A constructor, but not one without fields or scalars that is a number.
-    #[inline]
-    pub fn as_ctor(self) -> Option<Ctor<'a>> {
-        match self {
-            B::R(v) => v.as_ctor(),
-            B::M(r, at) => Ctor::mapped(r, at),
-            B::N(_) => None,
-        }
-    }
-    /// The bytes of a string.
-    #[inline]
-    pub fn str_bytes(self) -> Option<&'a [u8]> {
-        match self {
-            B::R(x) => match x.v() {
-                V::Str(s) => Some(s.as_bytes()),
-                V::Mapped(r, at) => B::M(r, at).str_bytes(),
-                _ => None,
-            },
-            B::M(r, at) => match r.kind(at) {
-                Kind::Str(b) => Some(b),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-    #[inline]
-    pub fn as_array(self) -> Res<Arr<'a>> {
-        match self {
-            B::R(v) => v.as_array(),
-            _ => self.other_array(),
-        }
-    }
-    #[inline(never)]
-    fn other_array(self) -> Res<Arr<'a>> {
-        match self {
-            B::M(r, at) => match r.kind(at) {
-                Kind::Array(n) => Ok(Arr::M(r, at, n)),
-                _ => Err(Trap::notArray),
-            },
-            _ => Err(Trap::notArray),
-        }
-    }
+
+    /// An element of this array, or `d` if there is none.
     #[inline]
     pub fn at_or(self, i: B<'_>, d: B<'a>) -> Res<B<'a>> {
         Ok(self.as_array()?.get(i.pos()?).unwrap_or(d))
     }
     #[inline]
     pub fn get_or(self, i: B<'_>, d: B<'_>) -> Res<Val> {
-        Ok(self.as_array()?.get(i.pos()?).unwrap_or(d).val())
+        Ok(self.as_array()?.get(i.pos()?).map_or_else(|| d.val(), B::val))
     }
+    /// An element of this array.
     #[inline]
     pub fn at(self, i: B<'_>) -> Res<B<'a>> {
         self.as_array()?.get(i.pos()?).ok_or(Trap::outOfRange)
@@ -1431,12 +1096,365 @@ impl<'a> B<'a> {
     pub fn at_num(self, i: u64) -> Res<B<'a>> {
         self.as_array()?.get(i as usize).ok_or(Trap::outOfRange)
     }
+
+    /// An object's address is eight times its allocation number, and that of a tagged word is
+    /// odd. Anything else gets a new number each time, so it is never equal to anything.
+    #[inline(always)]
+    pub fn addr(self, ids: &mut u64) -> u64 {
+        match self.as_obj() {
+            Some(o) if o.info().id() != 0 => 8 * o.info().id(),
+            _ => self.other_addr(ids),
+        }
+    }
+    #[inline(never)]
+    fn other_addr(self, ids: &mut u64) -> u64 {
+        match self.v() {
+            V::Enum(t) => 2 * t + 1,
+            V::Nat(n) | V::U8(n) | V::U16(n) | V::U32(n) | V::U64(n) | V::Usize(n) if n < 1 << 63 => 2 * n + 1,
+            V::Erased(_) => 1,
+            _ => match self.as_ctor() {
+                Some(c) if c.id != 0 => 8 * c.id,
+                // Without an allocation number, but with scalars and no fields.
+                Some(c) if c.len() == 0 => 2 * c.tag as u64 + 1,
+                _ => {
+                    *ids += 1;
+                    8 * *ids
+                }
+            },
+        }
+    }
+
+    /// The tag to branch on. A number too large to be one has no alternative.
+    #[inline]
+    pub fn branch(self) -> Res<u64> {
+        if let Some(o) = self.as_obj() {
+            return Ok(o.info().tag() as u64);
+        }
+        // A natural number, or an immediate constructor or fixed-width number.
+        let w = self.0.bits();
+        if w & 1 == 1 {
+            return Ok(w >> 1);
+        }
+        if w & 3 == 2 && (imm::ENUM as u64..=imm::USIZE as u64).contains(&(w >> 2 & 31)) {
+            return Ok(w >> 7);
+        }
+        self.other_branch().ok_or(Trap::notCtor)
+    }
+    #[inline(never)]
+    fn other_branch(self) -> Option<u64> {
+        match self.v() {
+            V::U8(n) | V::Nat(n) | V::U16(n) | V::U32(n) | V::U64(n) | V::Usize(n) => Some(n),
+            V::BigNat(_) => Some(u64::MAX),
+            V::Mapped(..) => self.as_ctor().map(|c| c.tag as u64),
+            _ => None,
+        }
+    }
+
+    /// A natural number, if it fits: `None` is a larger one.
+    #[inline]
+    pub fn small_nat(self) -> Res<Option<u64>> {
+        if let Some(n) = self.as_nat() {
+            return Ok(Some(n));
+        }
+        self.other_small_nat()
+    }
+    #[inline(never)]
+    fn other_small_nat(self) -> Res<Option<u64>> {
+        match self.v() {
+            V::Nat(n) => Ok(Some(n)),
+            V::Enum(t) => Ok(Some(t)),
+            V::Erased(_) => Ok(Some(0)),
+            V::BigNat(_) => Ok(None),
+            V::C(o) if o.is_empty() => Ok(Some(o.info().tag() as u64)),
+            V::Mapped(..) => match self.as_ctor() {
+                Some(c) if c.len() == 0 => Ok(Some(c.tag as u64)),
+                _ => Err(Trap::notNat),
+            },
+            _ => Err(Trap::notNat),
+        }
+    }
+    /// A position, where all that are too large are the same.
+    #[inline]
+    pub fn pos(self) -> Res<usize> {
+        Ok(self.small_nat()?.map_or(usize::MAX, |n| n as usize))
+    }
+    /// The digits of a natural number.
+    pub fn nat_digits<'b>(self, small: &'b mut [u64; 1]) -> Res<&'b [u64]>
+    where
+        'a: 'b,
+    {
+        match self.v() {
+            V::BigNat(b) => Ok(b),
+            _ => {
+                small[0] = self.small_nat()?.ok_or(Trap::notNat)?;
+                Ok(if small[0] == 0 { &[] } else { small })
+            }
+        }
+    }
+    /// The same number as an integer value.
+    #[inline]
+    pub fn int(self) -> Res<Val> {
+        match self.v() {
+            V::Int(_) | V::BigInt(_) => Ok(self.val()),
+            V::Nat(n) if n < 1 << 63 => Ok(Val::Int(n as u32 as i32 as i64)),
+            V::Nat(n) => Ok(Val::big_int(false, vec![n])),
+            V::BigNat(b) => Ok(Val::big_int(false, b.clone())),
+            _ => Err(Trap::notInt),
+        }
+    }
+    #[cold]
+    fn boxed(self, ty: Ty) -> Res<u64> {
+        match self.v() {
+            V::Nat(n) if n & !ty.mask() == 0 => Ok(n),
+            _ => match self.as_ctor() {
+                Some(c) if c.tag == 0 && c.len() == 0 && ty.bytes() == 8 && c.data.len() == 8 => read_bytes(c.data, 0, 8),
+                _ => Err(Trap::notUInt),
+            },
+        }
+    }
+    /// Mostly the number is in the word.
+    #[inline(always)]
+    pub fn uint(self, ty: Ty) -> Res<u64> {
+        let w = self.0.bits();
+        if w & 0x7f == (num_kind(ty) as u64) << 2 | 2 {
+            return Ok(w >> 7);
+        }
+        self.uint_other(ty)
+    }
+    #[inline(never)]
+    fn uint_other(self, ty: Ty) -> Res<u64> {
+        match self.as_num() {
+            Some((t, n)) if t == ty => Ok(n),
+            Some(_) => Err(Trap::notUInt),
+            None => self.boxed(ty),
+        }
+    }
+    pub fn f64(self) -> Res<f64> {
+        match self.v() {
+            V::Float(b) => Ok(f64::from_bits(b)),
+            _ => Ok(f64::from_bits(self.boxed(Ty::U64)?)),
+        }
+    }
+    pub fn f32(self) -> Res<f32> {
+        match self.v() {
+            V::Float32(b) => Ok(f32::from_bits(b as u32)),
+            _ => Err(Trap::notFloat),
+        }
+    }
+    /// An index, which is a natural number unless a type is given.
+    #[inline]
+    pub fn index(self, ty: Option<Ty>) -> Res<usize> {
+        match ty {
+            None => self.pos(),
+            Some(ty) => Ok(self.uint(ty)? as usize),
+        }
+    }
+    pub fn char(self) -> Res<char> {
+        char::from_u32(self.uint(Ty::U32)? as u32).ok_or(Trap::notChar)
+    }
+    #[inline]
+    pub fn as_str(self) -> Res<&'a str> {
+        if let Some(s) = self.0.downcast::<String>() {
+            return Ok(s);
+        }
+        match self.mapped() {
+            Some((r, at)) => match r.kind_of(at) {
+                Kind::Str(b) => Ok(r.str(b)),
+                _ => Err(Trap::notString),
+            },
+            None => Err(Trap::notString),
+        }
+    }
+    /// The bytes of a string.
+    #[inline]
+    pub fn str_bytes(self) -> Option<&'a [u8]> {
+        if let Some(s) = self.0.downcast::<String>() {
+            return Some(s.as_bytes());
+        }
+        match self.mapped() {
+            Some((r, at)) => match r.kind(at) {
+                Kind::Str(b) => Some(b),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+    #[inline]
+    pub fn as_array(self) -> Res<Arr<'a>> {
+        if let Some(xs) = self.0.downcast::<Vec<Val>>() {
+            return Ok(Arr::R(xs));
+        }
+        self.other_array()
+    }
+    #[inline(never)]
+    fn other_array(self) -> Res<Arr<'a>> {
+        match self.mapped() {
+            Some((r, at)) => match r.kind_of(at) {
+                Kind::Array(n) => Ok(Arr::M(r, at, n)),
+                _ => Err(Trap::notArray),
+            },
+            None => Err(Trap::notArray),
+        }
+    }
+    #[inline]
+    pub fn as_bytes(self) -> Res<&'a [u8]> {
+        if let Some(xs) = self.0.downcast::<Vec<u8>>() {
+            return Ok(xs);
+        }
+        match self.mapped() {
+            Some((r, at)) => match r.kind_of(at) {
+                Kind::Bytes(b) => Ok(b),
+                _ => Err(Trap::notBytes),
+            },
+            None => Err(Trap::notBytes),
+        }
+    }
+    /// The elements of a Lean list.
+    pub fn list(self) -> Res<Vec<Val>> {
+        let mut out = vec![];
+        let mut v = self;
+        loop {
+            if matches!(v.v(), V::Enum(0) | V::Nat(0)) {
+                return Ok(out);
+            }
+            match v.as_ctor() {
+                Some(c) if c.tag == 0 && c.len() == 0 => return Ok(out),
+                Some(c) if c.tag == 1 && c.len() == 2 => {
+                    out.push(c.field(0).val());
+                    v = c.field(1);
+                }
+                _ => return Err(Trap::notCtor),
+            }
+        }
+    }
 }
 
 impl<'a> From<&'a Val> for B<'a> {
     #[inline(always)]
     fn from(v: &'a Val) -> B<'a> {
         B::R(v)
+    }
+}
+
+/// Readers of values, which are those of the word borrowed (`B`).
+impl Val {
+    /// The value borrowed, by value.
+    #[inline(always)]
+    pub fn b(&self) -> B<'_> {
+        B::R(self)
+    }
+    /// What it is.
+    #[inline(always)]
+    pub fn v(&self) -> V<'_> {
+        self.b().v()
+    }
+    #[inline(always)]
+    pub fn as_nat(&self) -> Option<u64> {
+        self.b().as_nat()
+    }
+    #[inline(always)]
+    pub fn as_enum(&self) -> Option<u64> {
+        self.b().as_enum()
+    }
+    #[inline(always)]
+    pub fn as_clo(&self) -> Option<&Clo> {
+        self.b().as_clo()
+    }
+    #[inline(always)]
+    pub fn as_num(&self) -> Option<(Ty, u64)> {
+        self.b().as_num()
+    }
+    #[inline]
+    pub fn as_ctor(&self) -> Option<Ctor<'_>> {
+        self.b().as_ctor()
+    }
+    #[inline(always)]
+    pub fn field_ref(&self, i: usize) -> Res<B<'_>> {
+        self.b().field_ref(i)
+    }
+    #[cold]
+    #[allow(dead_code)]
+    pub(crate) fn no_field(&self) -> Trap {
+        self.b().no_field()
+    }
+    #[inline(always)]
+    pub fn field(&self, i: usize) -> Res<Val> {
+        self.b().field(i)
+    }
+    #[inline(always)]
+    pub fn scalar(&self, word: usize, offset: usize, width: usize) -> Res<u64> {
+        self.b().scalar(word, offset, width)
+    }
+    #[inline]
+    pub fn at_or<'a>(&'a self, i: B<'_>, d: B<'a>) -> Res<B<'a>> {
+        self.b().at_or(i, d)
+    }
+    #[inline]
+    pub fn get_or(&self, i: B<'_>, d: B<'_>) -> Res<Val> {
+        self.b().get_or(i, d)
+    }
+    #[inline]
+    pub fn at(&self, i: B<'_>) -> Res<B<'_>> {
+        self.b().at(i)
+    }
+    #[inline]
+    pub fn at_num(&self, i: u64) -> Res<B<'_>> {
+        self.b().at_num(i)
+    }
+    #[inline(always)]
+    pub fn addr(&self, ids: &mut u64) -> u64 {
+        self.b().addr(ids)
+    }
+    #[inline]
+    pub fn branch(&self) -> Res<u64> {
+        self.b().branch()
+    }
+    #[inline]
+    pub fn small_nat(&self) -> Res<Option<u64>> {
+        self.b().small_nat()
+    }
+    #[inline]
+    pub fn pos(&self) -> Res<usize> {
+        self.b().pos()
+    }
+    pub fn nat_digits<'a>(&'a self, small: &'a mut [u64; 1]) -> Res<&'a [u64]> {
+        self.b().nat_digits(small)
+    }
+    #[inline]
+    pub fn int(&self) -> Res<Val> {
+        self.b().int()
+    }
+    #[inline(always)]
+    pub fn uint(&self, ty: Ty) -> Res<u64> {
+        self.b().uint(ty)
+    }
+    pub fn f64(&self) -> Res<f64> {
+        self.b().f64()
+    }
+    pub fn f32(&self) -> Res<f32> {
+        self.b().f32()
+    }
+    #[inline]
+    pub fn index(&self, ty: Option<Ty>) -> Res<usize> {
+        self.b().index(ty)
+    }
+    pub fn char(&self) -> Res<char> {
+        self.b().char()
+    }
+    #[inline]
+    pub fn as_str(&self) -> Res<&str> {
+        self.b().as_str()
+    }
+    #[inline]
+    pub fn as_array(&self) -> Res<Arr<'_>> {
+        self.b().as_array()
+    }
+    #[inline]
+    pub fn as_bytes(&self) -> Res<&[u8]> {
+        self.b().as_bytes()
+    }
+    pub fn list(&self) -> Res<Vec<Val>> {
+        self.b().list()
     }
 }
 
