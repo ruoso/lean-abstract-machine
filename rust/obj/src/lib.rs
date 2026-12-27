@@ -45,15 +45,28 @@ impl Info {
     }
 }
 
+/// What every object starts with: see `Word`.
+#[repr(C)]
+struct Prefix {
+    count: Count,
+    kind: u8,
+}
+
+const CTOR: u8 = 0;
+const BOXED: u8 = 1;
+
 #[repr(C)]
 struct Header {
     count: Count,
-    info: Info,
+    kind: u8,
+    _pad: u8,
+    scalars: u16,
     fields: u32,
-    scalars: u32,
+    info: Info,
 }
 
 /// A reference to an object with fields of type `F`.
+#[repr(transparent)]
 pub struct Obj<F> {
     ptr: NonNull<Header>,
     _fields: PhantomData<F>,
@@ -83,7 +96,7 @@ impl<F> Obj<F> {
     /// An object of `fields` fields, `f(i)` for each in order, and `scalars` bytes of scalars, all 0.
     #[inline]
     pub fn new(info: Info, fields: usize, scalars: usize, mut f: impl FnMut(usize) -> F) -> Obj<F> {
-        let (n, m) = (u32::try_from(fields).unwrap_or_else(|_| too_large()), u32::try_from(scalars).unwrap_or_else(|_| too_large()));
+        let (n, m) = (u32::try_from(fields).unwrap_or_else(|_| too_large()), u16::try_from(scalars).unwrap_or_else(|_| too_large()));
         let (l, at_fields, at_scalars) = layout::<F>(fields, scalars);
         // SAFETY: the layout is not empty, as it has the header. Every part is written before the
         // object is given out: the header, each field, and the scalars. If `f` panics, the
@@ -94,7 +107,7 @@ impl<F> Obj<F> {
                 handle_alloc_error(l)
             }
             let h = p as *mut Header;
-            h.write(Header { count: Count::new(1), info, fields: n, scalars: m });
+            h.write(Header { count: Count::new(1), kind: CTOR, _pad: 0, scalars: m, fields: n, info });
             let fs = p.add(at_fields) as *mut F;
             for i in 0..fields {
                 fs.add(i).write(f(i));
@@ -253,6 +266,294 @@ impl<F> Obj<F> {
     }
 }
 
+/// What the payload of a boxed object has to be: shared between threads with `atomic`.
+#[cfg(feature = "atomic")]
+pub trait Payload: Send + Sync + 'static {}
+#[cfg(feature = "atomic")]
+impl<T: Send + Sync + 'static> Payload for T {}
+#[cfg(not(feature = "atomic"))]
+pub trait Payload: 'static {}
+#[cfg(not(feature = "atomic"))]
+impl<T: 'static> Payload for T {}
+
+/// What a boxed object's header points to: what its payload is, and how to free it.
+struct VTable {
+    id: std::any::TypeId,
+    free: unsafe fn(NonNull<Prefix>),
+}
+
+#[repr(C)]
+struct BoxHeader {
+    count: Count,
+    kind: u8,
+    vt: &'static VTable,
+}
+
+#[repr(C)]
+struct BoxObj<T> {
+    head: BoxHeader,
+    value: T,
+}
+
+struct Table<T>(PhantomData<T>);
+
+impl<T: Payload> Table<T> {
+    const VT: VTable = VTable { id: std::any::TypeId::of::<T>(), free: free_boxed::<T> };
+}
+
+/// SAFETY: `p` is a boxed object of `T` that nothing refers to any more.
+unsafe fn free_boxed<T>(p: NonNull<Prefix>) {
+    drop(Box::from_raw(p.as_ptr() as *mut BoxObj<T>));
+}
+
+#[inline(always)]
+fn count_inc(c: &Count) {
+    #[cfg(not(feature = "atomic"))]
+    {
+        let n = c.get().wrapping_add(1);
+        if n == 0 {
+            std::process::abort()
+        }
+        c.set(n);
+    }
+    #[cfg(feature = "atomic")]
+    if c.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > isize::MAX as usize {
+        std::process::abort()
+    }
+}
+
+/// Whether this was the last reference.
+#[inline(always)]
+fn count_dec(c: &Count) -> bool {
+    #[cfg(not(feature = "atomic"))]
+    {
+        let n = c.get() - 1;
+        c.set(n);
+        n == 0
+    }
+    #[cfg(feature = "atomic")]
+    {
+        use std::sync::atomic::{fence, Ordering};
+        if c.fetch_sub(1, Ordering::Release) != 1 {
+            return false;
+        }
+        fence(Ordering::Acquire);
+        true
+    }
+}
+
+#[inline(always)]
+fn count_get(c: &Count) -> usize {
+    #[cfg(not(feature = "atomic"))]
+    return c.get();
+    #[cfg(feature = "atomic")]
+    return c.load(std::sync::atomic::Ordering::Acquire);
+}
+
+/// A value in one word, never 0, as in Lean's runtime. In the lowest bits:
+///
+/// - `1`: a natural number below 2^63, in the other bits;
+/// - `10`: a number of 57 bits, and above `10` 5 bits that say what it is (`imm`);
+/// - `00`: a reference to an object, which is a constructor (`Obj<F>`) or another value boxed
+///   (`boxed`), with fields of type `F`.
+///
+/// Numbers are kept as pointers without provenance, so that a word that refers to an object and
+/// one that is a number are the same type.
+#[repr(transparent)]
+pub struct Word<F> {
+    ptr: NonNull<Prefix>,
+    _fields: PhantomData<F>,
+}
+
+#[cfg(feature = "atomic")]
+unsafe impl<F: Send + Sync> Send for Word<F> {}
+#[cfg(feature = "atomic")]
+unsafe impl<F: Send + Sync> Sync for Word<F> {}
+
+/// What a word is.
+pub enum Is<'a, F> {
+    Nat(u64),
+    /// The kind and the number of an immediate value.
+    Imm(u32, u64),
+    Obj(&'a Obj<F>),
+    /// Another boxed value: see `Word::downcast`.
+    Boxed,
+}
+
+impl<F> Word<F> {
+    #[inline(always)]
+    fn of_bits(w: u64) -> Word<F> {
+        match std::num::NonZeroUsize::new(w as usize) {
+            Some(n) => Word { ptr: NonNull::without_provenance(n), _fields: PhantomData },
+            None => unreachable!(),
+        }
+    }
+    /// A natural number below 2^63.
+    #[inline(always)]
+    pub fn nat(n: u64) -> Option<Word<F>> {
+        (n < 1 << 63).then(|| Word::of_bits(n << 1 | 1))
+    }
+    /// An immediate value: a kind below 32, and a number below 2^57.
+    #[inline(always)]
+    pub fn imm(kind: u32, n: u64) -> Option<Word<F>> {
+        (kind < 32 && n < 1 << 57).then(|| Word::of_bits(n << 7 | (kind as u64) << 2 | 0b10))
+    }
+    /// The bits of the word: for an object, where it is.
+    #[inline(always)]
+    pub fn bits(&self) -> u64 {
+        self.ptr.as_ptr() as usize as u64
+    }
+    #[inline(always)]
+    pub fn is_ptr(&self) -> bool {
+        self.bits() & 3 == 0
+    }
+    #[inline(always)]
+    fn kind(&self) -> Option<u8> {
+        // SAFETY: a word whose lowest bits are 00 refers to an object, which lives while it does.
+        self.is_ptr().then(|| unsafe { self.ptr.as_ref().kind })
+    }
+    /// What it is.
+    #[inline(always)]
+    pub fn is(&self) -> Is<'_, F> {
+        let w = self.bits();
+        if w & 1 == 1 {
+            Is::Nat(w >> 1)
+        } else if w & 2 == 2 {
+            Is::Imm((w >> 2) as u32 & 31, w >> 7)
+        } else {
+            match self.as_obj() {
+                Some(o) => Is::Obj(o),
+                None => Is::Boxed,
+            }
+        }
+    }
+    #[inline(always)]
+    pub fn as_obj(&self) -> Option<&Obj<F>> {
+        // SAFETY: a constructor's word is the same pointer as its `Obj`, and both are transparent.
+        (self.kind() == Some(CTOR)).then(|| unsafe { &*(self as *const Word<F> as *const Obj<F>) })
+    }
+    #[inline(always)]
+    pub fn as_obj_mut(&mut self) -> Option<&mut Obj<F>> {
+        // SAFETY: as for `as_obj`. `Obj` only ever puts another constructor in its place.
+        (self.kind() == Some(CTOR)).then(|| unsafe { &mut *(self as *mut Word<F> as *mut Obj<F>) })
+    }
+    #[inline(always)]
+    pub fn from_obj(o: Obj<F>) -> Word<F> {
+        let ptr = o.ptr.cast::<Prefix>();
+        std::mem::forget(o);
+        Word { ptr, _fields: PhantomData }
+    }
+    #[inline(always)]
+    pub fn into_obj(self) -> Result<Obj<F>, Word<F>> {
+        if self.kind() != Some(CTOR) {
+            return Err(self);
+        }
+        let ptr = self.ptr.cast::<Header>();
+        std::mem::forget(self);
+        Ok(Obj { ptr, _fields: PhantomData })
+    }
+    /// A value of another type, in an object of its own.
+    #[inline]
+    pub fn boxed<T: Payload>(value: T) -> Word<F> {
+        let b = Box::new(BoxObj { head: BoxHeader { count: Count::new(1), kind: BOXED, vt: &Table::<T>::VT }, value });
+        // SAFETY: `Box::into_raw` is never null.
+        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(b)) }.cast::<Prefix>();
+        Word { ptr, _fields: PhantomData }
+    }
+    #[inline(always)]
+    fn boxed_of<T: Payload>(&self) -> Option<NonNull<BoxObj<T>>> {
+        if self.kind() != Some(BOXED) {
+            return None;
+        }
+        let p = self.ptr.cast::<BoxObj<T>>();
+        // SAFETY: a boxed object starts with a `BoxHeader`, whatever its payload.
+        let vt = unsafe { p.cast::<BoxHeader>().as_ref().vt };
+        (vt.id == std::any::TypeId::of::<T>()).then_some(p)
+    }
+    /// The boxed value, if it is of type `T`.
+    #[inline(always)]
+    pub fn downcast<T: Payload>(&self) -> Option<&T> {
+        // SAFETY: the type was checked, and the object lives while this word does.
+        self.boxed_of::<T>().map(|p| unsafe { &(*p.as_ptr()).value })
+    }
+    /// The same, to change, if this is the only reference.
+    #[inline(always)]
+    pub fn downcast_mut<T: Payload>(&mut self) -> Option<&mut T> {
+        let p = self.boxed_of::<T>()?;
+        // SAFETY: nothing else refers to the object, and `&mut self` keeps it so.
+        (self.count() == 1).then(|| unsafe { &mut (*p.as_ptr()).value })
+    }
+    /// The same, copied first if something else refers to it.
+    #[inline]
+    pub fn make_mut<T: Payload + Clone>(&mut self) -> Option<&mut T> {
+        let v = self.downcast::<T>()?;
+        if self.count() != 1 {
+            *self = Word::boxed(v.clone());
+        }
+        self.downcast_mut::<T>()
+    }
+    /// The boxed value itself, if this is the only reference.
+    #[inline]
+    pub fn try_unwrap<T: Payload>(self) -> Result<T, Word<F>> {
+        let Some(p) = self.boxed_of::<T>() else { return Err(self) };
+        if self.count() != 1 {
+            return Err(self);
+        }
+        std::mem::forget(self);
+        // SAFETY: this was the only reference, of an object made by `Word::boxed` with this type.
+        Ok(unsafe { Box::from_raw(p.as_ptr()) }.value)
+    }
+    /// How many references there are to its object, or 0.
+    #[inline(always)]
+    pub fn count(&self) -> usize {
+        // SAFETY: as for `kind`.
+        if self.is_ptr() { count_get(unsafe { &self.ptr.as_ref().count }) } else { 0 }
+    }
+    #[inline(always)]
+    pub fn ptr_eq(a: &Word<F>, b: &Word<F>) -> bool {
+        a.ptr == b.ptr
+    }
+}
+
+impl<F> Clone for Word<F> {
+    #[inline(always)]
+    fn clone(&self) -> Word<F> {
+        if self.is_ptr() {
+            // SAFETY: as for `kind`.
+            count_inc(unsafe { &self.ptr.as_ref().count });
+        }
+        Word { ptr: self.ptr, _fields: PhantomData }
+    }
+}
+
+impl<F> Drop for Word<F> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: as for `kind`.
+        if self.is_ptr() && count_dec(unsafe { &self.ptr.as_ref().count }) {
+            self.free()
+        }
+    }
+}
+
+impl<F> Word<F> {
+    #[inline(never)]
+    fn free(&mut self) {
+        // SAFETY: this was the last reference. A constructor is freed as its `Obj` is; another
+        // object by the function of its type.
+        unsafe {
+            if self.ptr.as_ref().kind == CTOR {
+                let mut o: Obj<F> = Obj { ptr: self.ptr.cast::<Header>(), _fields: PhantomData };
+                o.free();
+                std::mem::forget(o);
+            } else {
+                let vt = self.ptr.cast::<BoxHeader>().as_ref().vt;
+                (vt.free)(self.ptr)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +612,48 @@ mod tests {
         assert_eq!(Rc::strong_count(&x), 5);
         drop(p);
         assert_eq!(Rc::strong_count(&x), 1);
+    }
+
+    #[test]
+    fn words() {
+        type W = Word<u64>;
+        let n = W::nat(5).unwrap();
+        assert!(matches!(n.is(), Is::Nat(5)));
+        assert!(W::nat(1 << 63).is_none());
+        let i = W::imm(7, (1 << 57) - 1).unwrap();
+        assert!(matches!(i.is(), Is::Imm(7, x) if x == (1 << 57) - 1));
+        assert!(W::imm(32, 0).is_none() && W::imm(0, 1 << 57).is_none());
+        let o = W::from_obj(Obj::new(Info::new(2, 9), 2, 1, |i| i as u64 + 40));
+        let p = o.clone();
+        match p.is() {
+            Is::Obj(x) => assert_eq!((x.fields(), x.info().tag(), x.count()), (&[40u64, 41][..], 2, 2)),
+            _ => panic!(),
+        }
+        drop(o);
+        let mut q = p.clone();
+        q.as_obj_mut().unwrap().make_mut().1[0] = 7;
+        assert_eq!((p.as_obj().unwrap().fields()[0], q.as_obj().unwrap().fields()[0]), (40, 7));
+        assert!(q.into_obj().is_ok());
+    }
+
+    #[test]
+    fn boxed() {
+        type W = Word<u64>;
+        let x = std::sync::Arc::new(3);
+        let mut b = W::boxed(vec![x.clone(), x.clone()]);
+        assert!(matches!(b.is(), Is::Boxed));
+        assert!(b.downcast::<String>().is_none());
+        assert_eq!(b.downcast::<Vec<std::sync::Arc<i32>>>().unwrap().len(), 2);
+        let c = b.clone();
+        assert!(b.downcast_mut::<Vec<std::sync::Arc<i32>>>().is_none());
+        b.make_mut::<Vec<std::sync::Arc<i32>>>().unwrap().push(x.clone());
+        assert_eq!(std::sync::Arc::strong_count(&x), 6);
+        assert_eq!(c.downcast::<Vec<std::sync::Arc<i32>>>().unwrap().len(), 2);
+        let Err(c) = c.try_unwrap::<String>() else { panic!() };
+        let Ok(v) = c.try_unwrap::<Vec<std::sync::Arc<i32>>>() else { panic!() };
+        assert_eq!(v.len(), 2);
+        drop(v);
+        drop(b);
+        assert_eq!(std::sync::Arc::strong_count(&x), 1);
     }
 }
