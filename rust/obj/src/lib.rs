@@ -11,7 +11,7 @@
 //! and changed only through `&mut` when this is the only reference (`get_mut`), or after copying it
 //! (`make_mut`), as with `Rc`.
 
-use std::alloc::{handle_alloc_error, Layout};
+use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
@@ -172,7 +172,10 @@ impl<F> Obj<F> {
         // object is given out: the header, each field, and the scalars. If `f` panics, the
         // allocation and the fields written so far are leaked, which is safe.
         unsafe {
-            let p = blocks::alloc(l);
+            let p = alloc(l);
+            if p.is_null() {
+                handle_alloc_error(l)
+            }
             let h = p as *mut Header;
             h.write(Header { count: Count::new(1), kind: CTOR, _pad: 0, scalars: m, fields: n, info });
             let fs = p.add(at_fields) as *mut F;
@@ -321,7 +324,7 @@ impl<F> Obj<F> {
         // dropped once, and then the allocation is given back with the layout it was made with.
         unsafe {
             std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(fs, n));
-            blocks::dealloc(self.ptr.as_ptr() as *mut u8, l);
+            dealloc(self.ptr.as_ptr() as *mut u8, l);
         }
     }
 }
@@ -358,126 +361,6 @@ struct WideObj {
     kind: u8,
     sub: u8,
     n: u64,
-}
-
-/// Constructors are made and freed all the time, mostly small: those freed are kept for the next of
-/// the same size, in a list per size and thread through the blocks themselves, rather than given
-/// back to `malloc` each time. A block is kept by the thread that frees it, whichever made it: they
-/// all come from the global allocator with the same layout.
-mod blocks {
-    use super::{handle_alloc_error, Layout};
-    use std::cell::Cell;
-
-    /// Sizes kept: multiples of 8 bytes up to this many words.
-    const WORDS: usize = 32;
-    /// How many blocks are kept of each size.
-    const KEEP: u32 = 1 << 13;
-
-    pub(super) struct Lists {
-        /// The first free block of each size; each starts with a pointer to the next.
-        heads: [Cell<*mut u8>; WORDS + 1],
-        counts: [Cell<u32>; WORDS + 1],
-    }
-
-    impl Drop for Lists {
-        fn drop(&mut self) {
-            for w in 1..=WORDS {
-                let mut p = self.heads[w].replace(std::ptr::null_mut());
-                while !p.is_null() {
-                    // SAFETY: every block in the list is free, of `w` words, and starts with the
-                    // pointer to the next.
-                    unsafe {
-                        let next = (p as *mut *mut u8).read();
-                        std::alloc::dealloc(p, layout(w));
-                        p = next;
-                    }
-                }
-            }
-        }
-    }
-
-    thread_local! {
-        static LISTS: Lists = const {
-            Lists { heads: [const { Cell::new(std::ptr::null_mut()) }; WORDS + 1], counts: [const { Cell::new(0) }; WORDS + 1] }
-        };
-    }
-
-    #[inline(always)]
-    fn layout(words: usize) -> Layout {
-        match Layout::from_size_align(8 * words, 8) {
-            Ok(l) => l,
-            Err(_) => unreachable!(),
-        }
-    }
-    /// The size class of `l`, if blocks of it are kept.
-    #[inline(always)]
-    fn class(l: Layout) -> Option<usize> {
-        (l.align() <= 8 && l.size() <= 8 * WORDS).then(|| l.size().div_ceil(8))
-    }
-
-    /// A block for `l`, which is not empty.
-    ///
-    /// # Safety
-    /// As `std::alloc::alloc`; give it back with `dealloc` and the same layout.
-    #[inline(always)]
-    pub(super) unsafe fn alloc(l: Layout) -> *mut u8 {
-        if let Some(w) = class(l) {
-            let p = LISTS
-                .try_with(|ls| {
-                    let p = ls.heads[w].get();
-                    if !p.is_null() {
-                        // SAFETY: a block in the list is free and starts with the next.
-                        ls.heads[w].set(unsafe { (p as *mut *mut u8).read() });
-                        ls.counts[w].set(ls.counts[w].get() - 1);
-                    }
-                    p
-                })
-                .unwrap_or(std::ptr::null_mut());
-            if !p.is_null() {
-                return p;
-            }
-            return fresh(layout(w));
-        }
-        fresh(l)
-    }
-    #[inline(never)]
-    fn fresh(l: Layout) -> *mut u8 {
-        // SAFETY: the layout is not empty.
-        let p = unsafe { std::alloc::alloc(l) };
-        if p.is_null() {
-            handle_alloc_error(l)
-        }
-        p
-    }
-
-    /// Give back a block that `alloc` gave for `l`, which nothing refers to any more.
-    ///
-    /// # Safety
-    /// As `std::alloc::dealloc`.
-    #[inline(always)]
-    pub(super) unsafe fn dealloc(p: *mut u8, l: Layout) {
-        if let Some(w) = class(l) {
-            let kept = LISTS
-                .try_with(|ls| {
-                    if ls.counts[w].get() >= KEEP {
-                        return false;
-                    }
-                    // SAFETY: the block is free and at least a word long.
-                    unsafe { (p as *mut *mut u8).write(ls.heads[w].get()) };
-                    ls.heads[w].set(p);
-                    ls.counts[w].set(ls.counts[w].get() + 1);
-                    true
-                })
-                .unwrap_or(false);
-            if !kept {
-                // SAFETY: as the caller says; it was made with this size class.
-                unsafe { std::alloc::dealloc(p, layout(w)) };
-            }
-            return;
-        }
-        // SAFETY: as the caller says.
-        unsafe { std::alloc::dealloc(p, l) };
-    }
 }
 
 /// Numbers of 64 bits are made and freed in loops: those freed are kept for the next, rather than
