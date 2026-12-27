@@ -6,7 +6,7 @@
 
 use crate::image::{Instr, Program, Sys, Use, NOWHERE};
 use crate::object;
-use crate::prim;
+use crate::prim::{self, Prim};
 use crate::val::*;
 use std::collections::{HashSet, VecDeque};
 use std::io::Write;
@@ -110,6 +110,17 @@ fn forget(stack: &mut [Val], base: usize, x: Use) {
     }
 }
 
+/// Remove the values above `to`, freeing only those that hold memory: most are numbers, or were
+/// taken by their last use.
+#[inline(always)]
+fn truncate(stack: &mut Vec<Val>, to: usize) {
+    while stack.len() > to {
+        if let Some(v) = stack.pop() {
+            v.done()
+        }
+    }
+}
+
 /// Keep the `n` values at the top, and remove what is between them and `to`.
 #[inline(always)]
 fn slide(stack: &mut Vec<Val>, to: usize, n: usize) {
@@ -118,7 +129,7 @@ fn slide(stack: &mut Vec<Val>, to: usize, n: usize) {
         for i in 0..n {
             stack.swap(to + i, from + i);
         }
-        stack.truncate(to + n);
+        truncate(stack, to + n);
     } else {
         stack.drain(to..from);
     }
@@ -488,7 +499,7 @@ impl<'p> Machine<'p> {
     #[inline(always)]
     fn suspend(&mut self, tail: bool, pc: usize) {
         if tail {
-            self.thread.stack.truncate(self.base);
+            truncate(&mut self.thread.stack, self.base);
         } else {
             self.thread.frames.push(Frame::Bind { base: self.base as u32, pc: pc as u32 });
         }
@@ -562,6 +573,33 @@ impl<'p> Machine<'p> {
                 Instr::Prim1(p, x) => {
                     let v = prim::look1(p, at!(x))?;
                     forget!(x);
+                    push!(v)
+                }
+                // The arithmetic of numbers that fit in a word, without the general primitive.
+                Instr::Prim2(Prim::UIntBin(ty, op), x, y) => {
+                    let v = match (at!(x).as_num(), at!(y).as_num()) {
+                        (Some((t, a)), Some((u, b))) if t == ty && u == ty => Val::num(ty, prim::fast_uint_bin(ty, op, a, b)?),
+                        _ => prim::look2(Prim::UIntBin(ty, op), at!(x), at!(y))?,
+                    };
+                    forget!(x, y);
+                    push!(v)
+                }
+                Instr::Prim2(Prim::UIntCmp(ty, op), x, y) => {
+                    let v = match (at!(x).as_num(), at!(y).as_num()) {
+                        (Some((t, a)), Some((u, b))) if t == ty && u == ty => Val::bool(prim::fast_uint_cmp(op, a, b)? != 0),
+                        _ => prim::look2(Prim::UIntCmp(ty, op), at!(x), at!(y))?,
+                    };
+                    forget!(x, y);
+                    push!(v)
+                }
+                Instr::Prim2(Prim::NatBin(op), x, y) => {
+                    let v = prim::fast_nat_bin(op, B::R(at!(x)), B::R(at!(y)))?;
+                    forget!(x, y);
+                    push!(v)
+                }
+                Instr::Prim2(Prim::NatCmp(op), x, y) => {
+                    let v = Val::bool(prim::fast_nat_cmp(op, B::R(at!(x)), B::R(at!(y)))? != 0);
+                    forget!(x, y);
                     push!(v)
                 }
                 Instr::Prim2(p, x, y) => {
@@ -695,7 +733,7 @@ impl<'p> Machine<'p> {
                 }
                 Instr::Ret(x) => {
                     let v = take(&mut self.thread.stack[self.base + (x >> 1) as usize]);
-                    self.thread.stack.truncate(self.base);
+                    truncate(&mut self.thread.stack, self.base);
                     // The common case of `ret`.
                     if let Some(Frame::Bind { base, pc }) = self.thread.frames.last() {
                         self.steps += 1;
