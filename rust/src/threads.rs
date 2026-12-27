@@ -40,7 +40,7 @@ pub struct Lazy {
 
 /// The result of a task or promise.
 pub struct Cell {
-    value: OnceLock<Val>,
+    pub(crate) value: OnceLock<Val>,
     /// What goes on with the result, in this order.
     waiting: Mutex<Vec<Waiter>>,
     number: u64,
@@ -176,16 +176,19 @@ impl Shared {
         }
     }
 
+    /// A cell, which other threads can reach, and so what it holds.
     fn cell(&self, v: Option<Val>) -> Rc<Cell> {
         let value = OnceLock::new();
         if let Some(v) = v {
+            v.share();
             let _ = value.set(v);
         }
-        Rc::new(Cell { value, waiting: Mutex::new(vec![]), number: self.cells.fetch_add(1, Relaxed) })
+        Rc::new_shared(Cell { value, waiting: Mutex::new(vec![]), number: self.cells.fetch_add(1, Relaxed) })
     }
 
     /// Give a cell its value, unless it has one.
     fn finish(&'static self, cell: &Cell, v: Val) {
+        v.share();
         let waiters = {
             let mut waiting = lock(&cell.waiting);
             if cell.value.get().is_some() {
@@ -361,6 +364,7 @@ impl Rt {
 
     /// The program is finished, except for other threads.
     pub(crate) fn finished(self, v: Val) -> ! {
+        v.share();
         lock(&self.shared.pool).result = Some(v);
         self.go_on()
     }
@@ -416,6 +420,8 @@ impl Rt {
         Ok(match (op, n) {
             (Sys::ThreadPure, 1) => Val::Cell(shared.cell(Some(x))),
             (Sys::ThreadSpawn, 1) => {
+                // The job, and so the thread that runs it, is the only one to use the function.
+                let x = x.send();
                 let cell = shared.cell(None);
                 let job = Job { f: x, arg: Val::ERASED, io: false, bind: false, cell: cell.clone() };
                 shared.add(vec![(Val::UNIT, Waiter::Job(job))]);
@@ -423,6 +429,7 @@ impl Rt {
             }
             (Sys::ThreadMap | Sys::ThreadBind | Sys::ThreadMapIO | Sys::ThreadBindIO, 2) => {
                 let Val::Cell(source) = &y else { return Err(Trap::notRef) };
+                let x = x.send();
                 let cell = shared.cell(None);
                 let job = Waiter::Job(Job {
                     f: x,

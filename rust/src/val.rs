@@ -3,19 +3,21 @@
 use crate::big::{self, Big};
 use crate::olean::{Kind, Region};
 
-/// Compiled programs run Lean's threads at the same time, and they share values. So the reference
-/// counts have to be atomic, and what can change has a lock: see `threads.rs`. The interpreter
-/// runs one thread at a time. It is faster without all that, and keeps what can change in tables.
+/// Objects are counted by `lean-machine-rc`: by their own thread only, until another thread can
+/// reach them (`Val::share`), or not at all once they stay until the end (`Val::freeze`).
+/// Compiled programs run Lean's threads at the same time, so what can change has a lock: see
+/// `threads.rs`. The interpreter runs one thread at a time. It is faster without that, and keeps
+/// what can change in tables.
 #[cfg(not(feature = "threads"))]
 mod kinds {
-    pub use std::rc::Rc;
+    pub use rc::Rc;
     pub type Ref = u64;
     pub type Cell = u64;
     pub type Thunk = u64;
 }
 #[cfg(feature = "threads")]
 mod kinds {
-    pub use std::sync::Arc as Rc;
+    pub use rc::Rc;
     pub type Ref = Rc<crate::threads::Slot>;
     pub type Cell = Rc<crate::threads::Cell>;
     pub type Thunk = Rc<crate::threads::Lazy>;
@@ -85,7 +87,7 @@ pub enum Trap {
     primArity,
     outOfRange,
     deadlock,
-    missing(Rc<str>),
+    missing(std::sync::Arc<str>),
     /// Machine tasks, which no Lean code uses.
     unsupported,
     /// More than this implementation can represent.
@@ -302,12 +304,161 @@ impl Clone for Val {
         if self.is_flat() {
             self.copy_flat()
         } else {
-            self.share()
+            self.copy_object()
         }
     }
 }
 
+#[derive(Clone, Copy)]
+enum Mark {
+    Share,
+    Freeze,
+    Send,
+}
+
+/// How what `rc` refers to is to be marked, if it has to be: it was counted by this thread only.
+/// What is sent, but has other references, is shared instead, and so is what it refers to.
+#[inline]
+fn marked<T>(rc: &Rc<T>, m: Mark) -> Option<Mark> {
+    let changed = match m {
+        Mark::Share => Rc::share(rc),
+        Mark::Freeze => Rc::freeze(rc),
+        Mark::Send => match Rc::send(rc) {
+            rc::Sent::Moved => true,
+            rc::Sent::Not => false,
+            rc::Sent::Counted => return Rc::share(rc).then_some(Mark::Share),
+        },
+    };
+    changed.then_some(m)
+}
+
 impl Val {
+    /// Let other threads count what this value refers to, before another thread can reach it.
+    /// What is already shared or immortal is not looked at again, nor what it refers to, which is
+    /// already shared or immortal too.
+    pub fn share(&self) {
+        self.mark(Mark::Share)
+    }
+    /// The same, so that nothing counts it any more: it stays until the end. For what every thread
+    /// may read for as long as the program runs, such as its constants. What is shared stays so.
+    pub fn freeze(&self) {
+        self.mark(Mark::Freeze)
+    }
+    /// Give the value to one other thread, which is the only one to use it: this thread keeps no
+    /// reference to it. What this reference alone reaches is counted by that thread then, and what
+    /// else is reached is shared.
+    pub fn send(self) -> Val {
+        self.mark(Mark::Send);
+        self
+    }
+    fn mark(&self, m: Mark) {
+        // Not recursive, as lists can be very long.
+        let mut todo: Vec<(&Val, Mark)> = vec![(self, m)];
+        while let Some((v, m)) = todo.pop() {
+            macro_rules! fields {
+                ($o:expr) => {
+                    if let Some(m) = marked($o, m) {
+                        todo.extend($o.fields.iter().map(|x| (x, m)))
+                    }
+                };
+            }
+            match v {
+                Val::C0(o) => {
+                    marked(o, m);
+                }
+                Val::C1(o) => fields!(o),
+                Val::C2(o) => fields!(o),
+                Val::C3(o) => fields!(o),
+                Val::C4(o) => fields!(o),
+                Val::C5(o) => fields!(o),
+                Val::C6(o) => fields!(o),
+                Val::C7(o) => fields!(o),
+                Val::C8(o) => fields!(o),
+                Val::CN(o) => fields!(o),
+                Val::Array(xs) => {
+                    if let Some(m) = marked(xs, m) {
+                        todo.extend(xs.iter().map(|x| (x, m)))
+                    }
+                }
+                Val::Clo(c) => {
+                    if let Some(m) = marked(c, m) {
+                        todo.extend(c.args.iter().map(|x| (x, m)))
+                    }
+                }
+                Val::BigNat(x) => {
+                    marked(x, m);
+                }
+                Val::BigInt(x) => {
+                    marked(x, m);
+                }
+                Val::Str(x) => {
+                    marked(x, m);
+                }
+                Val::Bytes(x) => {
+                    marked(x, m);
+                }
+                // What can change is marked as it is now, and what is put into it later is
+                // shared then: see `Rt::set_ref` and `Rt::force`.
+                #[cfg(feature = "threads")]
+                Val::Ref(r) => {
+                    // What other threads can replace is left as it is, as Lean's runtime does:
+                    // they may free it.
+                    let local = Rc::is_local(r);
+                    if let Some(m) = marked(r, m) {
+                        if local {
+                            if let Some(x) = &*crate::threads::lock(&r.0) {
+                                x.mark(m)
+                            }
+                        }
+                    }
+                }
+                #[cfg(feature = "threads")]
+                Val::Thunk(t) => {
+                    let local = Rc::is_local(t);
+                    if let Some(m) = marked(t, m) {
+                        // A value never changes once it is there.
+                        if let Some(x) = t.value.get() {
+                            x.mark(m)
+                        }
+                        if local {
+                            crate::threads::lock(&t.f).mark(m)
+                        }
+                    }
+                }
+                // Cells are shared from the start, and so is what they hold. Their values never
+                // change once they are there, and are frozen with them.
+                #[cfg(feature = "threads")]
+                Val::Cell(c) => {
+                    if let Some(m) = marked(c, m) {
+                        if let Some(x) = c.value.get() {
+                            x.mark(m)
+                        }
+                    }
+                }
+                #[cfg(feature = "threads")]
+                Val::Guard(g) => {
+                    marked(g, m);
+                }
+                Val::Erased(_)
+                | Val::Nat(_)
+                | Val::Enum(_)
+                | Val::U8(_)
+                | Val::U16(_)
+                | Val::U32(_)
+                | Val::U64(_)
+                | Val::Usize(_)
+                | Val::Int(_)
+                | Val::Float(_)
+                | Val::Float32(_)
+                | Val::Mapped(..) => {}
+                #[cfg(feature = "threads")]
+                Val::Held(_) => {}
+                #[cfg(not(feature = "threads"))]
+                Val::Ref(_) | Val::Cell(_) | Val::Thunk(_) => {}
+            }
+        }
+    }
+
     /// The same as `clone`, but always a call. It is for functions with very many copies, which take
     /// long to compile otherwise: see `manyCopies` in `ToRust.lean`.
     #[inline(never)]
@@ -318,7 +469,7 @@ impl Val {
     /// otherwise makes one jump table of both cases. There is still one here, but for all values
     /// that come here it goes to the same place.
     #[inline(never)]
-    fn share(&self) -> Val {
+    fn copy_object(&self) -> Val {
         self.copy()
     }
     #[inline(never)]
@@ -547,7 +698,7 @@ impl Val {
     }
     /// Fields, tag, scalars and allocation number of a constructor that is an object of its own.
     #[inline]
-    fn parts(&self) -> Option<(&Head, &[Val])> {
+    pub(crate) fn parts(&self) -> Option<(&Head, &[Val])> {
         object!(self, o => Some((&o.head, &o.fields[..])), None)
     }
     /// A constructor, wherever it is.
@@ -618,24 +769,6 @@ impl Val {
             };
         }
         count!(Ref, Cell, Thunk, Guard, BigNat, BigInt, Clo, Str, Array, Bytes, CN, C0, C1, C2, C3, C4, C5, C6, C7, C8)
-    }
-    /// The object, whatever its number of fields, unless it has more than eight. This takes no jump
-    /// table either.
-    #[cfg(feature = "threads")]
-    #[inline(always)]
-    pub(crate) fn object(self) -> Result<Rc<Obj<[Val]>>, Val> {
-        Ok(match self {
-            Val::C0(o) => o,
-            Val::C1(o) => o,
-            Val::C2(o) => o,
-            Val::C3(o) => o,
-            Val::C4(o) => o,
-            Val::C5(o) => o,
-            Val::C6(o) => o,
-            Val::C7(o) => o,
-            Val::C8(o) => o,
-            v => return Err(v),
-        })
     }
     /// Move the given fields out of this constructor, or copy them if something else refers to it.
     #[cfg(feature = "threads")]

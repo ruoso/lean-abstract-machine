@@ -123,7 +123,7 @@ def sys : Sys → UInt8
   | .threadMapIO => 12 | .threadBindIO => 13 | .threadState => 14
   | .newCell => 15 | .resolveCell => 16 | .output => 17 | .panic => 18
   | .initializing => 19 | .endInit => 20 | .mkCtor => 21 | .writeFile => 22 | .askFile => 23
-  | .findFunction => 24
+  | .findFunction => 24 | .persist => 25
 
 /-- The lowest bit says whether this is the last use. -/
 def var (x : Var) : Put := nat (2 * x.i + if x.move then 1 else 0)
