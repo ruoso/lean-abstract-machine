@@ -103,7 +103,7 @@ def links : List (String × Lean.Name) :=
    ("lean_expr_instantiate_rev_range", `LeanMachine.Support.instantiateRevRangeFast),
    ("lean_expr_abstract", `LeanMachine.Support.abstract),
    ("lean_expr_abstract_range", `LeanMachine.Support.abstractRange),
-   ("lean_expr_instantiate_level_params", `LeanMachine.Support.instantiateLevelParams),
+   ("lean_expr_instantiate_level_params", `LeanMachine.Support.instantiateLevelParamsFast),
    ("lean_replace_expr", `LeanMachine.Support.replaceExpr),
    ("lean_find_expr", `LeanMachine.Support.findExpr),
    ("lean_find_ext_expr", `LeanMachine.Support.findExtExpr),

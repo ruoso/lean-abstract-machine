@@ -819,6 +819,17 @@ impl Rt {
                 self.done(y);
                 r
             }
+            (Sys::Leaves, 1) => {
+                let r = crate::instantiate::leaves(self, x.b())?;
+                self.done(x);
+                r
+            }
+            (Sys::ReplaceLeaves, 2) => {
+                let r = crate::instantiate::replace_leaves(self, x.b(), y.b())?;
+                self.done(x);
+                self.done(y);
+                r
+            }
             _ => return self.thread_op(op, n, [x, y]),
         })
     }

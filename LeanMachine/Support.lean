@@ -584,13 +584,34 @@ unsafe def abstract (e : @& Expr) (xs : @& Array Expr) : Expr := abstractRange e
 unsafe def replaceExpr (f : @& (Expr → Option Expr)) (e : @& Expr) : Expr :=
   (replaceCore f e).run' {}
 
+/-- What `instantiateLevelParams` replaces a constant or a sort by. -/
+@[inline] def levelLeaf (ps : List Name) (us : List Level) (e : Expr) : Option Expr :=
+  match e with
+  | .const _ vs => some (e.updateConst! (vs.map (·.instantiateParams ps us)))
+  | .sort u => some (e.updateSort! (u.instantiateParams ps us))
+  | _ => none
+
 unsafe def instantiateLevelParams (e : @& Expr) (ps : @& List Name) (us : @& List Level) : Expr :=
   if !e.hasLevelParam then e
-  else (replaceAux (fun e _ => !e.hasLevelParam)
-    (fun e _ => match e with
-      | .const _ vs => some (e.updateConst! (vs.map (·.instantiateParams ps us)))
-      | .sort u => some (e.updateSort! (u.instantiateParams ps us))
-      | _ => none) e 0).run' {}
+  else (replaceAux (fun e _ => !e.hasLevelParam) (fun e _ => levelLeaf ps us e) e 0).run' {}
+
+/-- The machine's operations `leaves` and `replaceLeaves`: the constants and sorts with level
+parameters, once for each number of binders around them, as `instantiateLevelParams` meets them;
+and the term with them replaced, in that order, shared as `instantiateLevelParams` shares. Only on
+the machine. -/
+@[extern "lean_machine_leaves"] opaque leavesPrim (e : Expr) : Option (Array Expr)
+@[extern "lean_machine_replace_leaves"] opaque replaceLeavesPrim (e : Expr) (rs : Array Expr) : Option Expr
+
+/-- `instantiateLevelParams` by the machine's operations: Lean replaces the constants and sorts,
+the machine the rest. -/
+unsafe def instantiateLevelParamsFast (e : @& Expr) (ps : @& List Name) (us : @& List Level) : Expr :=
+  if !e.hasLevelParam then e
+  else match leavesPrim e with
+    | none => instantiateLevelParams e ps us
+    | some ls =>
+      match replaceLeavesPrim e (ls.map fun l => (levelLeaf ps us l).getD l) with
+      | some r => r
+      | none => instantiateLevelParams e ps us
 
 /-- Search before subterms. `p` answers 0 for found, 1 to search the subterms, 2 to skip them. -/
 @[specialize] unsafe def findCore (partialApps : Bool) (p : Expr → UInt8) (e : @& Expr) (skipTest : Bool) :

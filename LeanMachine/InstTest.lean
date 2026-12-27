@@ -15,17 +15,18 @@ namespace LeanMachine.InstTest
 
 open Lean
 
-abbrev Conv := StateM (Nat × Std.HashMap USize Core.Val)
+/-- Allocation numbers, the values made for objects by address, and the terms by allocation number. -/
+abbrev Conv := StateM (Nat × Std.HashMap USize Core.Val × Std.HashMap Nat Expr)
 
 def le (d : UInt64) : ByteArray := Core.Inst.le d
 
 /-- `x` as a value: the same object, with the same allocation number, wherever Lean shares it. -/
 unsafe def shared {α : Type} (x : α) (make : Nat → Conv Core.Val) : Conv Core.Val := do
   let a := ptrAddrUnsafe x
-  if let some v := (← get).2[a]? then return v
-  let id ← modifyGet fun (i, m) => (i + 1, (i + 1, m))
+  if let some v := (← get).2.1[a]? then return v
+  let id ← modifyGet fun (i, m, t) => (i + 1, (i + 1, m, t))
   let v ← make id
-  modify fun (i, m) => (i, m.insert a v)
+  modify fun (i, m, t) => (i, m.insert a v, t)
   return v
 
 unsafe def name (n : Name) : Conv Core.Val :=
@@ -36,6 +37,7 @@ unsafe def name (n : Name) : Conv Core.Val :=
 
 unsafe def expr (e : Expr) : Conv Core.Val :=
   shared e fun id => do
+    modify fun (i, m, t) => (i, m, t.insert id e)
     let d := le e.data
     match e with
     | .bvar i => return .ctor 0 #[.nat i] d id
@@ -79,13 +81,13 @@ partial def objects (v : Core.Val) : StateM (Std.HashSet Nat) Unit := do
 `machine`, which is `instantiateCore`'s. -/
 unsafe def check (what : String) (n : Name) (b : Expr) (vs : Array Expr) (rev : Bool)
     (expected machine : Expr) : IO Unit := do
-  let ((bv, vsv), (ids, _)) := (do return (← expr b, ← vs.mapM expr) : Conv _).run (0, {})
+  let ((bv, vsv), (ids, _)) := (do return (← expr b, ← vs.mapM expr) : Conv _).run (0, {}, {})
   let (r, ids') := Core.Inst.run bv vsv rev ids
   let .ctor 1 #[r] _ _ := r | throw (.userError s!"{n}: {what}: the operation gave up")
-  let (ev, _) := (expr expected).run (0, {})
+  let (ev, _) := (expr expected).run (0, {}, {})
   unless Id.run ((same r ev).run' {}) do throw (.userError s!"{n}: {what}: another term than Lean's")
   let mine := ((objects r).run {}).2.size
-  let theirs := ((objects ((expr machine).run (0, {})).1).run {}).2.size
+  let theirs := ((objects ((expr machine).run (0, {}, {})).1).run {}).2.size
   unless mine == theirs do
     throw (.userError s!"{n}: {what}: {mine} objects, but {theirs} with instantiateCore")
   -- Each new term, and the `some`, got the next allocation number.
@@ -114,6 +116,49 @@ unsafe def compare (env : Environment) (p : Name → Bool) : IO Unit := do
       terms := terms + 1
   IO.println s!"instantiate: {terms} terms, the same as Lean"
   if terms = 0 then throw (.userError "nothing compared")
+
+/-! ## `leaves` and `replaceLeaves`
+
+`instantiateLevelParams` on the machine: the operation `leaves` finds the constants and sorts, Lean
+replaces them, and `replaceLeaves` puts them in. The result must be Lean's, shared as
+`Support.instantiateLevelParams` shares it. -/
+
+unsafe def checkLevels (n : Name) (e : Expr) (ps : List Name) (us : List Level) : IO Unit := do
+  let fail (what : String) : IO Unit := throw (.userError s!"{n}: instantiateLevelParams: {what}")
+  let (ev, (ids, objs, terms)) := (expr e).run (0, {}, {})
+  let (r, ids) := Core.Inst.leaves ev ids
+  let .ctor 1 #[.array ls] _ _ := r | fail "leaves gave up"; return
+  let mut rs := #[]
+  for l in ls do
+    let .ctor _ _ _ id := l | fail "a leaf that is not a term"; return
+    let some t := terms[id]? | fail "a leaf that is not from the term"; return
+    rs := rs.push ((Support.levelLeaf ps us t).getD t)
+  let (rsv, (ids, _, _)) := (rs.mapM expr).run (ids, objs, terms)
+  let (r, ids') := Core.Inst.replaceLeaves ev rsv ids
+  let .ctor 1 #[r] _ _ := r | fail "replaceLeaves gave up"; return
+  let (expected, _) := (expr (e.instantiateLevelParams ps us)).run (0, {}, {})
+  unless Id.run ((same r expected).run' {}) do fail "another term than Lean's"
+  let mine := ((objects r).run {}).2.size
+  let theirs := ((objects ((expr (Support.instantiateLevelParams e ps us)).run (0, {}, {})).1).run {}).2.size
+  unless mine == theirs do fail s!"{mine} objects, but {theirs} with Support.instantiateLevelParams"
+  let made := ((objects r).run {}).2.fold (fun k i => if i > ids then k + 1 else k) 0
+  unless ids' == ids + made + 1 do fail s!"{ids' - ids} allocation numbers for {made} new terms"
+
+unsafe def compareLevels (env : Environment) (p : Name → Bool) : IO Unit := do
+  let mut terms := 0
+  for (n, c) in env.constants.toList do
+    unless p n && !c.levelParams.isEmpty do continue
+    if c.type.approxDepth > 80 then continue
+    let us := c.levelParams.map fun _ => Level.succ (.param `v)
+    checkLevels n c.type c.levelParams us
+    if let some v := c.value? (allowOpaque := true) then
+      if v.approxDepth ≤ 80 then checkLevels n v c.levelParams us
+    terms := terms + 1
+  IO.println s!"instantiateLevelParams: {terms} constants, the same as Lean"
+  if terms = 0 then throw (.userError "nothing compared")
+
+#eval show CoreM Unit from do
+  unsafe compareLevels (← getEnv) fun n => n.hash % 50 == 0
 
 #eval show CoreM Unit from do
   unsafe compare (← getEnv) fun n => n.hash % 200 == 0

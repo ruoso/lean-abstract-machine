@@ -74,6 +74,12 @@ inductive Sys where
   /-- Lean's `Expr.instantiate`: given a term, an array to substitute and whether from its last,
   `some` of the result, or `none` where the machine leaves it to `instantiateCore`. -/
   | instantiate
+  /-- For `instantiateLevelParams`: given a term, `some` of an array of the constants and sorts in
+  it with level parameters, once for each with each number of binders crossed, or `none`. -/
+  | leaves
+  /-- Given a term and an array, `some` of the term with what `leaves` gives replaced by the
+  array's elements, in order, or `none`. -/
+  | replaceLeaves
   deriving Repr, BEq
 
 inductive Expr where
@@ -494,12 +500,18 @@ def nameHash (n : Val) : Option UInt64 := do
 inductive Leaf where
   | inst (subst : Array Val) (rev : Bool)
   | lift (s d : Nat)
+  /-- The constants and sorts with level parameters, in the order that `leaves` finds them. -/
+  | given (rs : Array Val)
+
+def levelParam (d : UInt64) : Bool := d &&& ((1 : UInt64) <<< 43) != 0
 
 def Leaf.skip : Leaf → UInt64 → Nat → Bool
   | .inst .., d, o => o ≥ range d
   | .lift s _, d, o => s + o ≥ range d
+  | .given _, d, _ => !levelParam d
 
-abbrev Run := StateT (Std.HashMap (Nat × Nat) Val) M
+/-- The cache, and how many of the replacements `given` were used. -/
+abbrev Run := StateT (Std.HashMap (Nat × Nat) Val × Nat) M
 
 mutual
 
@@ -507,16 +519,16 @@ partial def lift (e : Val) (s d : Nat) : M Val := do
   let (_, _, sc, _) ← ctorOf e
   let dd ← dataOf sc
   if d = 0 || s ≥ range dd then return e
-  (go (.lift s d) e 0).run' {}
+  (go (.lift s d) e 0).run' ({}, 0)
 
 partial def go (leaf : Leaf) (e : Val) (o : Nat) : Run Val := do
   let (tag, fs, sc, id) ← ctorOf e
   let d ← dataOf sc
   if leaf.skip d o then return e
   let key := (← idOf id, o)
-  if let some r := (← get)[key]? then return r
+  if let some r := (← get).1[key]? then return r
   let r ← node leaf e tag fs sc o
-  modify (·.insert key r)
+  modify fun (c, k) => (c.insert key r, k)
   return r
 
 partial def node (leaf : Leaf) (e : Val) (tag : Nat) (fs : Array Val) (sc : ByteArray) (o : Nat) :
@@ -525,6 +537,13 @@ partial def node (leaf : Leaf) (e : Val) (tag : Nat) (fs : Array Val) (sc : Byte
   let data (x : Val) : Run UInt64 := do let (_, _, s, _) ← ctorOf x; dataOf s
   let sameAs (x y : Val) : Run Bool := same x y
   let isCtor (x : Val) : Run Unit := do let _ ← ctorOf x
+  if let .given rs := leaf then
+    if tag = 3 || tag = 4 then
+      let (c, k) ← get
+      let r ← rs[k]?
+      set (c, k + 1)
+      return r
+    if tag = 0 then return e
   match tag with
   | 0 =>
     let i ← smallNat (← field 0)
@@ -538,6 +557,7 @@ partial def node (leaf : Leaf) (e : Val) (tag : Nat) (fs : Array Val) (sc : Byte
         lift v 0 o
       else bvar (i - n)
     | .lift s d => if i ≥ s + o then bvar (i + d) else return e
+    | .given _ => return e
   | 5 =>
     let f ← field 0; let a ← field 1
     isCtor f; isCtor a
@@ -603,7 +623,42 @@ def run (e : Val) (vs : Array Val) (rev : Bool) (ids : Nat) : Val × Nat :=
   let act : M Val := do
     let (_, _, sc, _) ← ctorOf e
     let d ← dataOf sc
-    let r ← if vs.isEmpty || range d = 0 then pure e else (go (.inst vs rev) e 0).run' {}
+    let r ← if vs.isEmpty || range d = 0 then pure e else (go (.inst vs rev) e 0).run' ({}, 0)
+    make 1 #[r] .empty
+  match act.run.run ids with
+  | (.ok v, ids) => (v, ids)
+  | (.error _, ids) => (.ctor 0 #[], ids)
+
+partial def collect (e : Val) (o : Nat) : StateT (Std.HashSet (Nat × Nat) × Array Val) M Unit := do
+  let (tag, fs, sc, id) ← ctorOf e
+  let d ← dataOf sc
+  if !levelParam d then return
+  let key := (← idOf id, o)
+  if (← get).1.contains key then return
+  modify fun (s, out) => (s.insert key, out)
+  let f (i : Nat) : StateT (Std.HashSet (Nat × Nat) × Array Val) M Val := fs[i]?
+  match tag with
+  | 3 | 4 => modify fun (s, out) => (s, out.push e)
+  | 5 => collect (← f 0) o; collect (← f 1) o
+  | 6 | 7 => collect (← f 1) o; collect (← f 2) (o + 1)
+  | 8 => collect (← f 1) o; collect (← f 2) o; collect (← f 3) (o + 1)
+  | 10 => collect (← f 1) o
+  | 11 => collect (← f 2) o
+  | _ => return
+
+/-- The operation `leaves`. -/
+def leaves (e : Val) (ids : Nat) : Val × Nat :=
+  let act : M Val := do
+    let ((), (_, out)) ← (collect e 0).run ({}, #[])
+    make 1 #[.array out] .empty
+  match act.run.run ids with
+  | (.ok v, ids) => (v, ids)
+  | (.error _, ids) => (.ctor 0 #[], ids)
+
+/-- The operation `replaceLeaves`. -/
+def replaceLeaves (e : Val) (rs : Array Val) (ids : Nat) : Val × Nat :=
+  let act : M Val := do
+    let r ← (go (.given rs) e 0).run' ({}, 0)
     make 1 #[r] .empty
   match act.run.run ids with
   | (.ok v, ids) => (v, ids)
@@ -682,6 +737,10 @@ def Sys.eval (t : TaskId) (op : Sys) (args : Array Val) (ids : Nat) (h : Heap) :
   | .endInit, #[] => .ok (.unit, ids, { h with initialized := true })
   | .instantiate, #[e, vs, rev] => do
     let (r, ids) := Inst.run e (← vs.array?) ((← rev.uint? .u8) != 0) ids
+    return (r, ids, h)
+  | .leaves, #[e] => let (r, ids) := Inst.leaves e ids; .ok (r, ids, h)
+  | .replaceLeaves, #[e, rs] => do
+    let (r, ids) := Inst.replaceLeaves e (← rs.array?) ids
     return (r, ids, h)
   | .findFunction, #[set, n] => do
     match Functions.find h.functions (← set.bytes?) n with

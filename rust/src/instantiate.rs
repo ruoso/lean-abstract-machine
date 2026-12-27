@@ -74,12 +74,76 @@ fn mk_data(h: u32, range: u64, depth: u64, flags: u64) -> R<u64> {
 enum Leaf<'s> {
     Instantiate { subst: &'s [B<'s>], rev: bool },
     Lift { s: u64, d: u64 },
+    /// Replace the constants and sorts with level parameters, in the order that `leaves` found
+    /// them, by `rs`; skip the terms without level parameters.
+    Given { rs: &'s [B<'s>] },
 }
 
 struct Run<'s> {
     leaf: Leaf<'s>,
-    /// By the word of a term and the number of binders crossed.
+    /// By the allocation number of a term and the number of binders crossed.
     cache: HashMap<(u64, u64), Val>,
+    /// The next of the replacements `Given`.
+    next: usize,
+}
+
+const BIT_LEVEL_PARAM: u64 = 1 << 43;
+const SORT: u32 = 3;
+const CONST: u32 = 4;
+
+/// For `instantiateLevelParams`, the machine's operation `leaves`: the constants and sorts with level
+/// parameters in `e`, once for each with each number of binders crossed, in the order that
+/// `replace_leaves` meets them. `some` of them as an array, or `none` where it gives up.
+pub(crate) fn leaves<A: Alloc>(m: &mut A, e: B<'_>) -> Res<Val> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    Ok(match collect(e, 0, &mut seen, &mut out) {
+        Ok(()) => m.make(1, &[], [Val::array(out)]),
+        Err(Stop) => Val::Enum(0),
+    })
+}
+
+fn collect(e: B<'_>, o: u64, seen: &mut std::collections::HashSet<(u64, u64)>, out: &mut Vec<Val>) -> R<()> {
+    let c = e.as_ctor().ok_or(Stop)?;
+    if data(&c)? & BIT_LEVEL_PARAM == 0 {
+        return Ok(());
+    }
+    if !seen.insert((id(&c)?, o)) {
+        return Ok(());
+    }
+    let f = |i: usize| c.get(i).ok_or(Stop);
+    match c.tag {
+        SORT | CONST => out.push(e.val()),
+        tag::APP => {
+            collect(f(0)?, o, seen, out)?;
+            collect(f(1)?, o, seen, out)?;
+        }
+        tag::LAM | tag::FORALL => {
+            collect(f(1)?, o, seen, out)?;
+            collect(f(2)?, o + 1, seen, out)?;
+        }
+        tag::LET => {
+            collect(f(1)?, o, seen, out)?;
+            collect(f(2)?, o, seen, out)?;
+            collect(f(3)?, o + 1, seen, out)?;
+        }
+        tag::MDATA => collect(f(1)?, o, seen, out)?,
+        tag::PROJ => collect(f(2)?, o, seen, out)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The machine's operation `replaceLeaves`: `e` with what `leaves` found replaced by `rs`, in
+/// order. `some` of the result, or `none` where it gives up.
+pub(crate) fn replace_leaves<A: Alloc>(m: &mut A, e: B<'_>, rs: B<'_>) -> Res<Val> {
+    let arr = rs.as_array()?;
+    let rs: Vec<B<'_>> = (0..arr.len()).map(|i| arr.get(i).unwrap_or(B::N(0))).collect();
+    let mut run = Run { leaf: Leaf::Given { rs: &rs }, cache: HashMap::new(), next: 0 };
+    Ok(match run.go(m, e, 0) {
+        Ok(r) => m.make(1, &[], [r]),
+        Err(Stop) => Val::Enum(0),
+    })
 }
 
 /// `instantiate` with `vs` as the substitution, from the last if `rev`: `some` of the result, or
@@ -107,7 +171,7 @@ fn instantiate<A: Alloc>(m: &mut A, e: B<'_>, subst: &[B<'_>], rev: bool) -> R<V
     if subst.is_empty() || range(data(&c)?) == 0 {
         return Ok(e.val());
     }
-    let mut run = Run { leaf: Leaf::Instantiate { subst, rev }, cache: HashMap::new() };
+    let mut run = Run { leaf: Leaf::Instantiate { subst, rev }, cache: HashMap::new(), next: 0 };
     run.go(m, e, 0)
 }
 
@@ -116,7 +180,7 @@ fn lift<A: Alloc>(m: &mut A, e: B<'_>, s: u64, d: u64) -> R<Val> {
     if d == 0 || s >= range(data(&c)?) {
         return Ok(e.val());
     }
-    let mut run = Run { leaf: Leaf::Lift { s, d }, cache: HashMap::new() };
+    let mut run = Run { leaf: Leaf::Lift { s, d }, cache: HashMap::new(), next: 0 };
     run.go(m, e, 0)
 }
 
@@ -134,6 +198,7 @@ impl Run<'_> {
         match self.leaf {
             Leaf::Instantiate { .. } => o >= range(d),
             Leaf::Lift { s, .. } => s + o >= range(d),
+            Leaf::Given { .. } => d & BIT_LEVEL_PARAM == 0,
         }
     }
 
@@ -158,6 +223,13 @@ impl Run<'_> {
 
     fn node<A: Alloc>(&mut self, m: &mut A, e: B<'_>, c: &Ctor<'_>, o: u64) -> R<Val> {
         match c.tag {
+            SORT | CONST if matches!(self.leaf, Leaf::Given { .. }) => {
+                let Leaf::Given { rs } = self.leaf else { return Err(Stop) };
+                let r = rs.get(self.next).ok_or(Stop)?.val();
+                self.next += 1;
+                Ok(r)
+            }
+            tag::BVAR if matches!(self.leaf, Leaf::Given { .. }) => Ok(e.val()),
             tag::BVAR => {
                 let i = Self::field(c, 0)?.small_nat().ok().flatten().ok_or(Stop)?;
                 match self.leaf {
@@ -180,6 +252,7 @@ impl Run<'_> {
                             Ok(e.val())
                         }
                     }
+                    Leaf::Given { .. } => Ok(e.val()),
                 }
             }
             tag::APP => {

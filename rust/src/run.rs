@@ -493,6 +493,10 @@ impl<'p> Machine<'p> {
             }
             (Sys::MkCtor, 3) => Val::make(&x, &y, &z, &mut self.ids)?,
             (Sys::Instantiate, 3) => crate::instantiate::run(&mut crate::instantiate::Ids(&mut self.ids), x.b(), y.b(), z.branch()? != 0)?,
+            (Sys::Leaves, 1) => crate::instantiate::leaves(&mut crate::instantiate::Ids(&mut self.ids), x.b())?,
+            (Sys::ReplaceLeaves, 2) => {
+                crate::instantiate::replace_leaves(&mut crate::instantiate::Ids(&mut self.ids), x.b(), y.b())?
+            }
             _ => return Err(Trap::primArity.into()),
         })
     }

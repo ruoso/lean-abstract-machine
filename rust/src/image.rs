@@ -86,14 +86,16 @@ pub enum Sys {
     AskFile,
     FindFunction,
     Instantiate,
+    Leaves,
+    ReplaceLeaves,
 }
 
-const SYS: [Sys; 26] = {
+const SYS: [Sys; 28] = {
     use Sys::*;
     [
         MkRef, GetRef, SetRef, TakeRef, SwapRef, MkThunk, ThunkPure, Addr, ThreadSpawn, ThreadPure, ThreadMap,
         ThreadBind, ThreadMapIO, ThreadBindIO, ThreadState, NewCell, ResolveCell, Output, Panic, Initializing,
-        EndInit, MkCtor, WriteFile, AskFile, FindFunction, Instantiate,
+        EndInit, MkCtor, WriteFile, AskFile, FindFunction, Instantiate, Leaves, ReplaceLeaves,
     ]
 };
 

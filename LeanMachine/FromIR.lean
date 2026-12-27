@@ -143,7 +143,8 @@ def operations : List (String × Impl) :=
      ("lean_io_promise_resolve", .resolveCell), ("lean_io_get_task_state", .threadState),
      ("lean_panic_fn_borrowed", .panic), ("lean_panic_fn", .panic),
      ("lean_machine_output", .output), ("lean_machine_write", .writeFile), ("lean_machine_ask_file", .askFile),
-     ("lean_machine_find_function", .findFunction), ("lean_machine_ctor", .mkCtor), ("lean_machine_instantiate", .instantiate), ("lean_io_initializing", .initializing)]
+     ("lean_machine_find_function", .findFunction), ("lean_machine_ctor", .mkCtor), ("lean_machine_instantiate", .instantiate),
+     ("lean_machine_leaves", .leaves), ("lean_machine_replace_leaves", .replaceLeaves), ("lean_io_initializing", .initializing)]
   prims.map (fun (n, p) => (n, .prim p)) ++ sys.map (fun (n, op) => (n, .sys op)) ++
   -- Priorities and the other hints to Lean's scheduler are ignored.
   [("lean_task_spawn", .sysWith .threadSpawn [0]), ("lean_task_map", .sysWith .threadMap [0, 1]),
