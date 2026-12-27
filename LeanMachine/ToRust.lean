@@ -150,6 +150,7 @@ def fast : Prim → Option String
   | .natCmp op => some s!"fast_nat_cmp({constant op}, x0, x1)"
   | .uintBin t op => some s!"fast_uint_bin({tyName t}, {constant op}, x0, x1)"
   | .uintCmp _ op => some s!"fast_uint_cmp({constant op}, x0, x1)"
+  | .firstScalar => some "fast_first_scalar(x0)"
   | _ => none
 
 /-- A Rust function for one operation. The compiler sees which one it is, and so makes no more

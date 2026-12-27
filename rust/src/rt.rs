@@ -5,7 +5,7 @@
 //! trap ends the process.
 
 pub use crate::image::Sys;
-pub use crate::prim::{fast_nat_bin, fast_nat_cmp, fast_uint_bin, fast_uint_cmp, look, look1, look2, look3, Bin, Cmp, IntOp, Prim};
+pub use crate::prim::{fast_first_scalar, fast_nat_bin, fast_nat_cmp, fast_uint_bin, fast_uint_cmp, look, look1, look2, look3, Bin, Cmp, IntOp, Prim};
 pub use crate::val::*;
 use crate::image::Index;
 use crate::threads::{lock, Lazy, Shared, Slot};
@@ -451,14 +451,19 @@ impl Rt {
             self.free(v)
         }
     }
-    /// The same as dropping it, but keeps the objects that nothing refers to any more. The last field
-    /// of each is next in the loop, so a long list doesn't need a deep stack.
+    /// The same as dropping it, but keeps the objects that nothing refers to any more. Mostly
+    /// something else still refers to it: this function is only that case, so that it does not
+    /// have to prepare for the other, which takes many registers.
     #[inline(never)]
-    fn free(&mut self, mut v: Val) {
-        // Mostly there are others.
+    fn free(&mut self, v: Val) {
         if v.count() > 1 {
             return drop(v.object());
         }
+        self.free_last(v)
+    }
+    /// The last field of each object is next in the loop, so a long list doesn't need a deep stack.
+    #[inline(never)]
+    fn free_last(&mut self, mut v: Val) {
         macro_rules! free {
             ($($c:ident $list:ident),*) => {
                 match v {

@@ -399,6 +399,21 @@ pub fn fast_uint_bin(ty: Ty, op: Bin, a: u64, b: u64) -> Res<u64> {
     Ok(uint_bin(ty, op, a, b) & ty.mask())
 }
 
+/// The first scalar of a constructor: where Lean keeps what it knows of an expression, which is
+/// read very often, also of expressions in files.
+#[inline(always)]
+pub fn fast_first_scalar(x: B<'_>) -> Res<u64> {
+    match x.header() {
+        Some(c) if c.data.len() >= 8 => read_bytes(c.data, 0, 8),
+        _ => slow_first_scalar(x),
+    }
+}
+
+#[inline(never)]
+fn slow_first_scalar(x: B<'_>) -> Res<u64> {
+    look1(Prim::FirstScalar, &x.v())?.uint(Ty::U64)
+}
+
 #[inline(always)]
 pub fn fast_uint_cmp(op: Cmp, a: u64, b: u64) -> Res<u64> {
     Ok(op.holds(a.cmp(&b)) as u64)
