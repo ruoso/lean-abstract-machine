@@ -124,7 +124,12 @@ def shareHash (_ : @& Unit) : UInt64 := 0
 
 /-! ## Constants of imported modules
 
-Lean caches these lookups; here they are computed each time. -/
+Lean caches these lookups for the whole process, by the address of the constants and the name
+(`const_cache.cpp`), as a search in the imported constants compares many names. So does the
+machine, with one table for the run: an address names the same object for the whole run, as
+allocation numbers are not given twice, so no object needs to be kept for it. Two threads that add
+at the same time may lose one of the entries, which is only looked up again. The tables that Lean
+would give an environment of its own (`cacheNew`) are not needed. -/
 
 def cacheNew : BaseIO Unit := return
 
@@ -133,11 +138,31 @@ opaque findEntryCore (t : Unit) (n : Name) : Option (Unit × Nat)
 @[extern "lean_imported_extra_consts_find_entry_core"]
 opaque findExtraEntryCore (t : Unit) (n : Name) : Option (Unit × Nat)
 
-def findEntry (_ : @& Unit) (t : @& Unit) (n : @& Name) : Option (Unit × Nat) := findEntryCore t n
+structure LookupKey where
+  addr : USize
+  extra : Bool
+  name : Name
+  deriving BEq, Hashable
+
+initialize lookupCache : IO.Ref (PersistentHashMap LookupKey (Option (Unit × Nat))) ← IO.mkRef {}
+
+unsafe def cachedImpl (extra : Bool) (t : @& Unit) (n : @& Name) : Option (Unit × Nat) :=
+  unsafeBaseIO do
+    let key := { addr := ptrAddrUnsafe t, extra, name := n }
+    let table ← lookupCache.get
+    if let some r := table.find? key then return r
+    let r := if extra then findExtraEntryCore t n else findEntryCore t n
+    lookupCache.set (table.insert key r)
+    return r
+
+@[implemented_by cachedImpl]
+opaque cached (extra : Bool) (t : @& Unit) (n : @& Name) : Option (Unit × Nat)
+
+def findEntry (_ : @& Unit) (t : @& Unit) (n : @& Name) : Option (Unit × Nat) := cached false t n
 def findModIdx (_ : @& Unit) (t : @& Unit) (n : @& Name) : Nat :=
-  match findEntryCore t n with | some (_, i) => i + 1 | none => 0
+  match cached false t n with | some (_, i) => i + 1 | none => 0
 def findExtraModIdx (_ : @& Unit) (t : @& Unit) (n : @& Name) : Nat :=
-  match findExtraEntryCore t n with | some (_, i) => i + 1 | none => 0
+  match cached true t n with | some (_, i) => i + 1 | none => 0
 
 /-! ## Data stored in expressions and levels -/
 
