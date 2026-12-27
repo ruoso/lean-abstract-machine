@@ -384,12 +384,12 @@ impl<'p> Machine<'p> {
                 Val::Clo(c) if !c.args.is_empty() && seen.insert(Rc::as_ptr(c) as usize) => todo.extend(c.args.iter()),
                 Val::Array(xs) if !xs.is_empty() && seen.insert(Rc::as_ptr(xs) as usize) => todo.extend(xs.iter()),
                 _ => object!(v, o => {
-                    let id = o.head.id();
+                    let id = o.info().id();
                     let input = id != 0 && id <= self.input_ids;
-                    if !input && !o.fields.is_empty() && seen.insert(Rc::as_ptr(o) as usize) {
-                        match &o.fields[..] {
-                            [Val::Cell(i)] if o.head.tag() == PROMISE => { found.insert(*i); }
-                            _ if o.head.tag() == PROMISE => {}
+                    if !input && !o.is_empty() && seen.insert(o.addr()) {
+                        match o.fields() {
+                            [Val::Cell(i)] if o.info().tag() == PROMISE => { found.insert(*i); }
+                            _ if o.info().tag() == PROMISE => {}
                             fs => todo.extend(fs),
                         }
                     }
@@ -463,7 +463,7 @@ impl<'p> Machine<'p> {
             }
             (Sys::ResolveCell, 2) => {
                 let i = match &y {
-                    Val::C1(o) if o.head.tag() == PROMISE => cell(&o.fields[0])?,
+                    Val::C(o) if o.info().tag() == PROMISE && o.len() == 1 => cell(&o.fields()[0])?,
                     _ => return Err(Trap::notPromise.into()),
                 };
                 self.ids += 1;

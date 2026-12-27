@@ -1287,9 +1287,8 @@ pub fn look1(p: Prim, x: &Val) -> Res<Val> {
             _ => Val::Nat(x.branch()?),
         },
         PromiseResult => match x {
-            Val::C1(o) if o.head.tag() == PROMISE => o.fields[0].clone(),
-            // In compiled programs there is something else in it.
-            Val::C2(o) if o.head.tag() == PROMISE => o.fields[0].clone(),
+            // In compiled programs there is something else in it, as a second field.
+            Val::C(o) if o.info().tag() == PROMISE && matches!(o.len(), 1 | 2) => o.fields()[0].clone(),
             _ => return Err(Trap::notPromise),
         },
         FirstScalar => Val::num(Ty::U64, read_bytes(ctor_of(x)?.data, 0, 8)?),
@@ -1571,7 +1570,7 @@ pub fn consume(p: Prim, args: &mut [Val]) -> Res<Val> {
         (ObjSetField, [x, y, z]) => {
             ctor_of(x)?;
             let i = y.pos()?;
-            let slot = x.parts_mut().and_then(|(_, fs)| fs.get_mut(i)).ok_or(Trap::fieldOutOfRange)?;
+            let slot = x.parts_mut().and_then(|(_, fs, _)| fs.get_mut(i)).ok_or(Trap::fieldOutOfRange)?;
             replace(slot, take(z)).done();
             Ok(take(x))
         }
@@ -1589,7 +1588,7 @@ pub fn consume(p: Prim, args: &mut [Val]) -> Res<Val> {
             let at = scalar_at(fields, word.pos()?, offset.pos()?)?;
             let width = scalar_kind(kind)?.1;
             match x.parts_mut() {
-                Some((h, _)) => write_scalar(h.scalars.bytes_mut(), at, width, v)?,
+                Some((_, _, data)) => write_scalar(data, at, width, v)?,
                 None => write_scalar(&mut [], at, width, v)?,
             }
             Ok(take(x))

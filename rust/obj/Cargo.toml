@@ -1,0 +1,9 @@
+[package]
+name = "lean-machine-obj"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+# Reference counts that threads can share: for compiled programs, as `threads` in the runtime.
+atomic = []

@@ -456,8 +456,8 @@ impl Rt {
                 self.ctor2(PROMISE, 0, [Val::Cell(cell), guard])
             }
             (Sys::ResolveCell, 2) => {
-                let Val::C2(o) = &y else { return Err(Trap::notPromise) };
-                let (PROMISE, Val::Cell(cell)) = (o.head.tag(), &o.fields[0]) else { return Err(Trap::notPromise) };
+                let Val::C(o) = &y else { return Err(Trap::notPromise) };
+                let (PROMISE, 2, [Val::Cell(cell), ..]) = (o.info().tag(), o.len(), o.fields()) else { return Err(Trap::notPromise) };
                 let v = self.ctor1(1, 0, [x]);
                 shared.finish(cell, v);
                 Val::UNIT

@@ -69,16 +69,20 @@ const KEEP: usize = 1024;
 /// takes less time than to give their memory back and ask for it again.
 #[derive(Default)]
 struct Empty {
-    c0: Vec<Rc<Obj<[Val; 0]>>>,
-    c1: Vec<Rc<Obj<[Val; 1]>>>,
-    c2: Vec<Rc<Obj<[Val; 2]>>>,
-    c3: Vec<Rc<Obj<[Val; 3]>>>,
-    c4: Vec<Rc<Obj<[Val; 4]>>>,
-    c5: Vec<Rc<Obj<[Val; 5]>>>,
-    c6: Vec<Rc<Obj<[Val; 6]>>>,
-    c7: Vec<Rc<Obj<[Val; 7]>>>,
-    c8: Vec<Rc<Obj<[Val; 8]>>>,
+    /// By number of fields, those without scalars.
+    objects: [Vec<Object>; 9],
     closures: Vec<Rc<Clo>>,
+}
+
+impl Empty {
+    #[inline(always)]
+    fn keep(&mut self, o: Object) {
+        if let Some(list) = self.objects.get_mut(o.len()) {
+            if o.scalars().is_empty() && list.len() < KEEP {
+                list.push(o)
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -91,7 +95,7 @@ fn keep<T>(list: &mut Vec<Rc<T>>, o: Rc<T>) {
 // One function for each number of fields. If these were generic, every crate of a program would have
 // its own, and the processor would have to load them all.
 macro_rules! sizes {
-    ($($n:literal $c:ident $list:ident $ctor:ident $ctors:ident $make:ident $open:ident),*) => {
+    ($($n:literal $ctor:ident $ctors:ident $make:ident $open:ident),*) => {
         impl Rt {
             $(
             /// A new constructor, with its scalars. Writing them after would need to check that
@@ -109,31 +113,36 @@ macro_rules! sizes {
             }
             #[inline(always)]
             fn $make(&mut self, head: Head, fields: [Val; $n]) -> Val {
-                if let Some(mut o) = self.empty.$list.pop() {
-                    if let Some(to) = Rc::get_mut(&mut o) {
-                        to.head = head;
-                        // There was nothing in the fields.
-                        std::mem::forget(std::mem::replace(&mut to.fields, fields));
-                        return Val::$c(o);
+                if head.scalars.bytes().is_empty() {
+                    if let Some(mut o) = self.empty.objects[$n].pop() {
+                        if let Some((info, fs, _)) = o.get_mut() {
+                            *info = head.info;
+                            // There was nothing in the fields.
+                            for (to, x) in fs.iter_mut().zip(fields) {
+                                std::mem::forget(std::mem::replace(to, x));
+                            }
+                            return Val::C(o);
+                        }
                     }
                 }
-                Val::$c(Rc::new(Obj { head, fields }))
+                let mut it = fields.into_iter();
+                Val::ctor(head, $n, |_| it.next().unwrap_or_default())
             }
             /// Like `open_some`. Mostly these are all the fields, and then there is nothing else to free.
             #[inline(never)]
             #[allow(unused_comparisons)]
             pub fn $open(&mut self, v: Val, fields: [usize; $n]) -> [Val; $n] {
                 match v {
-                    Val::$c(mut o) if fields.iter().all(|i| *i < $n) => {
-                        if Rc::strong_count(&o) == 1 {
-                            if let Some(x) = Rc::get_mut(&mut o) {
-                                let out = std::array::from_fn(|k| take(&mut x.fields[fields[k]]));
-                                keep(&mut self.empty.$list, o);
+                    Val::C(mut o) if o.len() == $n && fields.iter().all(|i| *i < $n) => {
+                        if o.count() == 1 {
+                            if let Some((_, fs, _)) = o.get_mut() {
+                                let out = std::array::from_fn(|k| take(&mut fs[fields[k]]));
+                                self.empty.keep(o);
                                 return out;
                             }
                         }
-                        let out = std::array::from_fn(|k| o.fields[fields[k]].clone());
-                        self.done(Val::$c(o));
+                        let out = std::array::from_fn(|k| o.fields()[fields[k]].clone());
+                        self.done(Val::C(o));
                         out
                     }
                     v => {
@@ -148,9 +157,9 @@ macro_rules! sizes {
     };
 }
 sizes!(
-    0 C0 c0 ctor0 ctor0s make0 open0, 1 C1 c1 ctor1 ctor1s make1 open1, 2 C2 c2 ctor2 ctor2s make2 open2,
-    3 C3 c3 ctor3 ctor3s make3 open3, 4 C4 c4 ctor4 ctor4s make4 open4, 5 C5 c5 ctor5 ctor5s make5 open5,
-    6 C6 c6 ctor6 ctor6s make6 open6, 7 C7 c7 ctor7 ctor7s make7 open7, 8 C8 c8 ctor8 ctor8s make8 open8
+    0 ctor0 ctor0s make0 open0, 1 ctor1 ctor1s make1 open1, 2 ctor2 ctor2s make2 open2,
+    3 ctor3 ctor3s make3 open3, 4 ctor4 ctor4s make4 open4, 5 ctor5 ctor5s make5 open5,
+    6 ctor6 ctor6s make6 open6, 7 ctor7 ctor7s make7 open7, 8 ctor8 ctor8s make8 open8
 );
 
 /// A constructor without scalars that is not an object, but a Rust value. Functions return their
@@ -372,30 +381,25 @@ impl Rt {
     }
     #[inline(never)]
     fn out_(&mut self, v: Val, f: &mut [Val]) -> (u32, u32, u64) {
-        macro_rules! out {
-            ($($c:ident $list:ident),*) => {
-                match v {
-                    Val::Enum(n) => (n as u32, 0, 0),
-                    $(Val::$c(mut o) if o.head.scalars.bytes().is_empty() => {
-                        let r = (o.head.tag(), o.fields.len() as u32, o.head.id());
-                        match Rc::get_mut(&mut o) {
-                            Some(x) => {
-                                f.iter_mut().zip(x.fields.iter_mut()).for_each(|(to, x)| *to = take(x));
-                                x.fields.iter_mut().for_each(|x| self.done(take(x)));
-                                keep(&mut self.empty.$list, o)
-                            }
-                            None => {
-                                f.iter_mut().zip(o.fields.iter()).for_each(|(to, x)| *to = x.clone());
-                                self.done(Val::$c(o))
-                            }
-                        }
-                        r
-                    })*
-                    v => self.out_many(v, f),
+        match v {
+            Val::Enum(n) => (n as u32, 0, 0),
+            Val::C(mut o) if (1..=OUT).contains(&o.len()) && o.scalars().is_empty() => {
+                let r = (o.info().tag(), o.len() as u32, o.info().id());
+                match o.get_mut() {
+                    Some((_, fs, _)) => {
+                        f.iter_mut().zip(fs.iter_mut()).for_each(|(to, x)| *to = take(x));
+                        fs.iter_mut().for_each(|x| self.done(take(x)));
+                        self.empty.keep(o)
+                    }
+                    None => {
+                        f.iter_mut().zip(o.fields()).for_each(|(to, x)| *to = x.clone());
+                        self.done(Val::C(o))
+                    }
                 }
-            };
+                r
+            }
+            v => self.out_many(v, f),
         }
-        out!(C1 c1, C2 c2, C3 c3)
     }
     #[inline(never)]
     fn out_many(&mut self, v: Val, f: &mut [Val]) -> (u32, u32, u64) {
@@ -439,7 +443,9 @@ impl Rt {
     /// A constructor with more fields than those below.
     #[inline(never)]
     pub fn ctor_many(&mut self, tag: u32, scalars: usize, fields: Vec<Val>) -> Val {
-        Val::CN(Rc::new(Obj { head: self.head(tag, scalars), fields }))
+        let head = self.head(tag, scalars);
+        let mut it = fields.into_iter();
+        Val::ctor(head, it.len(), |_| it.next().unwrap_or_default())
     }
 
     /// Forget a value.
@@ -465,28 +471,22 @@ impl Rt {
     #[inline(never)]
     fn free_last(&mut self, mut v: Val) {
         macro_rules! free {
-            ($($c:ident $list:ident),*) => {
+            () => {
                 match v {
-                    $(Val::$c(mut o) => {
-                        if Rc::strong_count(&o) > 1 {
+                    Val::C(mut o) => {
+                        if o.count() > 1 {
                             return;
                         }
-                        let Some(x) = Rc::get_mut(&mut o) else { return };
+                        let Some((_, fs, _)) = o.get_mut() else { return };
                         let mut next = Val::ERASED;
-                        for f in x.fields.iter_mut() {
+                        for f in fs.iter_mut() {
                             if !f.is_flat() {
                                 let before = std::mem::replace(&mut next, take(f));
                                 self.done(before)
                             }
                         }
-                        keep(&mut self.empty.$list, o);
+                        self.empty.keep(o);
                         next
-                    })*
-                    Val::CN(o) => {
-                        if let Ok(o) = Rc::try_unwrap(o) {
-                            o.fields.into_iter().for_each(|x| self.done(x))
-                        }
-                        return;
                     }
                     Val::Array(xs) => {
                         if let Ok(xs) = Rc::try_unwrap(xs) {
@@ -506,7 +506,7 @@ impl Rt {
             };
         }
         while !v.is_flat() {
-            v = free!(C0 c0, C1 c1, C2 c2, C3 c3, C4 c4, C5 c5, C6 c6, C7 c7, C8 c8);
+            v = free!();
         }
     }
 
@@ -517,7 +517,7 @@ impl Rt {
         if v.count() > 1 {
             v = match v.object() {
                 Ok(o) => {
-                    if !fields.iter().zip(out).all(|(i, v)| o.fields.get(*i).map(|f| *v = f.clone()).is_some()) {
+                    if !fields.iter().zip(out).all(|(i, v)| o.fields().get(*i).map(|f| *v = f.clone()).is_some()) {
                         self.stop(Trap::fieldOutOfRange)
                     }
                     return;
@@ -525,26 +525,21 @@ impl Rt {
                 Err(v) => v,
             }
         }
-        macro_rules! open {
-            ($($c:ident $list:ident),*) => {
-                match v {
-                    $(Val::$c(mut o) if fields.iter().all(|i| *i < o.fields.len()) => match Rc::get_mut(&mut o) {
-                        Some(x) => {
-                            fields.iter().zip(out).for_each(|(i, v)| *v = take(&mut x.fields[*i]));
-                            for f in x.fields.iter_mut() {
-                                if !f.is_flat() {
-                                    self.free(take(f))
-                                }
-                            }
-                            return keep(&mut self.empty.$list, o);
+        v = match v {
+            Val::C(mut o) if fields.iter().all(|i| *i < o.len()) => match o.get_mut() {
+                Some((_, fs, _)) => {
+                    fields.iter().zip(out).for_each(|(i, v)| *v = take(&mut fs[*i]));
+                    for f in fs.iter_mut() {
+                        if !f.is_flat() {
+                            self.free(take(f))
                         }
-                        None => Val::$c(o),
-                    })*
-                    v => v,
+                    }
+                    return self.empty.keep(o);
                 }
-            };
-        }
-        v = open!(C1 c1, C2 c2, C3 c3, C4 c4, C5 c5, C6 c6, C7 c7, C8 c8);
+                None => Val::C(o),
+            },
+            v => v,
+        };
         if !v.take_fields(fields, out) {
             self.stop(v.no_field())
         }

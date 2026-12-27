@@ -7,10 +7,10 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-# The sandbox and the mapping of files are packages of their own, for their unsafe code. With them
-# here, `cargo test --workspace` tests all.
+# The sandbox, the mapping of files and the objects of constructors are packages of their own, for
+# their unsafe code. With them here, `cargo test --workspace` tests all.
 [workspace]
-members = ["sandbox", "map"]
+members = ["sandbox", "map", "obj"]
 
 [[bin]]
 name = "lean-machine-interp"
@@ -19,10 +19,11 @@ path = "src/main.rs"
 [dependencies]
 sandbox = { package = "lean-machine-sandbox", path = "sandbox" }
 map = { package = "lean-machine-map", path = "map" }
+obj = { package = "lean-machine-obj", path = "obj" }
 
 [features]
 # For compiled programs: see `Rc` in src/val.rs.
-threads = []
+threads = ["obj/atomic"]
 
 [profile.release]
 opt-level = 3

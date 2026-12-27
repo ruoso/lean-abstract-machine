@@ -141,42 +141,32 @@ impl Scalars {
     }
 }
 
-/// What every constructor has besides its fields.
+/// What a new constructor has besides its fields: see `Val::ctor`. The object keeps the tag and
+/// the allocation number in its header (`Info`), and the scalars after its fields.
 #[derive(Clone)]
 pub struct Head {
-    /// The allocation number, and the tag in the lowest 16 bits.
-    info: u64,
+    pub info: Info,
     pub scalars: Scalars,
 }
 
 impl Head {
     #[inline]
     pub fn new(tag: u32, id: u64, scalars: Scalars) -> Head {
-        debug_assert!(tag < 1 << 16 && id < 1 << 48);
-        Head { info: id << 16 | tag as u64, scalars }
+        Head { info: Info::new(tag, id), scalars }
     }
     #[inline]
     pub fn tag(&self) -> u32 {
-        self.info as u16 as u32
+        self.info.tag()
     }
     #[inline]
     pub fn id(&self) -> u64 {
-        self.info >> 16
-    }
-    #[inline]
-    pub fn set_tag(&mut self, tag: u32) {
-        self.info = self.id() << 16 | tag as u64
+        self.info.id()
     }
 }
 
-/// `F` is an array of the fields, or a vector if there are many. With this layout, the head and the
-/// first fields are at the same place whatever `F` is, so reading them needs no jump table.
-#[derive(Clone)]
-#[repr(C)]
-pub struct Obj<F: ?Sized> {
-    pub head: Head,
-    pub fields: F,
-}
+pub use obj::Info;
+/// An object of a constructor: its fields and scalars are in the same allocation as its header.
+pub type Object = obj::Obj<Val>;
 
 #[derive(Default)]
 pub struct Clo {
@@ -269,16 +259,8 @@ pub enum Val {
     /// An object of a file, where it is: the file and the place of the object in it. It is never a
     /// number. See `olean.rs`.
     Mapped(&'static Region, u32),
-    CN(Rc<Obj<Vec<Val>>>),
-    C0(Rc<Obj<[Val; 0]>>),
-    C1(Rc<Obj<[Val; 1]>>),
-    C2(Rc<Obj<[Val; 2]>>),
-    C3(Rc<Obj<[Val; 3]>>),
-    C4(Rc<Obj<[Val; 4]>>),
-    C5(Rc<Obj<[Val; 5]>>),
-    C6(Rc<Obj<[Val; 6]>>),
-    C7(Rc<Obj<[Val; 7]>>),
-    C8(Rc<Obj<[Val; 8]>>),
+    /// A constructor with fields, scalars or an allocation number.
+    C(Object),
 }
 
 const _: () = assert!(std::mem::size_of::<Val>() == 16);
@@ -353,16 +335,7 @@ impl Val {
             Val::Array(x) => Val::Array(x.clone()),
             Val::Bytes(x) => Val::Bytes(x.clone()),
             Val::Mapped(r, at) => Val::Mapped(r, *at),
-            Val::CN(x) => Val::CN(x.clone()),
-            Val::C0(x) => Val::C0(x.clone()),
-            Val::C1(x) => Val::C1(x.clone()),
-            Val::C2(x) => Val::C2(x.clone()),
-            Val::C3(x) => Val::C3(x.clone()),
-            Val::C4(x) => Val::C4(x.clone()),
-            Val::C5(x) => Val::C5(x.clone()),
-            Val::C6(x) => Val::C6(x.clone()),
-            Val::C7(x) => Val::C7(x.clone()),
-            Val::C8(x) => Val::C8(x.clone()),
+            Val::C(x) => Val::C(x.clone()),
         }
     }
 }
@@ -396,21 +369,12 @@ impl Val {
     }
 }
 
-/// Run `$e` with `$o` the object, whatever its number of fields.
+/// Run `$e` with `$o` the object of a constructor.
 #[macro_export]
 macro_rules! object {
     ($v:expr, $o:ident => $e:expr, $other:expr) => {
         match $v {
-            Val::C0($o) => $e,
-            Val::C1($o) => $e,
-            Val::C2($o) => $e,
-            Val::C3($o) => $e,
-            Val::C4($o) => $e,
-            Val::C5($o) => $e,
-            Val::C6($o) => $e,
-            Val::C7($o) => $e,
-            Val::C8($o) => $e,
-            Val::CN($o) => $e,
+            Val::C($o) => $e,
             _ => $other,
         }
     };
@@ -422,24 +386,15 @@ pub const PROMISE: u32 = 1000;
 impl Val {
     /// A constructor with `n` fields, given by position.
     #[inline(always)]
-    pub fn ctor(head: Head, n: usize, mut f: impl FnMut(usize) -> Val) -> Val {
-        macro_rules! make {
-            ($c:ident) => {
-                Val::$c(Rc::new(Obj { head, fields: std::array::from_fn(&mut f) }))
-            };
+    pub fn ctor(head: Head, n: usize, f: impl FnMut(usize) -> Val) -> Val {
+        let data = head.scalars.bytes();
+        let mut o = Object::new(head.info, n, data.len(), f);
+        if !data.is_empty() {
+            if let Some((_, _, s)) = o.get_mut() {
+                s.copy_from_slice(data);
+            }
         }
-        match n {
-            0 => make!(C0),
-            1 => make!(C1),
-            2 => make!(C2),
-            3 => make!(C3),
-            4 => make!(C4),
-            5 => make!(C5),
-            6 => make!(C6),
-            7 => make!(C7),
-            8 => make!(C8),
-            _ => Val::CN(Rc::new(Obj { head, fields: (0..n).map(f).collect() })),
-        }
+        Val::C(o)
     }
     /// Without an allocation number.
     pub fn plain(tag: u32, fields: Vec<Val>) -> Val {
@@ -540,21 +495,21 @@ impl Val {
         false
     }
 
-    /// What every constructor has.
+    /// The tag and allocation number of a constructor that is an object of its own.
     #[inline(always)]
-    fn head(&self) -> Option<&Head> {
-        object!(self, o => Some(&o.head), None)
+    fn head(&self) -> Option<Info> {
+        object!(self, o => Some(o.info()), None)
     }
-    /// Fields, tag, scalars and allocation number of a constructor that is an object of its own.
+    /// Its tag, allocation number, fields and scalars.
     #[inline]
-    fn parts(&self) -> Option<(&Head, &[Val])> {
-        object!(self, o => Some((&o.head, &o.fields[..])), None)
+    fn parts(&self) -> Option<(Info, &[Val], &[u8])> {
+        object!(self, o => Some((o.info(), o.fields(), o.scalars())), None)
     }
     /// A constructor, wherever it is.
     #[inline]
     pub fn as_ctor(&self) -> Option<Ctor<'_>> {
         match self.parts() {
-            Some((h, fs)) => Some(Ctor { tag: h.tag(), id: h.id(), data: h.scalars.bytes(), fs: Fs::R(fs) }),
+            Some((h, fs, data)) => Some(Ctor { tag: h.tag(), id: h.id(), data, fs: Fs::R(fs) }),
             // Mostly a constructor without fields: there is nothing to call for.
             None => match self {
                 Val::Mapped(..) => self.mapped_ctor(),
@@ -569,11 +524,11 @@ impl Val {
     }
     /// The same, to write to. Copies the object first if something else refers to it.
     #[inline]
-    pub fn parts_mut(&mut self) -> Option<(&mut Head, &mut [Val])> {
-        object!(self, o => { let o = Rc::make_mut(o); Some((&mut o.head, &mut o.fields[..])) }, self.mapped_parts_mut())
+    pub fn parts_mut(&mut self) -> Option<(&mut Info, &mut [Val], &mut [u8])> {
+        object!(self, o => Some(o.make_mut()), self.mapped_parts_mut())
     }
     #[inline(never)]
-    fn mapped_parts_mut(&mut self) -> Option<(&mut Head, &mut [Val])> {
+    fn mapped_parts_mut(&mut self) -> Option<(&mut Info, &mut [Val], &mut [u8])> {
         if !self.unmap() {
             return None;
         }
@@ -583,15 +538,11 @@ impl Val {
     /// Field `i`, which is in this value, or stands for itself.
     #[inline(always)]
     pub fn field_ref(&self, i: usize) -> Res<B<'_>> {
-        macro_rules! get {
-            ($($c:ident),*) => {
-                match self {
-                    $(Val::$c(o) if i < o.fields.len() => Some(B::R(&o.fields[i])),)*
-                    _ => None,
-                }
-            };
-        }
-        match get!(C1, C2, C3, C4, C5, C6, C7, C8).or_else(|| self.field_of_many(i)) {
+        let here = match self {
+            Val::C(o) => o.fields().get(i).map(B::R),
+            _ => None,
+        };
+        match here.or_else(|| self.field_of_many(i)) {
             Some(v) => Ok(v),
             None => Err(self.no_field()),
         }
@@ -599,7 +550,6 @@ impl Val {
     #[inline(never)]
     fn field_of_many(&self, i: usize) -> Option<B<'_>> {
         match self {
-            Val::CN(o) => o.fields.get(i).map(B::R),
             Val::Mapped(r, at) => mapped_field(r, *at, i),
             _ => None,
         }
@@ -617,35 +567,27 @@ impl Val {
             ($($c:ident),*) => {
                 match self {
                     $(Val::$c(x) => Rc::strong_count(x),)*
+                    Val::C(o) => o.count(),
                     _ => 0,
                 }
             };
         }
-        count!(Ref, Cell, Thunk, Guard, BigNat, BigInt, Clo, Str, Array, Bytes, CN, C0, C1, C2, C3, C4, C5, C6, C7, C8)
+        count!(Ref, Cell, Thunk, Guard, BigNat, BigInt, Clo, Str, Array, Bytes)
     }
-    /// The object, whatever its number of fields, unless it has more than eight. This takes no jump
-    /// table either.
+    /// The object of a constructor.
     #[cfg(feature = "threads")]
     #[inline(always)]
-    pub(crate) fn object(self) -> Result<Rc<Obj<[Val]>>, Val> {
-        Ok(match self {
-            Val::C0(o) => o,
-            Val::C1(o) => o,
-            Val::C2(o) => o,
-            Val::C3(o) => o,
-            Val::C4(o) => o,
-            Val::C5(o) => o,
-            Val::C6(o) => o,
-            Val::C7(o) => o,
-            Val::C8(o) => o,
-            v => return Err(v),
-        })
+    pub(crate) fn object(self) -> Result<Object, Val> {
+        match self {
+            Val::C(o) => Ok(o),
+            v => Err(v),
+        }
     }
     /// Move the given fields out of this constructor, or copy them if something else refers to it.
     #[cfg(feature = "threads")]
     #[inline(never)]
     pub(crate) fn take_fields(&mut self, fields: &[usize], out: &mut [Val]) -> bool {
-        if let Some(fs) = object!(self, o => Rc::get_mut(o).map(|o| &mut o.fields[..]), None) {
+        if let Some(fs) = object!(self, o => o.get_mut().map(|(_, fs, _)| fs), None) {
             return fields.iter().zip(out).all(|(i, v)| fs.get_mut(*i).map(|f| std::mem::swap(v, f)).is_some());
         }
         let Some(c) = self.as_ctor() else { return false };
@@ -669,15 +611,10 @@ impl Val {
     #[inline(always)]
     pub fn scalar(&self, word: usize, offset: usize, width: usize) -> Res<u64> {
         // Nearly always the fields are all words before it, so `word` says which variant this is.
-        macro_rules! get {
-            ($($c:ident),*) => {
-                match self {
-                    $(Val::$c(o) if o.fields.len() == word => read_bytes(o.head.scalars.bytes(), offset, width),)*
-                    _ => self.other_scalar(word, offset, width),
-                }
-            };
+        match self {
+            Val::C(o) if o.len() == word => read_bytes(o.scalars(), offset, width),
+            _ => self.other_scalar(word, offset, width),
         }
-        get!(C0, C1, C2, C3, C4, C5, C6, C7, C8)
     }
     #[inline(never)]
     fn other_scalar(&self, word: usize, offset: usize, width: usize) -> Res<u64> {
@@ -686,9 +623,9 @@ impl Val {
     }
     #[inline(always)]
     pub fn set_scalar(&mut self, word: usize, offset: usize, width: usize, v: &Val) -> Res<()> {
-        let (h, fs) = self.parts_mut().ok_or(Trap::notCtor)?;
+        let (_, fs, data) = self.parts_mut().ok_or(Trap::notCtor)?;
         let at = scalar_at(fs.len(), word, offset)?;
-        write_scalar(h.scalars.bytes_mut(), at, width, v)
+        write_scalar(data, at, width, v)
     }
     #[inline]
     pub fn set_tag(&mut self, tag: u32) -> Res<()> {
@@ -786,7 +723,7 @@ impl Val {
             Val::Enum(t) => Ok(Some(*t)),
             Val::Erased(_) => Ok(Some(0)),
             Val::BigNat(_) => Ok(None),
-            Val::C0(o) => Ok(Some(o.head.tag() as u64)),
+            Val::C(o) if o.is_empty() => Ok(Some(o.info().tag() as u64)),
             Val::Mapped(..) => match self.as_ctor() {
                 Some(c) if c.len() == 0 => Ok(Some(c.tag as u64)),
                 _ => Err(Trap::notNat),
