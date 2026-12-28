@@ -70,8 +70,8 @@ const KEEP: usize = 1024;
 /// takes less time than to give their memory back and ask for it again.
 #[derive(Default)]
 struct Empty {
-    /// By number of fields, those without scalars.
-    objects: [Vec<Object>; 9],
+    /// By the size of their scalars (none, 8 bytes or 9, which most have) and number of fields.
+    objects: [[Vec<Object>; 9]; 3],
     /// Closures that nothing refers to, to be used again.
     closures: Vec<Val>,
 }
@@ -79,11 +79,24 @@ struct Empty {
 impl Empty {
     #[inline(always)]
     fn keep(&mut self, o: Object) {
-        if let Some(list) = self.objects.get_mut(o.len()) {
-            if o.scalars().is_empty() && list.len() < KEEP {
-                list.push(o)
+        if let Some(class) = scalar_class(o.scalars().len()) {
+            if let Some(list) = self.objects[class].get_mut(o.len()) {
+                if list.len() < KEEP {
+                    list.push(o)
+                }
             }
         }
+    }
+}
+
+/// Which objects of `Empty` have this many bytes of scalars.
+#[inline(always)]
+fn scalar_class(n: usize) -> Option<usize> {
+    match n {
+        0 => Some(0),
+        8 => Some(1),
+        9 => Some(2),
+        _ => None,
     }
 }
 
@@ -115,20 +128,7 @@ macro_rules! sizes {
             }
             #[inline(always)]
             fn $make(&mut self, head: Head, fields: [Val; $n]) -> Val {
-                if head.scalars.bytes().is_empty() {
-                    if let Some(mut o) = self.empty.objects[$n].pop() {
-                        if let Some((info, fs, _)) = o.get_mut() {
-                            *info = head.info;
-                            // There was nothing in the fields.
-                            for (to, x) in fs.iter_mut().zip(fields) {
-                                std::mem::forget(std::mem::replace(to, x));
-                            }
-                            return Val::C(o);
-                        }
-                    }
-                }
-                let mut it = fields.into_iter();
-                Val::ctor(head, $n, |_| it.next().unwrap_or_default())
+                self.make_n(head, fields)
             }
             /// Like `open_some`. Mostly these are all the fields, and then there is nothing else to free.
             #[inline(never)]
@@ -162,6 +162,29 @@ macro_rules! sizes {
         }
     };
 }
+impl Rt {
+    /// A new constructor, from one that nothing refers to any more if there is one of its size.
+    #[inline(always)]
+    fn make_n<const N: usize>(&mut self, head: Head, fields: [Val; N]) -> Val {
+        let bytes = head.scalars.bytes();
+        if let Some(class) = scalar_class(bytes.len()) {
+            if let Some(mut o) = self.empty.objects[class].get_mut(N).and_then(Vec::pop) {
+                if let Some((info, fs, s)) = o.get_mut() {
+                    *info = head.info;
+                    s.copy_from_slice(bytes);
+                    // There was nothing in the fields.
+                    for (to, x) in fs.iter_mut().zip(fields) {
+                        std::mem::forget(std::mem::replace(to, x));
+                    }
+                    return Val::C(o);
+                }
+            }
+        }
+        let mut it = fields.into_iter();
+        Val::ctor(head, N, |_| it.next().unwrap_or_default())
+    }
+}
+
 sizes!(
     0 ctor0 ctor0s make0 open0, 1 ctor1 ctor1s make1 open1, 2 ctor2 ctor2s make2 open2,
     3 ctor3 ctor3s make3 open3, 4 ctor4 ctor4s make4 open4, 5 ctor5 ctor5s make5 open5,
@@ -852,8 +875,7 @@ impl crate::instantiate::Alloc for Rt {
     #[inline]
     fn make<const N: usize>(&mut self, tag: u32, scalars: &[u8], fields: [Val; N]) -> Val {
         let head = Head::new(tag, self.id(), Scalars::of(scalars));
-        let mut it = fields.into_iter();
-        Val::ctor(head, N, |_| it.next().unwrap_or_default())
+        self.make_n(head, fields)
     }
     #[inline]
     fn forget(&mut self, v: Val) {
