@@ -831,8 +831,8 @@ impl std::ops::Deref for Tmp<'_> {
 /// Field `i` of the object of a file at `at`, if it is a constructor with as many.
 #[inline]
 fn mapped_field(r: &'static Region, at: u32, i: usize) -> Option<B<'static>> {
-    match r.ctor_head(at) {
-        Some((_, n)) if i < n => Some(r.get(at, 8 + 8 * i)),
+    match r.kind(at) {
+        Kind::Ctor { n, .. } if i < n => Some(r.get(at, 8 + 8 * i)),
         _ => None,
     }
 }
@@ -1138,11 +1138,6 @@ impl<'a> B<'a> {
         }
         if w & 3 == 2 && (imm::ENUM as u64..=imm::USIZE as u64).contains(&(w >> 2 & 31)) {
             return Ok(w >> 7);
-        }
-        if let Some((r, at)) = self.mapped() {
-            if let Some((tag, _)) = r.ctor_head(at) {
-                return Ok(tag as u64);
-            }
         }
         self.other_branch().ok_or(Trap::notCtor)
     }
@@ -1555,16 +1550,8 @@ impl<'a> Ctor<'a> {
 }
 
 /// The scalars of the constructor of a file at `at`.
-#[inline(always)]
-fn mapped_data(r: &'static Region, at: u32) -> &'static [u8] {
-    match r.ctor_data(at) {
-        Some(d) => d,
-        None => other_data(r, at),
-    }
-}
-
 #[inline(never)]
-fn other_data(r: &'static Region, at: u32) -> &'static [u8] {
+fn mapped_data(r: &'static Region, at: u32) -> &'static [u8] {
     match r.kind(at) {
         Kind::Ctor { data, .. } => data,
         _ => &[],
