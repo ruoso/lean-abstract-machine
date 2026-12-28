@@ -859,7 +859,7 @@ impl<'p> Machine<'p> {
             _ => {
                 let Some(c) = v.as_ctor() else { return "?".into() };
                 let fs: Vec<Val> = (0..c.len()).map(|i| c.field(i).val()).collect();
-                format!("(#{} {} | {:?})", c.tag, all(&fs), c.data)
+                format!("(#{} {} | {:?})", c.tag(), all(&fs), c.data())
             }
         }
     }

@@ -420,7 +420,7 @@ impl Rt {
             Some(c) => {
                 f.iter_mut().enumerate().for_each(|(i, to)| *to = c.get(i).map_or(Val::ERASED, B::val));
                 // With scalars it can't be closed again.
-                (kind, if c.data.is_empty() { c.len() as u32 } else { u32::MAX }, c.id)
+                (kind, if c.data().is_empty() { c.len() as u32 } else { u32::MAX }, c.id())
             }
             None => (kind, u32::MAX, 0),
         };

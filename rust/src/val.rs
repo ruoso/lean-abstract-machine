@@ -987,8 +987,7 @@ impl<'a> B<'a> {
     pub fn as_ctor(self) -> Option<Ctor<'a>> {
         match self.as_obj() {
             Some(o) => {
-                let h = o.info();
-                Some(Ctor { tag: h.tag(), id: h.id(), data: o.scalars(), fs: Fs::R(o.fields()) })
+                Some(Ctor::of(o))
             }
             // Otherwise mostly a constructor without fields: there is nothing to call for.
             None => match self.mapped() {
@@ -1043,13 +1042,13 @@ impl<'a> B<'a> {
     #[inline(never)]
     fn other_scalar(self, word: usize, offset: usize, width: usize) -> Res<u64> {
         let c = self.as_ctor().ok_or(Trap::notCtor)?;
-        read_bytes(c.data, scalar_at(c.len(), word, offset)?, width)
+        read_bytes(c.data(), scalar_at(c.len(), word, offset)?, width)
     }
     #[inline(always)]
     pub fn field_in(c: &Option<Ctor<'a>>, x: B<'a>, i: usize) -> Res<B<'a>> {
         match c {
-            Some(Ctor { fs: Fs::R(fs), .. }) if i < fs.len() => Ok(B::R(&fs[i])),
-            Some(Ctor { fs: Fs::M(r, at, n), .. }) if i < *n => Ok(ctor_field(r, *at, i)),
+            Some(Ctor(C::R(o))) if i < o.len() => Ok(B::R(&o.fields()[i])),
+            Some(Ctor(C::M(r, at, _, n))) if i < *n as usize => Ok(ctor_field(r, *at, i)),
             _ => x.slow_field(i),
         }
     }
@@ -1061,7 +1060,7 @@ impl<'a> B<'a> {
     pub fn scalar_in(c: &Option<Ctor<'a>>, x: B<'a>, word: usize, offset: usize, width: usize) -> Res<u64> {
         if let Some(c) = c {
             if let Ok(at) = scalar_at(c.len(), word, offset) {
-                if let Ok(v) = read_bytes(c.data, at, width) {
+                if let Ok(v) = read_bytes(c.data(), at, width) {
                     return Ok(v);
                 }
             }
@@ -1075,7 +1074,7 @@ impl<'a> B<'a> {
     #[inline(always)]
     pub fn branch_in(c: &Option<Ctor<'a>>, x: B<'a>) -> Res<u64> {
         match c {
-            Some(c) => Ok(c.tag as u64),
+            Some(c) => Ok(c.tag() as u64),
             None => x.branch(),
         }
     }
@@ -1115,9 +1114,9 @@ impl<'a> B<'a> {
             V::Nat(n) | V::U8(n) | V::U16(n) | V::U32(n) | V::U64(n) | V::Usize(n) if n < 1 << 63 => 2 * n + 1,
             V::Erased(_) => 1,
             _ => match self.as_ctor() {
-                Some(c) if c.id != 0 => 8 * c.id,
+                Some(c) if c.id() != 0 => 8 * c.id(),
                 // Without an allocation number, but with scalars and no fields.
-                Some(c) if c.len() == 0 => 2 * c.tag as u64 + 1,
+                Some(c) if c.len() == 0 => 2 * c.tag() as u64 + 1,
                 _ => {
                     *ids += 1;
                     8 * *ids
@@ -1147,7 +1146,7 @@ impl<'a> B<'a> {
         match self.v() {
             V::U8(n) | V::Nat(n) | V::U16(n) | V::U32(n) | V::U64(n) | V::Usize(n) => Some(n),
             V::BigNat(_) => Some(u64::MAX),
-            V::Mapped(..) => self.as_ctor().map(|c| c.tag as u64),
+            V::Mapped(..) => self.as_ctor().map(|c| c.tag() as u64),
             _ => None,
         }
     }
@@ -1169,7 +1168,7 @@ impl<'a> B<'a> {
             V::BigNat(_) => Ok(None),
             V::C(o) if o.is_empty() => Ok(Some(o.info().tag() as u64)),
             V::Mapped(..) => match self.as_ctor() {
-                Some(c) if c.len() == 0 => Ok(Some(c.tag as u64)),
+                Some(c) if c.len() == 0 => Ok(Some(c.tag() as u64)),
                 _ => Err(Trap::notNat),
             },
             _ => Err(Trap::notNat),
@@ -1209,7 +1208,7 @@ impl<'a> B<'a> {
         match self.v() {
             V::Nat(n) if n & !ty.mask() == 0 => Ok(n),
             _ => match self.as_ctor() {
-                Some(c) if c.tag == 0 && c.len() == 0 && ty.bytes() == 8 && c.data.len() == 8 => read_bytes(c.data, 0, 8),
+                Some(c) if c.tag() == 0 && c.len() == 0 && ty.bytes() == 8 && c.data().len() == 8 => read_bytes(c.data(), 0, 8),
                 _ => Err(Trap::notUInt),
             },
         }
@@ -1320,8 +1319,8 @@ impl<'a> B<'a> {
                 return Ok(out);
             }
             match v.as_ctor() {
-                Some(c) if c.tag == 0 && c.len() == 0 => return Ok(out),
-                Some(c) if c.tag == 1 && c.len() == 2 => {
+                Some(c) if c.tag() == 0 && c.len() == 0 => return Ok(out),
+                Some(c) if c.tag() == 1 && c.len() == 2 => {
                     out.push(c.field(0).val());
                     v = c.field(1);
                 }
@@ -1460,48 +1459,72 @@ impl Val {
     }
 }
 
-/// A constructor, as an object of its own or of a file.
+/// A constructor, as an object of its own or of a file, or a number that stands for one without
+/// fields. What it has is read when asked for.
 #[derive(Clone, Copy)]
-pub struct Ctor<'a> {
-    pub tag: u32,
-    /// The allocation number, or 0.
-    pub id: u64,
-    /// The scalars.
-    pub data: &'a [u8],
-    fs: Fs<'a>,
-}
+pub struct Ctor<'a>(C<'a>);
 
 #[derive(Clone, Copy)]
-enum Fs<'a> {
-    R(&'a [Val]),
-    /// Where the object is, and how many fields it has.
-    M(&'static Region, u32, usize),
+enum C<'a> {
+    R(ObjRef<'a>),
+    /// Where the object is, its tag and its number of fields.
+    M(&'static Region, u32, u32, u32),
+    N(u32),
 }
 
 impl<'a> Ctor<'a> {
+    #[inline(always)]
+    fn of(o: ObjRef<'a>) -> Ctor<'a> {
+        Ctor(C::R(o))
+    }
     #[inline]
     fn mapped(r: &'static Region, at: u32) -> Option<Ctor<'a>> {
-        match r.kind(at) {
-            Kind::Ctor { tag, n, data } => Some(Ctor { tag, id: r.id(at), data, fs: Fs::M(r, at, n) }),
-            _ => None,
-        }
+        let (tag, n) = r.ctor_head(at)?;
+        Some(Ctor(C::M(r, at, tag, n as u32)))
     }
     /// One without fields or scalars, which is a number.
     pub fn number(tag: u32) -> Ctor<'static> {
-        Ctor { tag, id: 0, data: &[], fs: Fs::R(&[]) }
+        Ctor(C::N(tag))
+    }
+    #[inline(always)]
+    pub fn tag(&self) -> u32 {
+        match self.0 {
+            C::R(o) => o.info().tag(),
+            C::M(_, _, t, _) | C::N(t) => t,
+        }
+    }
+    /// The allocation number, or 0.
+    #[inline(always)]
+    pub fn id(&self) -> u64 {
+        match self.0 {
+            C::R(o) => o.info().id(),
+            C::M(r, at, ..) => r.id(at),
+            C::N(_) => 0,
+        }
+    }
+    /// The scalars.
+    #[inline(always)]
+    pub fn data(&self) -> &'a [u8] {
+        match self.0 {
+            C::R(o) => o.scalars(),
+            C::M(r, at, ..) => mapped_data(r, at),
+            C::N(_) => &[],
+        }
     }
     #[inline(always)]
     pub fn len(&self) -> usize {
-        match self.fs {
-            Fs::R(fs) => fs.len(),
-            Fs::M(_, _, n) => n,
+        match self.0 {
+            C::R(o) => o.len(),
+            C::M(_, _, _, n) => n as usize,
+            C::N(_) => 0,
         }
     }
     #[inline(always)]
     pub fn get(&self, i: usize) -> Option<B<'a>> {
-        match self.fs {
-            Fs::R(fs) => fs.get(i).map(B::R),
-            Fs::M(r, at, n) => (i < n).then(|| r.get(at, 8 + 8 * i)),
+        match self.0 {
+            C::R(o) => o.fields().get(i).map(B::R),
+            C::M(r, at, _, n) => (i < n as usize).then(|| r.get(at, 8 + 8 * i)),
+            C::N(_) => None,
         }
     }
     /// Field `i`, which is there.
@@ -1512,22 +1535,31 @@ impl<'a> Ctor<'a> {
     /// All fields, if there are `N`.
     #[inline(always)]
     pub fn fields<const N: usize>(&self) -> Option<[B<'a>; N]> {
-        match self.fs {
-            Fs::R(fs) => Some(<&[Val; N]>::try_from(fs).ok()?.each_ref().map(B::R)),
-            Fs::M(r, at, n) if n == N => {
+        match self.0 {
+            C::R(o) => Some(<&[Val; N]>::try_from(o.fields()).ok()?.each_ref().map(B::R)),
+            C::M(r, at, _, n) if n as usize == N => {
                 let mut out = [B::N(0); N];
                 for (i, f) in out.iter_mut().enumerate() {
                     *f = r.get(at, 8 + 8 * i);
                 }
                 Some(out)
             }
-            Fs::M(..) => None,
+            _ => None,
         }
     }
 }
 
-/// The constructor of a file at `at`, if it is one.
+/// The scalars of the constructor of a file at `at`.
 #[inline(never)]
+fn mapped_data(r: &'static Region, at: u32) -> &'static [u8] {
+    match r.kind(at) {
+        Kind::Ctor { data, .. } => data,
+        _ => &[],
+    }
+}
+
+/// The constructor of a file at `at`, if it is one.
+#[inline(always)]
 fn mapped_ctor(r: &'static Region, at: u32) -> Option<Ctor<'static>> {
     Ctor::mapped(r, at)
 }
@@ -1625,7 +1657,7 @@ pub fn write_scalar(b: &mut [u8], at: usize, width: usize, v: &Val) -> Res<()> {
             n
         }
         _ => match v.as_ctor() {
-            Some(c) if c.tag == 0 && c.len() == 0 && width == 8 && c.data.len() == 8 => read_bytes(c.data, 0, 8)?,
+            Some(c) if c.tag() == 0 && c.len() == 0 && width == 8 && c.data().len() == 8 => read_bytes(c.data(), 0, 8)?,
             _ => return Err(Trap::notUInt),
         },
     };

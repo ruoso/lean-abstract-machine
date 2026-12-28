@@ -29,7 +29,7 @@ fn name_hash(n: B<'_>) -> Res<u64> {
     }
     match n.as_ctor() {
         Some(c) if c.len() == 0 => Ok(1723),
-        Some(c) => Ok(c.data.get(..8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap_or_default()))),
+        Some(c) => Ok(c.data().get(..8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap_or_default()))),
         None => Err(Trap::notCtor),
     }
 }

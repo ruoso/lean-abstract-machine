@@ -138,7 +138,7 @@ fn same(a: &Val, b: &Val, exact: bool) -> bool {
         _ => match (a.as_ctor(), b.as_ctor()) {
             (Some(h), Some(k)) => {
                 let fields = |c: Ctor| (0..c.len()).map(|i| c.field(i).val()).collect::<Vec<_>>();
-                h.tag == k.tag && (!exact || h.id == k.id) && h.data == k.data && all(&fields(h), &fields(k))
+                h.tag() == k.tag() && (!exact || h.id() == k.id()) && h.data() == k.data() && all(&fields(h), &fields(k))
             }
             _ => false,
         },

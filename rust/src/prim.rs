@@ -430,7 +430,7 @@ pub fn fast_sint_bin(ty: Ty, op: Bin, a: u64, b: u64) -> Res<u64> {
 #[inline(always)]
 pub fn fast_first_scalar(x: B<'_>) -> Res<u64> {
     match x.header() {
-        Some(c) if c.data.len() >= 8 => read_bytes(c.data, 0, 8),
+        Some(c) if c.data().len() >= 8 => read_bytes(c.data(), 0, 8),
         _ => slow_first_scalar(x),
     }
 }
@@ -740,15 +740,15 @@ impl<'a> Term<'a> for B<'a> {
 impl<'a> Fields<'a, B<'a>> for Ctor<'a> {
     #[inline(always)]
     fn tag(&self) -> u32 {
-        self.tag
+        Ctor::tag(self)
     }
     #[inline(always)]
     fn id(&self) -> u64 {
-        self.id
+        Ctor::id(self)
     }
     #[inline(always)]
     fn data(&self) -> &'a [u8] {
-        self.data
+        Ctor::data(self)
     }
     #[inline(always)]
     fn len(&self) -> usize {
@@ -1213,10 +1213,10 @@ fn shape(x: B<'_>) -> Val {
         V::Cell(_) => other("a task or promise"),
         V::Thunk(_) => other("a thunk"),
         _ => match x.as_ctor() {
-            Some(c) if c.len() == 0 && c.data.is_empty() => boxed(c.tag as u64),
+            Some(c) if c.len() == 0 && c.data().is_empty() => boxed(c.tag() as u64),
             Some(c) => Val::plain(
                 1,
-                vec![Val::Nat(c.tag as u64), Val::array((0..c.len()).map(|i| c.field(i).val()).collect()), Val::Bytes(c.data.to_vec())],
+                vec![Val::Nat(c.tag() as u64), Val::array((0..c.len()).map(|i| c.field(i).val()).collect()), Val::Bytes(c.data().to_vec())],
             ),
             None => other("a task or promise"),
         },
@@ -1233,7 +1233,7 @@ pub fn look(p: Prim, args: &[B<'_>]) -> Res<Val> {
         [x, kind, word, offset] if p == Prim::ObjScalar => {
             let c = ctor_of(x)?;
             let (kind, width) = scalar_kind(kind)?;
-            let n = read_bytes(c.data, scalar_at(c.len(), word.pos()?, offset.pos()?)?, width)?;
+            let n = read_bytes(c.data(), scalar_at(c.len(), word.pos()?, offset.pos()?)?, width)?;
             Ok(match kind {
                 Kind::Int(ty) => Val::num(ty, n),
                 Kind::Float => Val::Float(n),
@@ -1321,7 +1321,7 @@ pub fn look1(p: Prim, x: B<'_>) -> Res<Val> {
             V::C(o) if o.info().tag() == PROMISE && matches!(o.len(), 1 | 2) => o.fields()[0].clone(),
             _ => return Err(Trap::notPromise),
         },
-        FirstScalar => Val::num(Ty::U64, read_bytes(ctor_of(x)?.data, 0, 8)?),
+        FirstScalar => Val::num(Ty::U64, read_bytes(ctor_of(x)?.data(), 0, 8)?),
         Shape => shape(x),
         StrOfList => Val::str(x.list()?.iter().map(Val::char).collect::<Res<String>>()?),
         StrLength => Val::Nat(x.as_str()?.chars().count() as u64),

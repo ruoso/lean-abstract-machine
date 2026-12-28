@@ -13,7 +13,7 @@ fn get64(b: &[u8], p: usize) -> Option<u64> {
 }
 
 fn anonymous(v: B<'_>) -> bool {
-    matches!(v.v(), V::Nat(0) | V::Enum(0)) || matches!(v.as_ctor(), Some(c) if c.len() == 0 && c.tag == 0)
+    matches!(v.v(), V::Nat(0) | V::Enum(0)) || matches!(v.as_ctor(), Some(c) if c.len() == 0 && c.tag() == 0)
 }
 
 /// The hash of a name, which Lean keeps in it.
@@ -22,8 +22,8 @@ fn hash(v: B<'_>) -> Option<u64> {
         return Some(1723);
     }
     let c = v.as_ctor()?;
-    (matches!(c.tag, 1 | 2)).then_some(())?;
-    get64(c.data, 0)
+    (matches!(c.tag(), 1 | 2)).then_some(())?;
+    get64(c.data(), 0)
 }
 
 /// Whether the name at `p`, with `k` components left, is `v`.
@@ -31,7 +31,7 @@ fn same_name(b: &[u8], mut p: usize, k: u64, mut v: B<'_>) -> Option<bool> {
     for _ in 0..k {
         let Some(c) = v.as_ctor() else { return Some(false) };
         let Some([prefix, last]) = c.fields() else { return Some(false) };
-        match (c.tag, *b.get(p)?) {
+        match (c.tag(), *b.get(p)?) {
             (1, 1) => {
                 let n = get32(b, p + 1)? as usize;
                 let s = b.get(p + 5..(p + 5).checked_add(n)?)?;
@@ -203,9 +203,9 @@ mod tests {
         let v = found(&t, &Val::Bytes(vec![1]), &name(&[S("f")], 5), |f| f as u32 + 1, &mut ids).unwrap();
         assert_eq!(ids, 42);
         let c = v.as_ctor().unwrap();
-        assert_eq!((c.tag, c.id, c.len()), (1, 42, 1));
+        assert_eq!((c.tag(), c.id(), c.len()), (1, 42, 1));
         let b = c.field(0).as_ctor().unwrap();
-        assert_eq!((b.tag, b.id, b.len()), (0, 41, 3));
+        assert_eq!((b.tag(), b.id(), b.len()), (0, 41, 3));
         assert!(b.field(1).as_nat() == Some(1));
         assert!(matches!(b.field(2).v(), V::Clo(c) if c.f == 11));
         let none = found(&t, &Val::Bytes(vec![1]), &name(&[S("g")], 5), |f| f as u32, &mut ids).unwrap();

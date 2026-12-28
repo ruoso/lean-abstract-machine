@@ -247,6 +247,17 @@ impl Region {
         }
     }
 
+    /// The tag and number of fields of the constructor at `at`, if it is one: read from its first
+    /// word, without looking at the rest.
+    #[inline(always)]
+    pub fn ctor_head(&self, at: u32) -> Option<(u32, usize)> {
+        let p = at as usize;
+        let w = self.bytes[..self.stop].get(p..p + 8)?;
+        let h = u64::from_le_bytes(w.try_into().unwrap_or_default());
+        let tag = (h >> 56) as u32;
+        (tag <= CTOR).then_some((tag, (h >> 48 & 0xff) as usize))
+    }
+
     /// The allocation number of the object at `at`.
     #[inline]
     pub fn id(&self, at: u32) -> u64 {
@@ -495,15 +506,15 @@ fn write(b: &mut Vec<u8>, base: u64, v: &Val, seen: &mut std::collections::HashM
         V::Mapped(..) => write(b, base, &v.view(), seen),
         _ => {
             let c = v.as_ctor()?;
-            if let Some(w) = seen.get(&c.id).filter(|_| c.id != 0) {
+            if let Some(w) = seen.get(&c.id()).filter(|_| c.id() != 0) {
                 return Some(*w);
             }
             let words = (0..c.len()).map(|i| write(b, base, &c.get(i)?.val(), seen)).collect::<Option<Vec<_>>>()?;
-            let length = 8 + 8 * words.len() + c.data.len();
-            (c.tag <= CTOR && words.len() < 256 && length < 1 << 16).then_some(())?;
-            let header = (c.tag as u64) << 56 | (words.len() as u64) << 48 | (length as u64) << 32;
-            let w = object(b, header, &words, c.data);
-            seen.insert(c.id, w);
+            let length = 8 + 8 * words.len() + c.data().len();
+            (c.tag() <= CTOR && words.len() < 256 && length < 1 << 16).then_some(())?;
+            let header = (c.tag() as u64) << 56 | (words.len() as u64) << 48 | (length as u64) << 32;
+            let w = object(b, header, &words, c.data());
+            seen.insert(c.id(), w);
             Some(w)
         }
     }
@@ -607,10 +618,10 @@ mod tests {
         let v = written(&sample()).unwrap();
         let V::Mapped(r, at) = v.v() else { panic!("not in the file") };
         let c = v.as_ctor().unwrap();
-        assert_eq!((c.tag, c.len(), c.id), (3, 4, r.id(at)));
+        assert_eq!((c.tag(), c.len(), c.id()), (3, 4, r.id(at)));
         let name = c.get(0).unwrap();
         let n = name.as_ctor().unwrap();
-        assert_eq!((n.tag, n.data), (1, &7u64.to_le_bytes()[..]));
+        assert_eq!((n.tag(), n.data()), (1, &7u64.to_le_bytes()[..]));
         assert_eq!(name.field(1).unwrap().as_str(), Ok("héllo"));
         assert_eq!(name.field(0).unwrap().small_nat(), Ok(Some(0)));
         let xs = c.get(1).unwrap().val();

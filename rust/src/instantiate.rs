@@ -48,7 +48,7 @@ struct Stop;
 type R<T> = Result<T, Stop>;
 
 fn data(c: &Ctor<'_>) -> R<u64> {
-    read_bytes(c.data, 0, 8).map_err(|_| Stop)
+    read_bytes(c.data(), 0, 8).map_err(|_| Stop)
 }
 fn range(d: u64) -> u64 {
     d >> 44
@@ -112,7 +112,7 @@ fn collect(e: B<'_>, o: u64, seen: &mut SpreadSet<(u64, u64)>, out: &mut Vec<Val
         return Ok(());
     }
     let f = |i: usize| c.get(i).ok_or(Stop);
-    match c.tag {
+    match c.tag() {
         SORT | CONST => out.push(e.val()),
         tag::APP => {
             collect(f(0)?, o, seen, out)?;
@@ -159,7 +159,7 @@ pub(crate) fn run<A: Alloc>(m: &mut A, e: B<'_>, vs: B<'_>, rev: bool) -> Res<Va
 
 /// The allocation number of a term, which is what tells it apart.
 fn id(c: &Ctor<'_>) -> R<u64> {
-    if c.id == 0 { Err(Stop) } else { Ok(c.id) }
+    if c.id() == 0 { Err(Stop) } else { Ok(c.id()) }
 }
 /// Whether `x` is the same term as `y`.
 fn same(x: &Val, y: &Ctor<'_>) -> R<bool> {
@@ -222,7 +222,7 @@ impl Run<'_> {
     }
 
     fn node<A: Alloc>(&mut self, m: &mut A, e: B<'_>, c: &Ctor<'_>, o: u64) -> R<Val> {
-        match c.tag {
+        match c.tag() {
             SORT | CONST if matches!(self.leaf, Leaf::Given { .. }) => {
                 let Leaf::Given { rs } = self.leaf else { return Err(Stop) };
                 let r = rs.get(self.next).ok_or(Stop)?.val();
@@ -283,13 +283,13 @@ impl Run<'_> {
                     return Ok(e.val());
                 }
                 let (dt, db) = (data(&t2.as_ctor().ok_or(Stop)?)?, data(&b2.as_ctor().ok_or(Stop)?)?);
-                let seed = if c.tag == tag::LAM { 29 } else { 31 };
+                let seed = if c.tag() == tag::LAM { 29 } else { 31 };
                 let h = mix_hash32(mix_hash32(seed, dt as u32), db as u32);
                 let nd = mk_data(h, range(dt).max(range(db).saturating_sub(1)), depth(dt).max(depth(db)) + 1, flags(dt | db))?;
-                let bi = *c.data.get(8).ok_or(Stop)?;
+                let bi = *c.data().get(8).ok_or(Stop)?;
                 let mut s = nd.to_le_bytes().to_vec();
                 s.push(bi);
-                Ok(m.make(c.tag, &s, [n.val(), t2, b2]))
+                Ok(m.make(c.tag(), &s, [n.val(), t2, b2]))
             }
             tag::LET => {
                 let (n, t, v, b) = (Self::field(c, 0)?, Self::field(c, 1)?, Self::field(c, 2)?, Self::field(c, 3)?);
@@ -306,7 +306,7 @@ impl Run<'_> {
                 let dt = data(&t2.as_ctor().ok_or(Stop)?)?;
                 let dv = data(&v2.as_ctor().ok_or(Stop)?)?;
                 let db = data(&b2.as_ctor().ok_or(Stop)?)?;
-                let nondep = *c.data.get(8).ok_or(Stop)?;
+                let nondep = *c.data().get(8).ok_or(Stop)?;
                 let seed = if nondep != 0 { 41 } else { 37 };
                 let h = mix_hash32(mix_hash32(mix_hash32(seed, dt as u32), dv as u32), db as u32);
                 let r = range(dt).max(range(dv)).max(range(db).saturating_sub(1));
@@ -356,5 +356,5 @@ fn name_hash(n: B<'_>) -> R<u64> {
     if c.len() == 0 {
         return Ok(1723);
     }
-    read_bytes(c.data, 0, 8).map_err(|_| Stop)
+    read_bytes(c.data(), 0, 8).map_err(|_| Stop)
 }
