@@ -357,7 +357,7 @@ def expr (s : Scope) (live : Vars) (ty : IRType) : Expr → Except Reason Core.E
     | .float, _ | .float32, _ => throw "float literal"
     | _, none => return .lit (.nat n)
   | .lit (.str s) => return .lit (.str s)
-  | .isShared _ => return .lit (.uint .u8 1)
+  | .isShared x => return .sys .isShared #[← s.var live x]
 
 def isCall : Expr → Bool
   | .fap .. | .ap .. => true
