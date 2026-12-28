@@ -464,12 +464,8 @@ impl Rt {
     pub fn done(&mut self, v: Val) {
         if v.is_flat() {
             std::mem::forget(v)
-        } else if v.count() > 1 {
-            // Something else refers to it: only the count changes, and if all others let go
-            // meanwhile, dropping it frees it.
-            drop(v)
         } else {
-            self.free_last(v)
+            self.free(v)
         }
     }
     /// The same as dropping it, but keeps the objects that nothing refers to any more. Mostly
