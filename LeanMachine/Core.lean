@@ -86,10 +86,6 @@ inductive Sys where
   | cacheFind
   /-- Given a `u64`, a name and a value, add it to the table. -/
   | cacheAdd
-  /-- Given a value, whether something else may refer to it, as a `u8`: here always 1. An
-  implementation that counts references may answer 0 when nothing else refers to it, which lets a
-  program change it in place instead of copying it. -/
-  | isShared
   deriving Repr, BEq
 
 inductive Expr where
@@ -756,7 +752,6 @@ def Sys.eval (t : TaskId) (op : Sys) (args : Array Val) (ids : Nat) (h : Heap) :
       if k' == k.toNat then
         if ← nameEq n' n then return (.ctor 1 #[v] .empty (ids + 1), ids + 1, h)
     return (.ctor 0 #[], ids, h)
-  | .isShared, #[_] => .ok (.uint .u8 1, ids, h)
   | .cacheAdd, #[k, n, v] => do
     let k ← k.uint? .u64
     return (.unit, ids, { h with cache := h.cache.push (k.toNat, n, v) })

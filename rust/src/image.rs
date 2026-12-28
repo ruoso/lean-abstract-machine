@@ -90,16 +90,14 @@ pub enum Sys {
     ReplaceLeaves,
     CacheFind,
     CacheAdd,
-    IsShared,
 }
 
-const SYS: [Sys; 31] = {
+const SYS: [Sys; 30] = {
     use Sys::*;
     [
         MkRef, GetRef, SetRef, TakeRef, SwapRef, MkThunk, ThunkPure, Addr, ThreadSpawn, ThreadPure, ThreadMap,
         ThreadBind, ThreadMapIO, ThreadBindIO, ThreadState, NewCell, ResolveCell, Output, Panic, Initializing,
         EndInit, MkCtor, WriteFile, AskFile, FindFunction, Instantiate, Leaves, ReplaceLeaves, CacheFind, CacheAdd,
-        IsShared,
     ]
 };
 
