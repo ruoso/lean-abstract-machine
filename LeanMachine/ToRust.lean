@@ -184,13 +184,13 @@ def primFn (id : Nat) (p : Prim) (n : Nat) : String :=
 
 def sysRep : Sys → Option IntTy
   | .addr => some .usize
-  | .initializing | .threadState | .isShared => some .u8
+  | .initializing | .threadState => some .u8
   | _ => none
 
 /-- The operations with a function of their own, which only borrows the first operand. -/
 def sysFn : Sys → Option String
   | .addr => some "addr" | .getRef => some "get_ref" | .takeRef => some "take_ref"
-  | .setRef => some "set_ref" | .swapRef => some "swap_ref" | .isShared => some "is_shared"
+  | .setRef => some "set_ref" | .swapRef => some "swap_ref"
   | _ => none
 
 /-! ## Literals -/
@@ -315,37 +315,6 @@ partial def opens (x : Nat) (b : Body) (depth : Nat) (acc : Array (Nat × Nat ×
   | .setTag z _ b => if z == x then none else opens x b depth acc
   | .join _ _ b => opens x b depth acc
   | _ => none
-
-/-- Whether the code replaces field `i` of `x` before anything could read it, or forgets `x`: then
-reading that field can take it out of `x`. A program that changes a constructor in place reads a
-field, changes it and puts it back; if the field stayed in `x` too, something else would refer to it,
-and the change would copy it. -/
-partial def refilled (x i depth : Nat) (joins : List (Nat × Nat × Body)) : Body → Bool
-  | .bind e b =>
-    let go := refilled x i (depth + 1) joins b
-    match e with
-    | .proj j v => (v.i != x || j != i) && go
-    | .getScalar _ _ _ _ | .getFloat _ _ _ => go
-    -- It only asks whether something else refers to `x`, which taking a field doesn't change.
-    | .sys .isShared _ => go
-    | _ => !(exprUses e).any (·.i == x) && go
-  | .drop z b => z == x || refilled x i depth joins b
-  | .setField z j v b => v.i != x && ((z == x && j == i) || refilled x i depth joins b)
-  | .setScalar _ _ _ _ v b => v.i != x && refilled x i depth joins b
-  | .setTag _ _ b => refilled x i depth joins b
-  | .case _ alts dflt => alts.all (refilled x i depth joins ·.2) && dflt.all (refilled x i depth joins)
-  | .join arity jp b => refilled x i depth ((depth, arity, jp) :: joins) b
-  -- At a join point declared here, `x` is either gone, still there, or one of its parameters.
-  | .jmp j ys =>
-    match joins.drop j with
-    | (d, arity, jp) :: rest =>
-      match (List.range ys.size).filter (fun p => ys[p]!.i == x) with
-      | [] => x ≥ d || refilled x i (d + arity) rest jp
-      | [p] => (x ≥ d || ys[p]!.move) && refilled (d + p) i (d + arity) rest jp
-      | _ => false
-    | [] => false
-  | .ret v => v.i != x
-  | .unreachable | .missing _ => true
 
 /-- How code uses a value that it only takes apart. -/
 structure Use where
@@ -974,10 +943,6 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
       if l.opened then
         line s!"let mut v{k} = o{k};"
         return ← body (env.push {}) joins b
-      if l.live && l.rep == .val && l.owned && !l.borrowed && !l.view && !x.move &&
-          !env.any (fun l => l.live && l.root == some x.i) && refilled x.i i (k + 1) [] b then
-        line s!"let mut v{k} = m.ok(m.take_field(&mut v{x.i}, {i}));"
-        return ← body (env.push {}) joins b
       let parts := if l.owned && !env.any (fun l => l.live && l.root == some x.i) then
         ((opens x.i (.bind e b) k).filter fun ps => ps.any (!·.2.2)).getD #[] else #[]
       let fields := parts.map (·.2.1)
@@ -1027,15 +992,15 @@ partial def body (env : Env) (joins : List Join) : Body → Gen Unit
     body (env.set! x { l with live := false }) joins b
   | .setField x i y b => do
     let ((y, env), x) := (← value env x y, x)
-    line s!"m.ok(v{x}.set_field({i}, {y})); m.renew(&mut v{x});"
+    line s!"m.ok(v{x}.set_field({i}, {y}));"
     body env joins b
   | .setScalar x w o n y b => do
     let ((y, env), x) := (← value env x y, x)
-    line s!"m.ok(v{x}.set_scalar({w}, {o}, {n}, &{y})); m.renew(&mut v{x});"
+    line s!"m.ok(v{x}.set_scalar({w}, {o}, {n}, &{y}));"
     body env joins b
   | .setTag x t b => do
     unless (env[x]?.map (·.owned)).getD false do throw "updating a borrowed value"
-    line s!"m.ok(v{x}.set_tag({t})); m.renew(&mut v{x});"
+    line s!"m.ok(v{x}.set_tag({t}));"
     body env joins b
   | .join n jp b => do
     let label ← fresh
