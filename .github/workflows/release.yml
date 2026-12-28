@@ -66,6 +66,11 @@ jobs:
           sh scripts/apparmor.sh | sudo tee /etc/apparmor.d/lean-machine
           sudo apparmor_parser -r /etc/apparmor.d/lean-machine
       - name: tests/compiler.sh, which builds the compiler
+        # As a release: optimized across its crates (thin LTO), which makes it about 5% faster, and
+        # not incremental, which that needs. Built once, it also takes less disk (2 GB, not 15).
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_INCREMENTAL: "false"
         run: BUILD_JOBS=4 JOBS=2 bash tests/compiler.sh
       - name: Package
         run: echo "archive=$(sh scripts/package.sh dist)" >> "$GITHUB_ENV"
