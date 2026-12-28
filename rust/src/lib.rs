@@ -291,10 +291,16 @@ pub fn input(names: &[&String]) -> Result<Option<String>, String> {
 }
 
 /// How glibc should allocate, for a program that runs this many threads at the same time.
-fn malloc(threads: usize) -> [(&'static str, String); 2] {
+fn malloc(threads: usize) -> [(&'static str, String); 3] {
     // With as many heaps as threads, these still wait for each other sometimes.
     let heaps = if threads == 1 { 1 } else { 8 * threads };
-    [("MALLOC_ARENA_MAX", heaps.to_string()), ("MALLOC_TOP_PAD_", "67108864".into())]
+    [
+        ("MALLOC_ARENA_MAX", heaps.to_string()),
+        ("MALLOC_TOP_PAD_", "67108864".into()),
+        // Each thread keeps up to 200 freed blocks of each size up to 512 bytes, instead of 7 up to
+        // 1 KiB: almost every object is that small, and most are freed soon after they are made.
+        ("GLIBC_TUNABLES", "glibc.malloc.tcache_count=200:glibc.malloc.tcache_max=512".into()),
+    ]
 }
 
 /// The processor that this program runs on.
