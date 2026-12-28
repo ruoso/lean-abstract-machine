@@ -80,6 +80,12 @@ inductive Sys where
   /-- Given a term and an array, `some` of the term with what `leaves` gives replaced by the
   array's elements, in order, or `none`. -/
   | replaceLeaves
+  /-- Given a `u64` and a name, `some` of what `cacheAdd` added for them first, compared as
+  data, or `none`. One table for the whole run: a program keeps there what it would compute
+  again otherwise, such as Lean's lookups of imported constants. -/
+  | cacheFind
+  /-- Given a `u64`, a name and a value, add it to the table. -/
+  | cacheAdd
   deriving Repr, BEq
 
 inductive Expr where
@@ -220,6 +226,8 @@ structure Heap where
   kids : Nat := 0
   /-- How many promises this task has created. -/
   proms : Nat := 0
+  /-- The table of `cacheAdd`, in the order of adding. -/
+  cache : Array (Nat × Val × Val) := #[]
   deriving Repr, Inhabited
 
 structure Cfg where
@@ -738,6 +746,15 @@ def Sys.eval (t : TaskId) (op : Sys) (args : Array Val) (ids : Nat) (h : Heap) :
   | .instantiate, #[e, vs, rev] => do
     let (r, ids) := Inst.run e (← vs.array?) ((← rev.uint? .u8) != 0) ids
     return (r, ids, h)
+  | .cacheFind, #[k, n] => do
+    let k ← k.uint? .u64
+    for (k', n', v) in h.cache do
+      if k' == k.toNat then
+        if ← nameEq n' n then return (.ctor 1 #[v] .empty (ids + 1), ids + 1, h)
+    return (.ctor 0 #[], ids, h)
+  | .cacheAdd, #[k, n, v] => do
+    let k ← k.uint? .u64
+    return (.unit, ids, { h with cache := h.cache.push (k.toNat, n, v) })
   | .leaves, #[e] => let (r, ids) := Inst.leaves e ids; .ok (r, ids, h)
   | .replaceLeaves, #[e, rs] => do
     let (r, ids) := Inst.replaceLeaves e (← rs.array?) ids

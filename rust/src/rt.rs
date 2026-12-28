@@ -819,6 +819,19 @@ impl Rt {
                 self.done(y);
                 r
             }
+            (Sys::CacheFind, 2) => {
+                let r = self.shared.cache.find(x.uint(crate::val::Ty::U64)?, y.b())?;
+                self.done(x);
+                self.done(y);
+                match r {
+                    Some(v) => crate::instantiate::Alloc::make(self, 1, &[], [v]),
+                    None => Val::Enum(0),
+                }
+            }
+            (Sys::CacheAdd, 3) => {
+                self.shared.cache.add(x.uint(crate::val::Ty::U64)?, y, z)?;
+                Val::UNIT
+            }
             (Sys::Leaves, 1) => {
                 let r = crate::instantiate::leaves(self, x.b())?;
                 self.done(x);

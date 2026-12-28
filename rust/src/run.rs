@@ -68,6 +68,7 @@ pub struct Machine<'p> {
     /// The last one in the input, which is plain data.
     input_ids: u64,
     refs: Vec<Val>,
+    cache: crate::cache::Table,
     thunks: Vec<Thunk>,
     pub cells: Vec<Cell>,
     consts: Vec<Option<Val>>,
@@ -145,6 +146,7 @@ impl<'p> Machine<'p> {
             ids,
             input_ids: ids,
             refs: vec![],
+            cache: Default::default(),
             thunks: vec![],
             cells: vec![],
             consts: vec![None; prog.fns.len()],
@@ -493,6 +495,14 @@ impl<'p> Machine<'p> {
             }
             (Sys::MkCtor, 3) => Val::make(&x, &y, &z, &mut self.ids)?,
             (Sys::Instantiate, 3) => crate::instantiate::run(&mut crate::instantiate::Ids(&mut self.ids), x.b(), y.b(), z.branch()? != 0)?,
+            (Sys::CacheFind, 2) => match self.cache.find(x.uint(crate::val::Ty::U64)?, y.b())? {
+                Some(v) => crate::instantiate::Alloc::make(&mut crate::instantiate::Ids(&mut self.ids), 1, &[], [v]),
+                None => Val::Enum(0),
+            },
+            (Sys::CacheAdd, 3) => {
+                self.cache.add(x.uint(crate::val::Ty::U64)?, y, z)?;
+                Val::UNIT
+            }
             (Sys::Leaves, 1) => crate::instantiate::leaves(&mut crate::instantiate::Ids(&mut self.ids), x.b())?,
             (Sys::ReplaceLeaves, 2) => {
                 crate::instantiate::replace_leaves(&mut crate::instantiate::Ids(&mut self.ids), x.b(), y.b())?

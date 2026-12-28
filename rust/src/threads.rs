@@ -123,6 +123,8 @@ pub(crate) struct Shared {
     /// How many of those given to threads were used.
     used: AtomicU64,
     cells: AtomicU64,
+    /// The machine's table of results.
+    pub(crate) cache: crate::cache::Table,
 }
 
 /// The stack of every thread but the first. Only what is used takes memory.
@@ -173,6 +175,7 @@ impl Shared {
             given: ids,
             used: AtomicU64::new(ids),
             cells: AtomicU64::new(0),
+            cache: Default::default(),
         }
     }
 

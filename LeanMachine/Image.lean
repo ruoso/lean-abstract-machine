@@ -124,6 +124,7 @@ def sys : Sys → UInt8
   | .newCell => 15 | .resolveCell => 16 | .output => 17 | .panic => 18
   | .initializing => 19 | .endInit => 20 | .mkCtor => 21 | .writeFile => 22 | .askFile => 23
   | .findFunction => 24 | .instantiate => 25 | .leaves => 26 | .replaceLeaves => 27
+  | .cacheFind => 28 | .cacheAdd => 29
 
 /-- The lowest bit says whether this is the last use. -/
 def var (x : Var) : Put := nat (2 * x.i + if x.move then 1 else 0)

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod big;
+mod cache;
 pub mod functions;
 pub mod image;
 mod instantiate;

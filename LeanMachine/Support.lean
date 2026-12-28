@@ -127,9 +127,9 @@ def shareHash (_ : @& Unit) : UInt64 := 0
 
 Lean caches these lookups for the whole process, by the address of the constants and the name
 (`const_cache.cpp`), as a search in the imported constants compares many names. So does the
-machine, with one table for the run: an address names the same object for the whole run, as
-allocation numbers are not given twice, so no object needs to be kept for it. Two threads that add
-at the same time may lose one of the entries, which is only looked up again. The tables that Lean
+machine, in its table for the run (`cacheFind`, `cacheAdd`): an address names the same object for
+the whole run, as allocation numbers are not given twice, so no object needs to be kept for it.
+Two threads that look up the same name at the same time may both search. The tables that Lean
 would give an environment of its own (`cacheNew`) are not needed. -/
 
 def cacheNew : BaseIO Unit := return
@@ -139,21 +139,18 @@ opaque findEntryCore (t : Unit) (n : Name) : Option (Unit × Nat)
 @[extern "lean_imported_extra_consts_find_entry_core"]
 opaque findExtraEntryCore (t : Unit) (n : Name) : Option (Unit × Nat)
 
-structure LookupKey where
-  addr : USize
-  extra : Bool
-  name : Name
-  deriving BEq, Hashable
-
-initialize lookupCache : IO.Ref (PersistentHashMap LookupKey (Option (Unit × Nat))) ← IO.mkRef {}
+@[extern "lean_machine_cache_find"]
+opaque cacheFind (k : UInt64) (n : @& Name) : Option (Option (Unit × Nat))
+@[extern "lean_machine_cache_add"]
+opaque cacheAdd (k : UInt64) (n : Name) (v : Option (Unit × Nat)) : BaseIO Unit
 
 unsafe def cachedImpl (extra : Bool) (t : @& Unit) (n : @& Name) : Option (Unit × Nat) :=
-  unsafeBaseIO do
-    let key := { addr := ptrAddrUnsafe t, extra, name := n }
-    let table ← lookupCache.get
-    if let some r := table.find? key then return r
+  let k := (ptrAddrUnsafe t).toUInt64 * 2 + extra.toUInt64
+  match cacheFind k n with
+  | some r => r
+  | none => unsafeBaseIO do
     let r := if extra then findExtraEntryCore t n else findEntryCore t n
-    lookupCache.set (table.insert key r)
+    cacheAdd k n r
     return r
 
 @[implemented_by cachedImpl]
