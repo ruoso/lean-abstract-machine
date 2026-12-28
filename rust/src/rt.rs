@@ -118,17 +118,16 @@ macro_rules! sizes {
                 if head.scalars.bytes().is_empty() {
                     if let Some(mut o) = self.empty.objects[$n].pop() {
                         if let Some((info, fs, _)) = o.get_mut() {
-                            *info = head.info;
-                            // There was nothing in the fields.
-                            for (to, x) in fs.iter_mut().zip(fields) {
-                                std::mem::forget(std::mem::replace(to, x));
+                            if let Ok(fs) = <&mut [Val; $n]>::try_from(fs) {
+                                *info = head.info;
+                                // There was nothing in the fields.
+                                std::mem::forget(std::mem::replace(fs, fields));
+                                return Val::C(o);
                             }
-                            return Val::C(o);
                         }
                     }
                 }
-                let mut it = fields.into_iter();
-                Val::ctor(head, $n, |_| it.next().unwrap_or_default())
+                Val::ctor_array(head, fields)
             }
             /// Like `open_some`. Mostly these are all the fields, and then there is nothing else to free.
             #[inline(never)]
@@ -852,8 +851,7 @@ impl crate::instantiate::Alloc for Rt {
     #[inline]
     fn make<const N: usize>(&mut self, tag: u32, scalars: &[u8], fields: [Val; N]) -> Val {
         let head = Head::new(tag, self.id(), Scalars::of(scalars));
-        let mut it = fields.into_iter();
-        Val::ctor(head, N, |_| it.next().unwrap_or_default())
+        Val::ctor_array(head, fields)
     }
     #[inline]
     fn forget(&mut self, v: Val) {

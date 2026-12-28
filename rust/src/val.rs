@@ -594,6 +594,11 @@ macro_rules! object {
 pub const PROMISE: u32 = 1000;
 
 impl Val {
+    /// A constructor with these fields.
+    #[inline(always)]
+    pub fn ctor_array<const N: usize>(head: Head, fields: [Val; N]) -> Val {
+        Val::C(Object::from_array(head.info, fields, head.scalars.bytes()))
+    }
     /// A constructor with `n` fields, given by position.
     #[inline(always)]
     pub fn ctor(head: Head, n: usize, f: impl FnMut(usize) -> Val) -> Val {

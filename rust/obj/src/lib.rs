@@ -186,6 +186,25 @@ impl<F> Obj<F> {
             Obj { ptr: NonNull::new_unchecked(h), _fields: PhantomData }
         }
     }
+    /// An object with these fields and these scalars: the same as `new`, in fewer steps.
+    #[inline]
+    pub fn from_array<const N: usize>(info: Info, fields: [F; N], scalars: &[u8]) -> Obj<F> {
+        let (n, m) = (u32::try_from(N).unwrap_or_else(|_| too_large()), u16::try_from(scalars.len()).unwrap_or_else(|_| too_large()));
+        let (l, at_fields, at_scalars) = layout::<F>(N, scalars.len());
+        // SAFETY: as in `new`. The fields are in order after the header, so they are an array of
+        // `N`, which is aligned as `F` is; the scalars are `scalars.len()` bytes at `at_scalars`.
+        unsafe {
+            let p = alloc(l);
+            if p.is_null() {
+                handle_alloc_error(l)
+            }
+            let h = p as *mut Header;
+            h.write(Header { count: Count::new(1), kind: CTOR, _pad: 0, scalars: m, fields: n, info });
+            (p.add(at_fields) as *mut [F; N]).write(fields);
+            std::ptr::copy_nonoverlapping(scalars.as_ptr(), p.add(at_scalars), scalars.len());
+            Obj { ptr: NonNull::new_unchecked(h), _fields: PhantomData }
+        }
+    }
     #[inline(always)]
     fn header(&self) -> &Header {
         // SAFETY: the header lives as long as a reference to the object.
@@ -816,6 +835,19 @@ mod tests {
         assert_eq!(o.scalars(), &[0; 5]);
         assert_eq!((o.info().tag(), o.info().id()), (3, 77));
         assert_eq!(o.len(), 3);
+    }
+
+    #[test]
+    fn from_an_array() {
+        let o = Obj::from_array(Info::new(5, 9), [Rc::new(1), Rc::new(2)], &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!((*o.fields()[0], *o.fields()[1]), (1, 2));
+        assert_eq!(o.scalars(), &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!((o.info().tag(), o.info().id(), o.len()), (5, 9, 2));
+        let f = o.fields()[1].clone();
+        drop(o);
+        assert_eq!(Rc::strong_count(&f), 1);
+        let e: Obj<u64> = Obj::from_array(Info::new(0, 0), [], &[]);
+        assert!(e.is_empty() && e.scalars().is_empty());
     }
 
     #[test]
