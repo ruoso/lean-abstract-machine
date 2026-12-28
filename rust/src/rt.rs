@@ -64,7 +64,7 @@ fn no_entry(m: &mut Rt, _: &mut [Val]) -> Val {
 }
 
 /// How many objects of each size a thread keeps to use again.
-const KEEP: usize = 1024;
+const KEEP: usize = 0;
 
 /// Objects that nothing refers to, with nothing in their fields. New ones are made from these, which
 /// takes less time than to give their memory back and ask for it again.
@@ -79,6 +79,9 @@ struct Empty {
 impl Empty {
     #[inline(always)]
     fn keep(&mut self, o: Object) {
+        if KEEP == 0 {
+            return drop(o);
+        }
         if let Some(list) = self.objects.get_mut(o.len()) {
             if o.scalars().is_empty() && list.len() < KEEP {
                 list.push(o)
@@ -115,7 +118,7 @@ macro_rules! sizes {
             }
             #[inline(always)]
             fn $make(&mut self, head: Head, fields: [Val; $n]) -> Val {
-                if head.scalars.bytes().is_empty() {
+                if KEEP > 0 && head.scalars.bytes().is_empty() {
                     if let Some(mut o) = self.empty.objects[$n].pop() {
                         if let Some((info, fs, _)) = o.get_mut() {
                             if let Ok(fs) = <&mut [Val; $n]>::try_from(fs) {
