@@ -68,11 +68,17 @@ const BLOCK: usize = 1 << 12;
 type Block = [OnceLock<&'static Region>; BLOCK];
 static REGIONS: [OnceLock<Box<Block>>; 1 << 13] = [const { OnceLock::new() }; 1 << 13];
 static NEXT: AtomicU32 = AtomicU32::new(0);
+/// The first files again, in one table, so that finding one of them needs one lookup.
+const FLAT: usize = 1 << 16;
+static FIRST: [OnceLock<&'static Region>; FLAT] = [const { OnceLock::new() }; FLAT];
 
 /// The file with this number, which a value has.
 #[inline(always)]
 pub fn region(i: u32) -> &'static Region {
     let i = i as usize;
+    if let Some(Some(r)) = FIRST.get(i).map(OnceLock::get) {
+        return r;
+    }
     match REGIONS.get(i / BLOCK).and_then(OnceLock::get).and_then(|b| b[i % BLOCK].get()) {
         Some(r) => r,
         None => crate::fail("a value of a file that is not there"),
@@ -179,6 +185,9 @@ impl Region {
         let r: &'static Region = Box::leak(Box::new(self));
         let block = block.get_or_init(|| Box::new([const { OnceLock::new() }; BLOCK]));
         let _ = block[i as usize % BLOCK].set(r);
+        if let Some(f) = FIRST.get(i as usize) {
+            let _ = f.set(r);
+        }
         OPENED.lock().unwrap_or_else(|e| e.into_inner()).push(r);
         r
     }
