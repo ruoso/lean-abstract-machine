@@ -985,15 +985,12 @@ impl<'a> B<'a> {
                 let h = o.info();
                 Some(Ctor { tag: h.tag(), id: h.id(), data: o.scalars(), fs: Fs::R(o.fields()) })
             }
-            // Mostly a constructor without fields: there is nothing to call for.
-            None if self.is_flat() => self.mapped_ctor(),
-            None => None,
+            // Otherwise mostly a constructor without fields: there is nothing to call for.
+            None => match self.mapped() {
+                Some((r, at)) => mapped_ctor(r, at),
+                None => None,
+            },
         }
-    }
-    #[inline(never)]
-    fn mapped_ctor(self) -> Option<Ctor<'static>> {
-        let (r, at) = self.mapped()?;
-        Ctor::mapped(r, at)
     }
     /// The constructor, read once for the code that reads several of its fields and scalars:
     /// `field_in`, `scalar_in` and `branch_in` then need not read it again. `None` if it is not
@@ -1522,6 +1519,12 @@ impl<'a> Ctor<'a> {
             Fs::M(..) => None,
         }
     }
+}
+
+/// The constructor of a file at `at`, if it is one.
+#[inline(never)]
+fn mapped_ctor(r: &'static Region, at: u32) -> Option<Ctor<'static>> {
+    Ctor::mapped(r, at)
 }
 
 #[inline(never)]
