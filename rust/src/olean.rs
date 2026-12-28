@@ -258,6 +258,19 @@ impl Region {
         (tag <= CTOR).then_some((tag, (h >> 48 & 0xff) as usize))
     }
 
+    /// The scalars of the constructor at `at`, as its first word places them.
+    #[inline(always)]
+    pub fn ctor_data(&'static self, at: u32) -> Option<&'static [u8]> {
+        let p = at as usize;
+        let b = &self.bytes[..self.stop];
+        let h = u64::from_le_bytes(b.get(p..p + 8)?.try_into().unwrap_or_default());
+        let (tag, n, length) = ((h >> 56) as u32, (h >> 48 & 0xff) as usize, (h >> 32 & 0xffff) as usize);
+        if tag > CTOR {
+            return None;
+        }
+        b.get(p + 8 + 8 * n..p + length)
+    }
+
     /// The allocation number of the object at `at`.
     #[inline]
     pub fn id(&self, at: u32) -> u64 {

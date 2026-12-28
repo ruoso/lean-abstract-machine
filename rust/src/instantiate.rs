@@ -87,6 +87,28 @@ struct Run<'s> {
     next: usize,
 }
 
+type Cache = HashMap<(u64, u64), Val>;
+
+thread_local! {
+    /// Caches emptied after use, which keep their room: most runs are small, and a new table would
+    /// grow again each time.
+    static CACHES: std::cell::RefCell<Vec<Cache>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn new_cache() -> Cache {
+    CACHES.with(|c| c.borrow_mut().pop()).unwrap_or_default()
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        let mut c = std::mem::take(&mut self.cache);
+        c.clear();
+        if c.capacity() <= 1 << 16 {
+            CACHES.with(|cs| cs.borrow_mut().push(c));
+        }
+    }
+}
+
 const BIT_LEVEL_PARAM: u64 = 1 << 43;
 const SORT: u32 = 3;
 const CONST: u32 = 4;
@@ -139,7 +161,7 @@ fn collect(e: B<'_>, o: u64, seen: &mut SpreadSet<(u64, u64)>, out: &mut Vec<Val
 pub(crate) fn replace_leaves<A: Alloc>(m: &mut A, e: B<'_>, rs: B<'_>) -> Res<Val> {
     let arr = rs.as_array()?;
     let rs: Vec<B<'_>> = (0..arr.len()).map(|i| arr.get(i).unwrap_or(B::N(0))).collect();
-    let mut run = Run { leaf: Leaf::Given { rs: &rs }, cache: HashMap::default(), next: 0 };
+    let mut run = Run { leaf: Leaf::Given { rs: &rs }, cache: new_cache(), next: 0 };
     Ok(match run.go(m, e, 0) {
         Ok(r) => m.make(1, &[], [r]),
         Err(Stop) => Val::Enum(0),
@@ -171,7 +193,7 @@ fn instantiate<A: Alloc>(m: &mut A, e: B<'_>, subst: &[B<'_>], rev: bool) -> R<V
     if subst.is_empty() || range(data(&c)?) == 0 {
         return Ok(e.val());
     }
-    let mut run = Run { leaf: Leaf::Instantiate { subst, rev }, cache: HashMap::default(), next: 0 };
+    let mut run = Run { leaf: Leaf::Instantiate { subst, rev }, cache: new_cache(), next: 0 };
     run.go(m, e, 0)
 }
 
@@ -180,7 +202,7 @@ fn lift<A: Alloc>(m: &mut A, e: B<'_>, s: u64, d: u64) -> R<Val> {
     if d == 0 || s >= range(data(&c)?) {
         return Ok(e.val());
     }
-    let mut run = Run { leaf: Leaf::Lift { s, d }, cache: HashMap::default(), next: 0 };
+    let mut run = Run { leaf: Leaf::Lift { s, d }, cache: new_cache(), next: 0 };
     run.go(m, e, 0)
 }
 
