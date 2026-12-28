@@ -731,22 +731,6 @@ impl Rt {
     pub fn addr(&mut self, x: B<'_>) -> u64 {
         x.addr(self.ids())
     }
-    /// Field `i` of `x`, taken out of it if nothing else refers to `x`: the code puts another there
-    /// before it reads it again.
-    #[inline]
-    pub fn take_field(&mut self, x: &mut Val, i: usize) -> Res<Val> {
-        if x.count() == 1 {
-            if let Some((_, fs, _)) = x.parts_mut() {
-                return fs.get_mut(i).map(take).ok_or(Trap::fieldOutOfRange);
-            }
-        }
-        B::field(x.b(), i)
-    }
-    /// 0 if nothing else refers to it, so that the program changes it in place.
-    #[inline(always)]
-    pub fn is_shared(&mut self, x: B<'_>) -> u64 {
-        (x.count() != 1) as u64
-    }
     #[inline]
     pub fn get_ref(&mut self, x: B<'_>) -> Val {
         let (slot, mut tries) = (self.slot(x), 0);
@@ -842,11 +826,6 @@ impl Rt {
                     Some(v) => crate::instantiate::Alloc::make(self, 1, &[], [v]),
                     None => Val::Enum(0),
                 }
-            }
-            (Sys::IsShared, 1) => {
-                let r = self.is_shared(x.b());
-                self.done(x);
-                Val::num(crate::val::Ty::U8, r)
             }
             (Sys::CacheAdd, 3) => {
                 self.shared.cache.add(x.uint(crate::val::Ty::U64)?, y, z)?;
