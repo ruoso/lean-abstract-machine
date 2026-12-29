@@ -2,6 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+/// Small objects in lists of free blocks of each thread: see `lean-machine-alloc`.
+#[global_allocator]
+static ALLOC: alloc::Small = alloc::Small;
+
 pub mod big;
 mod cache;
 pub mod functions;

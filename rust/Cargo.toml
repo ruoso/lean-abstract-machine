@@ -10,7 +10,7 @@ publish = false
 # The sandbox, the mapping of files and the objects of constructors are packages of their own, for
 # their unsafe code. With them here, `cargo test --workspace` tests all.
 [workspace]
-members = ["sandbox", "map", "obj"]
+members = ["sandbox", "map", "obj", "alloc"]
 
 [[bin]]
 name = "lean-machine-interp"
@@ -20,6 +20,7 @@ path = "src/main.rs"
 sandbox = { package = "lean-machine-sandbox", path = "sandbox" }
 map = { package = "lean-machine-map", path = "map" }
 obj = { package = "lean-machine-obj", path = "obj" }
+alloc = { package = "lean-machine-alloc", path = "alloc" }
 
 [features]
 # For compiled programs: see `Rc` in src/val.rs.
