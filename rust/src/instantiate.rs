@@ -157,9 +157,11 @@ pub(crate) fn run<A: Alloc>(m: &mut A, e: B<'_>, vs: B<'_>, rev: bool) -> Res<Va
     })
 }
 
-/// The allocation number of a term, which is what tells it apart.
+/// What tells a term apart from the others alive (`Ctor::key`). The terms met are alive for the
+/// whole operation, so no other takes its place.
 fn id(c: &Ctor<'_>) -> R<u64> {
-    if c.id() == 0 { Err(Stop) } else { Ok(c.id()) }
+    let k = c.key();
+    if k == 0 { Err(Stop) } else { Ok(k) }
 }
 /// Whether `x` is the same term as `y`.
 fn same(x: &Val, y: &Ctor<'_>) -> R<bool> {

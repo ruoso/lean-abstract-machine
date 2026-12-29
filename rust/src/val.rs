@@ -165,6 +165,12 @@ impl Head {
 }
 
 pub use obj::Info;
+
+/// `Ctor::key` of an object of a file, from its allocation number.
+#[inline(always)]
+pub fn file_key(id: u64) -> u64 {
+    if id == 0 { 0 } else { 2 * id + 1 }
+}
 /// An object of a constructor: its fields and scalars are in the same allocation as its header.
 pub type Object = obj::Obj<Val>;
 
@@ -1499,6 +1505,19 @@ impl<'a> Ctor<'a> {
         match self.0 {
             C::R(o) => o.info().id(),
             C::M(r, at, ..) => r.id(at),
+            C::N(_) => 0,
+        }
+    }
+    /// What tells this object apart from every other one alive, or 0: the address of one in
+    /// memory, which is even, and for one of a file its allocation number, made odd. Equal for
+    /// two views of the same object. For the runtime's own comparisons and caches, which only
+    /// ask whether two objects are the same one, and not for addresses that Lean code sees: those
+    /// are the allocation numbers.
+    #[inline(always)]
+    pub fn key(&self) -> u64 {
+        match self.0 {
+            C::R(o) => o.addr() as u64,
+            C::M(r, at, ..) => file_key(r.id(at)),
             C::N(_) => 0,
         }
     }

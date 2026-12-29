@@ -506,7 +506,7 @@ fn write(b: &mut Vec<u8>, base: u64, v: &Val, seen: &mut std::collections::HashM
         V::Mapped(..) => write(b, base, &v.view(), seen),
         _ => {
             let c = v.as_ctor()?;
-            if let Some(w) = seen.get(&c.id()).filter(|_| c.id() != 0) {
+            if let Some(w) = seen.get(&c.key()).filter(|_| c.key() != 0) {
                 return Some(*w);
             }
             let words = (0..c.len()).map(|i| write(b, base, &c.get(i)?.val(), seen)).collect::<Option<Vec<_>>>()?;
@@ -514,7 +514,7 @@ fn write(b: &mut Vec<u8>, base: u64, v: &Val, seen: &mut std::collections::HashM
             (c.tag() <= CTOR && words.len() < 256 && length < 1 << 16).then_some(())?;
             let header = (c.tag() as u64) << 56 | (words.len() as u64) << 48 | (length as u64) << 32;
             let w = object(b, header, &words, c.data());
-            seen.insert(c.id(), w);
+            seen.insert(c.key(), w);
             Some(w)
         }
     }

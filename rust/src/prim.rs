@@ -697,8 +697,8 @@ trait Term<'a>: Copy {
 /// A constructor of `T`s.
 trait Fields<'a, T>: Copy {
     fn tag(&self) -> u32;
-    /// The allocation number, or 0.
-    fn id(&self) -> u64;
+    /// `Ctor::key`: what tells it apart from the other objects alive.
+    fn key(&self) -> u64;
     fn data(&self) -> &'a [u8];
     fn len(&self) -> usize;
     /// Field `i`, which is there.
@@ -743,8 +743,8 @@ impl<'a> Fields<'a, B<'a>> for Ctor<'a> {
         Ctor::tag(self)
     }
     #[inline(always)]
-    fn id(&self) -> u64 {
-        Ctor::id(self)
+    fn key(&self) -> u64 {
+        Ctor::key(self)
     }
     #[inline(always)]
     fn data(&self) -> &'a [u8] {
@@ -839,8 +839,8 @@ impl Fields<'static, F> for FCtor {
         self.tag
     }
     #[inline(always)]
-    fn id(&self) -> u64 {
-        self.id
+    fn key(&self) -> u64 {
+        crate::val::file_key(self.id)
     }
     #[inline(always)]
     fn data(&self) -> &'static [u8] {
@@ -887,7 +887,7 @@ fn names_eq_of<'a, T: Term<'a>>(mut a: T, mut b: T) -> Res<bool> {
             (None, None) if a.is_zero() && b.is_zero() => return Ok(true),
             _ => return Err(Trap::notCtor),
         };
-        if c.id() == d.id() && c.id() != 0 {
+        if c.key() == d.key() && c.key() != 0 {
             return Ok(true);
         }
         if c.tag() != d.tag() || c.data() != d.data() {
@@ -964,7 +964,7 @@ fn level_eq<'a, T: Term<'a>>(a: T, b: T) -> Option<bool> {
         _ => {}
     }
     let (c, d) = (a.ctor_view()?, b.ctor_view()?);
-    if c.id() == d.id() && c.id() != 0 {
+    if c.key() == d.key() && c.key() != 0 {
         return Some(true);
     }
     if !same_data(c.data(), d.data())? || c.tag() != d.tag() {
@@ -1064,7 +1064,7 @@ impl ExprEq {
 
     fn expr_of<'a, T: Term<'a>>(&mut self, a: T, b: T) -> Option<bool> {
         let (c, d) = (a.ctor_view()?, b.ctor_view()?);
-        let (i, j, hs, ht) = (c.id(), d.id(), c.data(), d.data());
+        let (i, j, hs, ht) = (c.key(), d.key(), c.data(), d.data());
         if i == j && i != 0 {
             return Some(true);
         }
@@ -1121,7 +1121,7 @@ impl ExprEq {
                     return Some(false);
                 }
                 match (m.ctor_view(), m2.ctor_view()) {
-                    (Some(k), Some(k2)) if k.id() == k2.id() && k.id() != 0 => Some(true),
+                    (Some(k), Some(k2)) if k.key() == k2.key() && k.key() != 0 => Some(true),
                     _ => kvmap_eq(m, m2),
                 }
             }
