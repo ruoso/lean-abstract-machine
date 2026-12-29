@@ -88,6 +88,8 @@ struct Run<'s> {
 }
 
 const BIT_LEVEL_PARAM: u64 = 1 << 43;
+/// Terms less deep than this are not remembered.
+const SHALLOW: u64 = 6;
 const SORT: u32 = 3;
 const CONST: u32 = 4;
 
@@ -207,6 +209,12 @@ impl Run<'_> {
         let d = data(&c)?;
         if self.skip(d, o) {
             return Ok(e.val());
+        }
+        // A small term is made again where it is met again, as in comparing and searching
+        // (`shallow` in LeanMachine/Support.lean): remembering it costs more. Not for `Given`,
+        // which must meet each term once, in the order of `leaves`.
+        if depth(d) < SHALLOW && !matches!(self.leaf, Leaf::Given { .. }) {
+            return self.node(m, e, &c, o);
         }
         let key = (id(&c)?, o);
         if let Some(r) = self.cache.get(&key) {
