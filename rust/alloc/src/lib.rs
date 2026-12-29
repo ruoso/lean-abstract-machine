@@ -2,8 +2,8 @@
 //! is for values.
 //!
 //! Almost every allocation of a program is a small object, freed soon after it is made. These are
-//! kept by size, in steps of 8 bytes up to 512, as in Lean's runtime, in lists of free blocks that each thread has of its
-//! own: making one takes a block from the list, and freeing it puts it back,
+//! kept by size, in steps of 16 bytes up to 512, in lists of free blocks that each thread has of its
+//! own, as in Lean's runtime: making one takes a block from the list, and freeing it puts it back,
 //! with no lock and nothing else to look at. A list that is empty gets a new chunk of memory from
 //! the system, cut into blocks. Larger or more aligned allocations go to the system's allocator.
 //!
@@ -17,11 +17,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr::null_mut;
 
-/// The step between sizes, which is also the alignment of every block. A block whose size is a
-/// multiple of 16 is also aligned to 16: chunks are, and are cut in blocks of one size.
-const STEP: usize = 8;
+/// The step between sizes, which is also the alignment of every block.
+const STEP: usize = 16;
 /// The number of sizes kept.
-const SIZES: usize = 64;
+const SIZES: usize = 32;
 /// The largest size kept.
 pub const LARGEST: usize = STEP * SIZES;
 /// How much memory a list gets from the system at a time.
@@ -38,20 +37,14 @@ thread_local! {
 /// The list for a layout, if it is kept.
 #[inline(always)]
 fn size(l: Layout) -> Option<usize> {
-    let n = l.size().max(1);
-    match l.align() {
-        ..=STEP if n <= LARGEST => Some(n.div_ceil(STEP) - 1),
-        16 if n <= LARGEST => Some(n.div_ceil(16) * 2 - 1),
-        _ => None,
-    }
+    (l.size() <= LARGEST && l.align() <= STEP).then(|| l.size().max(1).div_ceil(STEP) - 1)
 }
 
 /// A layout of the whole block of list `i`.
 #[inline(always)]
 fn block(i: usize) -> Layout {
-    let b = (i + 1) * STEP;
     // SAFETY: the size is a multiple of the alignment, a power of two, and small.
-    unsafe { Layout::from_size_align_unchecked(b, if b % 16 == 0 { 16 } else { STEP }) }
+    unsafe { Layout::from_size_align_unchecked((i + 1) * STEP, STEP) }
 }
 
 /// A new chunk for list `i`, cut into blocks: the first is given out, and the others go to the list,
@@ -62,7 +55,7 @@ fn refill(head: &Cell<*mut u8>, i: usize) -> *mut u8 {
     let b = (i + 1) * STEP;
     let n = CHUNK / b;
     // SAFETY: a nonzero size and a valid alignment.
-    let chunk = unsafe { System.alloc(Layout::from_size_align_unchecked(n * b, 16)) };
+    let chunk = unsafe { System.alloc(Layout::from_size_align_unchecked(n * b, STEP)) };
     if chunk.is_null() {
         return chunk;
     }
@@ -79,8 +72,7 @@ fn refill(head: &Cell<*mut u8>, i: usize) -> *mut u8 {
     chunk
 }
 
-// SAFETY: a block given out is `(i + 1) * STEP` bytes, aligned to `STEP`, and to 16 if its size is
-// a multiple of 16, which is the size of the blocks for alignment 16; and in no list until it
+// SAFETY: a block given out is `(i + 1) * STEP` bytes, aligned to `STEP`, and in no list until it
 // is freed; a layout's size and alignment decide its list, the same when it is freed. When the
 // lists of this thread cannot be reached, as while it ends, the block is made and freed by the
 // system's allocator in the size of the whole block, so that it can go to a list either way.
@@ -148,23 +140,20 @@ mod tests {
             let p = a.alloc(l);
             p.write_bytes(7, 24);
             a.dealloc(p, l);
-            let q = a.alloc(Layout::from_size_align(20, 4).unwrap());
-            assert_eq!(p, q, "the same size, 24 bytes, takes the block freed last");
-            a.dealloc(q, Layout::from_size_align(20, 4).unwrap());
-            let r = a.alloc(Layout::from_size_align(24, 16).unwrap());
-            assert!(r as usize % 16 == 0, "aligned to 16 when asked");
-            a.dealloc(r, Layout::from_size_align(24, 16).unwrap());
+            let q = a.alloc(Layout::from_size_align(32, 16).unwrap());
+            assert_eq!(p, q, "the same size, 32 bytes, takes the block freed last");
+            a.dealloc(q, Layout::from_size_align(32, 16).unwrap());
         }
     }
 
     #[test]
     fn many_of_each_size() {
         let a = Small;
-        for (size, align) in [8, 16].into_iter().flat_map(|al| [1, 16, 17, 24, 100, 512, 513, 4096].map(|s| (s, al))) {
-            let l = Layout::from_size_align(size, align).unwrap();
+        for size in [1, 16, 17, 100, 512, 513, 4096] {
+            let l = Layout::from_size_align(size, 8).unwrap();
             let ps: Vec<*mut u8> = (0..300).map(|_| unsafe { a.alloc(l) }).collect();
             for (k, p) in ps.iter().enumerate() {
-                assert!(!p.is_null() && *p as usize % align == 0);
+                assert!(!p.is_null() && *p as usize % 8 == 0);
                 unsafe { p.write_bytes(k as u8, size) };
             }
             for (k, p) in ps.iter().enumerate() {
