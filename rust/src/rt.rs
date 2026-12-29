@@ -108,7 +108,7 @@ macro_rules! sizes {
                 self.$make(head, fields)
             }
             /// A new constructor.
-            #[inline]
+            #[inline(never)]
             pub fn $ctor(&mut self, tag: u32, scalars: usize, fields: [Val; $n]) -> Val {
                 let head = self.head(tag, scalars);
                 self.$make(head, fields)
@@ -130,7 +130,7 @@ macro_rules! sizes {
                 Val::ctor_array(head, fields)
             }
             /// Like `open_some`. Mostly these are all the fields, and then there is nothing else to free.
-            #[inline]
+            #[inline(never)]
             #[allow(unused_comparisons)]
             pub fn $open(&mut self, v: Val, fields: [usize; $n]) -> [Val; $n] {
                 let v = match v.into_obj() {
