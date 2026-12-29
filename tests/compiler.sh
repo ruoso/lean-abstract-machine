@@ -5,6 +5,8 @@
 # REPEAT times.
 # A full build takes about 25 minutes with 12 jobs, 12 GB of memory, and 4 GB of disk space in rust/target.
 # BUILD_JOBS sets how many crates to build at a time, and JOBS how many files to compile.
+# COMPILER_RUSTFLAGS, if set, replaces the flags of the compiler's build, as for a release with the
+# profile from scripts/pgo.sh.
 set -u
 cd "$(dirname "$0")/.."
 lake build lean-machine-dev lean-machine-host lean-machine-check LeanMachine || exit 1
@@ -34,7 +36,9 @@ sameFiles() { # A B: paths that end in .olean
 lean compile tests/Imports.lean Imports --rust="$dir" 2> "$out/err" || { cat "$out/err"; exit 1; }
 grep -E "crates|written" "$out/err"
 start=$SECONDS
-(cd "$dir" && cargo build --release --offline -q -j "${BUILD_JOBS:-$(nproc)}") || { echo "FAILED: build"; exit 1; }
+flags=()
+[ -n "${COMPILER_RUSTFLAGS:-}" ] && flags=(env RUSTFLAGS="$COMPILER_RUSTFLAGS")
+(cd "$dir" && "${flags[@]}" cargo build --release --offline -q -j "${BUILD_JOBS:-$(nproc)}") || { echo "FAILED: build"; exit 1; }
 echo "built in $((SECONDS - start)) s, $(du -h "$compiled" | cut -f1)"
 
 "$(lake env lean --print-prefix)/bin/lean" -o "$out/Lib.olean" tests/Lib.lean || exit 1

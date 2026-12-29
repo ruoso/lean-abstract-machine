@@ -65,13 +65,26 @@ jobs:
         run: |
           sh scripts/apparmor.sh | sudo tee /etc/apparmor.d/lean-machine
           sudo apparmor_parser -r /etc/apparmor.d/lean-machine
-      - name: tests/compiler.sh, which builds the compiler
-        # As a release: optimized across its crates (thin LTO), which makes it about 5% faster, and
-        # not incremental, which that needs. Built once, it also takes less disk (2 GB, not 15).
+      - name: Where the compiler spends its time, for its build to optimize by
+        # A build with counters, run on two files: see scripts/pgo.sh. It makes the compiler a third
+        # faster. Built with the settings of the next step: they change the names of its functions,
+        # and a profile with other names is not used.
         env:
           CARGO_PROFILE_RELEASE_LTO: thin
           CARGO_PROFILE_RELEASE_INCREMENTAL: "false"
-        run: BUILD_JOBS=4 JOBS=2 bash tests/compiler.sh
+        run: |
+          rustup component add llvm-tools
+          BUILD_JOBS=4 bash scripts/pgo.sh "$RUNNER_TEMP/compiler.profdata"
+      - name: tests/compiler.sh, which builds the compiler
+        # As a release: with that profile, optimized across its crates (thin LTO), which makes it about
+        # 5% faster, and not incremental, which that needs. Built once, it also takes less disk (2 GB,
+        # not 15).
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_INCREMENTAL: "false"
+        run: |
+          COMPILER_RUSTFLAGS="-C relocation-model=static -Cprofile-use=$RUNNER_TEMP/compiler.profdata" \
+            BUILD_JOBS=4 JOBS=2 bash tests/compiler.sh
       - name: Package
         run: echo "archive=$(sh scripts/package.sh dist)" >> "$GITHUB_ENV"
       - name: Test the release from outside the checkout
