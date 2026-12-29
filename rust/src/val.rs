@@ -1100,11 +1100,6 @@ impl<'a> B<'a> {
 
     /// An object's address is eight times its allocation number, and that of a tagged word is
     /// odd. Anything else gets a new number each time, so it is never equal to anything.
-    /// How many references there are to its object, or 0 if it is not one.
-    #[inline(always)]
-    pub fn count(self) -> usize {
-        self.0.count()
-    }
     #[inline(always)]
     pub fn addr(self, ids: &mut u64) -> u64 {
         match self.as_obj() {
