@@ -433,8 +433,6 @@ impl<'p> Machine<'p> {
                 Val::Thunk(self.thunks.len() as u64 - 1)
             }
             (Sys::Addr, 1) => Val::num(Ty::Usize, x.addr(&mut self.ids)),
-            // As the specification answers.
-            (Sys::IsShared, 1) => Val::num(Ty::U8, 1),
             (Sys::ThreadPure, 1) => Val::Cell(self.new_cell(Cell::Done(x))),
             (Sys::ThreadSpawn, 1) => {
                 let i = self.new_cell(Cell::Pending(vec![]));
