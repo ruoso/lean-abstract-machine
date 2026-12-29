@@ -540,9 +540,11 @@ unsafe def instantiateFast (e : @& Expr) (vs : @& Array Expr) : Expr := instanti
 unsafe def instantiateRevFast (e : @& Expr) (vs : @& Array Expr) : Expr := instantiateBy e vs true
 unsafe def instantiateRangeFast (e : @& Expr) (b n : @& Nat) (vs : @& Array Expr) : Expr :=
   if b > n || n > vs.size then panic! "invalid range for Expr.instantiateRange"
+  else if b == 0 && n == vs.size then instantiateBy e vs false
   else instantiateBy e (vs.extract b n) false
 unsafe def instantiateRevRangeFast (e : @& Expr) (b n : @& Nat) (vs : @& Array Expr) : Expr :=
   if b > n || n > vs.size then panic! "invalid range for Expr.instantiateRevRange"
+  else if b == 0 && n == vs.size then instantiateBy e vs true
   else instantiateBy e (vs.extract b n) true
 
 unsafe def abstractRange (e : @& Expr) (n : @& Nat) (xs : @& Array Expr) : Expr :=
