@@ -7,16 +7,15 @@
 //! with no lock and nothing else to look at. A list that is empty gets a new chunk of memory from
 //! the system, cut into blocks. Larger or more aligned allocations go to the system's allocator.
 //!
-//! A block that one thread frees goes to its own list, also if another thread made it. So that free
-//! blocks do not pile up in threads that do not need them, a thread keeps few: when a list grows
-//! long, it goes whole to a list of lists that all threads share, and a thread whose list is empty
-//! takes one from there before it asks the system. Memory is not given back to the system: a
-//! program's small objects come and go, and the room is used again.
+//! A block that one thread frees goes to its own list, also if another thread made it. Memory in
+//! the lists is not given back to the system: a program's small objects come and go, and the room
+//! is used again. The cost is memory: room freed by objects of one size is not used for another.
+//!
+//! Its tests run under Miri with `MIRIFLAGS=-Zmiri-ignore-leaks`, as the chunks stay allocated.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr::null_mut;
-use std::sync::Mutex;
 
 /// The step between sizes, which is also the alignment of every block.
 const STEP: usize = 16;
@@ -30,55 +29,9 @@ const CHUNK: usize = 1 << 16;
 /// The allocator: see the crate's documentation.
 pub struct Small;
 
-/// How many blocks of list `i` a thread has before they go to the shared lists: a chunk's worth.
-#[inline(always)]
-fn batch(i: usize) -> usize {
-    CHUNK / ((i + 1) * STEP)
-}
-
-/// A thread's free blocks of one size, in a list: each free block starts with the address of the
-/// next.
-struct List {
-    head: Cell<*mut u8>,
-    /// How many there are, at most: it decides when the list goes aside, not where it ends.
-    n: Cell<usize>,
-    /// A list that was long enough, kept to use next.
-    spare: Cell<*mut u8>,
-}
-
 thread_local! {
-    static FREE: [List; SIZES] = const {
-        [const { List { head: Cell::new(null_mut()), n: Cell::new(0), spare: Cell::new(null_mut()) } }; SIZES]
-    };
-}
-
-/// For each size, the lists that threads gave up, by address: the first block of each list has the
-/// address of the next list after that of its next block.
-static SHARED: [Mutex<usize>; SIZES] = [const { Mutex::new(0) }; SIZES];
-
-fn shared(i: usize) -> std::sync::MutexGuard<'static, usize> {
-    SHARED[i].lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Give a list to the shared lists of size `i`.
-#[cold]
-#[inline(never)]
-fn give(i: usize, list: *mut u8) {
-    let mut first = shared(i);
-    // SAFETY: the list's first block is free, and has room for two addresses.
-    unsafe { (list as *mut usize).add(1).write(*first) };
-    *first = list as usize;
-}
-
-/// A list from the shared lists of size `i`, or null.
-fn take(i: usize) -> *mut u8 {
-    let mut first = shared(i);
-    let list = *first as *mut u8;
-    if !list.is_null() {
-        // SAFETY: as in `give`.
-        *first = unsafe { (list as *mut usize).add(1).read() };
-    }
-    list
+    /// The first free block of each size; each free block starts with the address of the next.
+    static FREE: [Cell<*mut u8>; SIZES] = const { [const { Cell::new(null_mut()) }; SIZES] };
 }
 
 /// The list for a layout, if it is kept.
@@ -94,22 +47,11 @@ fn block(i: usize) -> Layout {
     unsafe { Layout::from_size_align_unchecked((i + 1) * STEP, STEP) }
 }
 
-/// A block for an empty list `i`: from its spare list, a shared list or a new chunk, of which the
-/// others go to the list.
+/// A new chunk for list `i`, cut into blocks: the first is given out, and the others go to the list,
+/// which is empty.
 #[cold]
 #[inline(never)]
-fn refill(list: &List, i: usize) -> *mut u8 {
-    let mut more = list.spare.replace(null_mut());
-    if more.is_null() {
-        more = take(i);
-    }
-    if !more.is_null() {
-        // SAFETY: a free block starts with the address of the next.
-        list.head.set(unsafe { (more as *mut *mut u8).read() });
-        list.n.set(batch(i) - 1);
-        return more;
-    }
-    let head = &list.head;
+fn refill(head: &Cell<*mut u8>, i: usize) -> *mut u8 {
     let b = (i + 1) * STEP;
     let n = CHUNK / b;
     // SAFETY: a nonzero size and a valid alignment.
@@ -127,7 +69,6 @@ fn refill(list: &List, i: usize) -> *mut u8 {
         }
     }
     head.set(next);
-    list.n.set(n - 1);
     chunk
 }
 
@@ -140,14 +81,13 @@ unsafe impl GlobalAlloc for Small {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let Some(i) = size(l) else { return unsafe { System.alloc(l) } };
         FREE.try_with(|free| {
-            let list = &free[i];
-            let p = list.head.get();
+            let head = &free[i];
+            let p = head.get();
             if p.is_null() {
-                return refill(list, i);
+                return refill(head, i);
             }
             // SAFETY: a free block starts with the address of the next.
-            list.head.set(unsafe { (p as *mut *mut u8).read() });
-            list.n.set(list.n.get().saturating_sub(1));
+            head.set(unsafe { (p as *mut *mut u8).read() });
             p
         })
         .unwrap_or_else(|_| unsafe { System.alloc(block(i)) })
@@ -157,22 +97,10 @@ unsafe impl GlobalAlloc for Small {
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         let Some(i) = size(l) else { return unsafe { System.dealloc(p, l) } };
         let kept = FREE.try_with(|free| {
-            let list = &free[i];
+            let head = &free[i];
             // SAFETY: the block is the caller's to give back, and large enough for a pointer.
-            unsafe { (p as *mut *mut u8).write(list.head.get()) };
-            list.head.set(p);
-            let n = list.n.get() + 1;
-            if n >= batch(i) {
-                // The list is long: it is kept aside, and the one kept before goes to the others.
-                let old = list.spare.replace(p);
-                if !old.is_null() {
-                    give(i, old);
-                }
-                list.head.set(null_mut());
-                list.n.set(0);
-            } else {
-                list.n.set(n);
-            }
+            unsafe { (p as *mut *mut u8).write(head.get()) };
+            head.set(p);
         });
         if kept.is_err() {
             // The block stays allocated: it may be part of a chunk.
