@@ -17,7 +17,8 @@ about the checker and the command. What was changed here:
 - `Inductive/Add.lean` checks first that the types being declared are always applied to the
   parameters, as Lean's kernel does.
 - `Quot.lean` makes the last argument of `Quot.ind` explicit, as Lean's kernel does.
-- `TypeChecker.lean` lost an example in a comment.
+- `TypeChecker.lean` lost an example in a comment. `Methods.withFuel` makes the methods with one
+  less fuel once, the first time that they are needed, instead of at each call.
 
 `leanmachine kernel MODULE...` compares it with Lean's own kernel. Only
 compiling `Init/Prelude.lean`, which declares `Quot`, tests that part.

@@ -922,10 +922,12 @@ def Methods.withFuel : Nat → Methods
       whnf := fun _ => throw .deepRecursion
       inferType := fun _ _ => throw .deepRecursion }
   | n + 1 =>
-    { isDefEqCore := fun t s => isDefEqCore' t s (withFuel n)
-      whnfCore := fun e p => whnfCore' e p (withFuel n)
-      whnf := fun e => whnf' e (withFuel n)
-      inferType := fun e i => inferType' e i (withFuel n) }
+    -- Made once, when first needed, for all the calls with this fuel.
+    let next := Thunk.mk fun _ => withFuel n
+    { isDefEqCore := fun t s => isDefEqCore' t s next.get
+      whnfCore := fun e p => whnfCore' e p next.get
+      whnf := fun e => whnf' e next.get
+      inferType := fun e i => inferType' e i next.get }
 
 /-- Runs `x` with a limit on the recursion depth, taken from `FuelConfig.recDepth`. -/
 def RecM.run (x : RecM α) : M α := do x (Methods.withFuel (← readThe Context).fuel.recDepth)
