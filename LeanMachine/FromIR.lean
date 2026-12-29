@@ -244,6 +244,12 @@ structure Scope where
   fields : Vars := 0
   /-- The join points in scope, most recent first, with the variables each uses. -/
   joins : List (Index × Vars) := []
+  /-- The fields read so far: the object, the field's number, and the variable it is in. -/
+  projs : List (VarId × Nat × VarId) := []
+  /-- The answers of `isShared`, each with the object asked about. -/
+  shared : List (VarId × VarId) := []
+  /-- The join points in scope, as the IR has them. -/
+  irJoins : List (Index × Array Param × FnBody) := []
 
 def Scope.push (s : Scope) (x : VarId) : Scope :=
   { s with level := s.level.insert x.idx s.depth, depth := s.depth + 1 }
@@ -357,16 +363,54 @@ def expr (s : Scope) (live : Vars) (ty : IRType) : Expr → Except Reason Core.E
     | .float, _ | .float32, _ => throw "float literal"
     | _, none => return .lit (.nat n)
   | .lit (.str s) => return .lit (.str s)
-  | .isShared _ => return .lit (.uint .u8 1)
+  | .isShared x => return .sys .isShared #[← s.var live x]
 
 def isCall : Expr → Bool
   | .fap .. | .ap .. => true
   | _ => false
 
+/-- Whether `e` takes a reference of its own to `y`, by the IR's counting. -/
+def consumesIn (src : Source) (y : VarId) : Expr → Bool
+  | .ctor _ ys | .reuse _ _ _ ys | .pap _ ys => ys.any (· == .var y)
+  | .ap f ys => f == y || ys.any (· == .var y)
+  | .fap f ys =>
+    let ps := (src.decl? f).map (·.params) |>.getD #[]
+    (List.range ys.size).any fun k => ys[k]! == .var y && !((ps[k]?.map (·.borrow)).getD false)
+  | _ => false
+
+/-- What the IR does first with `y`, on each path of `b`: whether some path counts another reference
+to it first (`inc`), and whether some path gives up its reference first (it consumes or `dec`s it).
+Jumps are followed into the join points, at most `fuel` deep; where it is not known, it counts as
+`inc`. -/
+partial def fate (src : Source) (y : VarId) (joins : List (Index × Array Param × FnBody)) (fuel : Nat) :
+    FnBody → Bool × Bool
+  | .inc x _ _ _ b => if x == y then (true, false) else fate src y joins fuel b
+  | .dec x _ _ _ b => if x == y then (false, true) else fate src y joins fuel b
+  | .vdecl _ _ e b => if consumesIn src y e then (false, true) else fate src y joins fuel b
+  | .set _ _ v b => if v == .var y then (false, true) else fate src y joins fuel b
+  | .setTag _ _ b | .uset _ _ _ b | .sset _ _ _ _ _ b | .del _ b => fate src y joins fuel b
+  | .jdecl j xs v b => fate src y ((j.idx, xs, v) :: joins) fuel b
+  | .case _ _ _ alts =>
+    alts.foldl (fun (i, c) a => let (i', c') := fate src y joins fuel a.body; (i || i', c || c')) (false, false)
+  | .ret v => (false, v == .var y)
+  | .jmp j ys =>
+    match joins.find? (·.1 == j.idx) with
+    | some (_, ps, v) =>
+      if (List.range ys.size).any fun k => ys[k]! == .var y && !((ps[k]?.map (·.borrow)).getD false) then
+        (false, true)
+      else if fuel = 0 then (true, false)
+      else fate src y joins (fuel - 1) v
+    | none => (true, false)
+  | .unreachable => (false, false)
+
 partial def body (s : Scope) : FnBody → Except Reason Code
   | .vdecl x ty e b => do
     let inner := s.push x
     let inner := if e matches .proj .. then { inner with fields := inner.fields.add x } else inner
+    let inner := match e with
+      | .proj i y => { inner with projs := (y, i, x) :: inner.projs }
+      | .isShared y => { inner with shared := (x, y) :: inner.shared }
+      | _ => inner
     let c ← body inner b
     -- A value that is never used is forgotten at once.
     let c := if c.dead.has x then
@@ -381,10 +425,11 @@ partial def body (s : Scope) : FnBody → Except Reason Code
     return { body := .bind (← expr s live ty e) c.body, live := live ||| used,
              dead := dead ^^^ (dead &&& used), calls := isCall e || c.calls }
   | .jdecl j xs v b => do
+    let ir := v
     let inner := xs.foldl (fun s x => s.push x.x) s
     let v ← body inner v >>= inner.drops
     let live := xs.foldl (fun l x => l.remove x.x) v.live
-    let c ← body { s with joins := (j.idx, live) :: s.joins } b
+    let c ← body { s with joins := (j.idx, live) :: s.joins, irJoins := (j.idx, xs, ir) :: s.irJoins } b
     return { c with body := .join xs.size v.body c.body, calls := v.calls || c.calls }
   | .set x i y b => do
     let c ← body s b
@@ -412,7 +457,24 @@ partial def body (s : Scope) : FnBody → Except Reason Code
     let i ← s.lvl x
     let mut branches := #[]
     let mut dflt := none
-    let codes ← alts.mapM (body s ·.body)
+    -- Where nothing else refers to the object that `isShared` asked about, Lean's code moves to
+    -- their variables the fields it read and does not count again: these are emptied, so that they
+    -- are not shared. The fields that it keeps there, only borrowed, stay.
+    let owner := (s.shared.find? (·.1 == x)).map (·.2)
+    let codes ← alts.mapM fun alt => do
+      match owner, alt with
+      | some o, .ctor c b =>
+        if c.cidx != 0 then body s b else do
+        let moved := s.projs.filter fun (o', _, y) =>
+          o' == o && let (i, c) := fate s.src y s.irJoins 8 b; c && !i
+        let fs := (moved.map (·.2.1)).eraseDups
+        if fs.isEmpty then body s b else do
+        let e := s.depth
+        let c ← body { s with depth := s.depth + 1 } b
+        let lo ← s.lvl o
+        let set := fs.foldl (fun r f => Body.setField lo f ⟨e, false⟩ r) c.body
+        pure { c with body := .bind (.lit .erased) set, live := c.live.add o }
+      | _, _ => body s alt.body
     let live : Vars := codes.foldl (· ||| ·.live) 0
     for alt in alts, c in codes do
       -- A field that only other branches use would be shared during the calls of this one, and
