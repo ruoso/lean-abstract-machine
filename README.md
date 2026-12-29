@@ -46,21 +46,21 @@ The machine has no addresses or reference counts, so where Lean's runtime behave
 
 ## Measurements
 
-The compiler translated to Rust, with one thread, compared with Lean on the same processor (seconds, and peak memory):
+The compiler translated to Rust, as released (optimized by a profile of its runs, and across its crates), with one thread, compared with Lean on the same processor, an 8-core laptop (seconds, and peak memory):
 
 | | Machine | Lean |
 |---|---|---|
-| A small file that imports `Init` | 1.0 s, 0.4 GB | 0.2 s |
-| A file that imports all of `Lean` | 4.0 s, 1.4 GB | 1.0 s |
+| A small file that imports `Init` | 0.4 s, 0.3 GB | 0.16 s, 0.3 GB |
+| A file that imports all of `Lean` | 1.1 s, 1.5 GB | 0.6 s, 1.5 GB |
 
 The sandbox adds about 0.1 s. A typical Mathlib file takes about twice as long as with Lean, and the slowest about 5 times. With several threads, as Lean uses:
 
 | | `--threads=1` | 16 threads | Lean |
 |---|---|---|---|
-| `Init/Prelude.lean` | 8.0 | 5.5 | 2.6 |
-| `Init/Data/Nat/Lemmas.lean` | 10.8 | 4.9 | 2.5 |
-| `Init/Data/Array/Lemmas.lean` | 31 | 11.7 | 4.6 |
-| `Init/Data/BitVec/Lemmas.lean` | 55 | 16.1 | 9.9 |
+| `Init/Prelude.lean` | 5.4 | 3.9 | 2.0 |
+| `Init/Data/Nat/Lemmas.lean` | 9.2 | 3.8 | 1.8 |
+| `Init/Data/Array/Lemmas.lean` | 20.1 | 7.4 | 3.6 |
+| `Init/Data/BitVec/Lemmas.lean` | 47 | 14.7 | 8.8 |
 
 The three implementations, on files with much to do:
 
