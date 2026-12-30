@@ -12,8 +12,7 @@ compiler makes machine code of it, so nothing interprets it any more.
 * The types in Lean's IR say which values are fixed-width numbers. Those are Rust numbers here,
   and only become values of the machine where they have to.
 * A function whose result has a type in Lean with few fields returns them as a Rust struct, which
-  needs no memory. Where it has to be an object after all, one is made, with the allocation number
-  that it would have had. The same goes for a constructor in a variable that is only taken apart.
+  needs no memory. Where it has to be an object after all, a new one is made. The same goes for a constructor in a variable that is only taken apart.
 * Parameters without content, such as types, proofs and the state of the world, are left out.
 * A parameter that the IR marks as borrowed is a reference, so that passing it costs nothing.
 * A join point is the code after a labelled block, and a jump leaves that block.
@@ -540,7 +539,7 @@ def part_ (x i : Nat) : String := s!"v{x}_{i}"
 
 /-- What a binding looks like where it gets its value. -/
 def pattern (x : Nat) : Rep → String
-  | .out n => s!"Out \{ kind: mut k{x}, len: mut l{x}, id: mut i{x}, f: [{list ((Array.range n).map (s!"mut {part_ x ·}"))}] }"
+  | .out n => s!"Out \{ kind: mut k{x}, len: mut l{x}, f: [{list ((Array.range n).map (s!"mut {part_ x ·}"))}] }"
   | _ => s!"mut v{x}"
 
 def dropAll (env : Env) (xs : Array Nat) : Gen Unit := xs.forM fun x =>
@@ -575,13 +574,13 @@ def operands (env : Env) (xs : Array (Var × Mode)) : Gen (Array String × Env �
       | .unit => pure ""
       | .out n =>
         match l.enum, l.rep with
-        | some t, _ => pure s!"Out \{ kind: {t}, len: 0, id: 0, f: [const \{ Val::ERASED }; {n}] }"
+        | some t, _ => pure s!"Out \{ kind: {t}, len: 0, f: [const \{ Val::ERASED }; {n}] }"
         | none, .out k =>
           let moved := last && !later
           let fs := (Array.range n).map fun i =>
             if i ≥ k then "Val::ERASED" else if moved then part_ x.i i else s!"{part_ x.i i}.clone()"
           if moved then (List.range (k - n)).forM fun i => line s!"m.done({part_ x.i (n + i)});"
-          pure s!"Out \{ kind: k{x.i}, len: l{x.i}, id: i{x.i}, f: [{list fs}] }"
+          pure s!"Out \{ kind: k{x.i}, len: l{x.i}, f: [{list fs}] }"
         | none, _ => do
           let t ← fresh
           line s!"let t{t}: Out<{n}> = m.out({if l.owned && last && !later then shown else copy shown l});"
@@ -751,7 +750,7 @@ def expr (env : Env) (e : Core.Expr) (rep : Rep) (lasts : Option Nat → Bool) :
   | .ctor tag xs scalars =>
     if let .out n := rep then
       let (args, env, drops) ← operands env (xs.map (·, .own))
-      line s!"let mut k{k} = {tag}u32; let mut l{k} = {xs.size}u32; let mut i{k} = m.id();"
+      line s!"let mut k{k} = {tag}u32; let mut l{k} = {xs.size}u32;"
       for i in [0:n] do line s!"let mut {part_ k i} = {args[i]?.getD "Val::ERASED"};"
       dropAll env drops
       return env.push { rep }

@@ -255,8 +255,8 @@ impl Outputs {
     }
 }
 
-/// The arguments that a program gets: the text `input`, and what the image has, if anything. Also
-/// the last allocation number in them. `fns` is for `Reader`. Reading files may take several threads.
+/// The arguments that a program gets: the text `input`, and what the image has, if anything.
+/// `fns` is for `Reader`. Reading files may take several threads.
 /// A compiler also gets the names of the files that it can write.
 pub fn arguments(
     image: &image::Image,
@@ -264,12 +264,10 @@ pub fn arguments(
     fns: Option<&image::Index>,
     threads: usize,
     outputs: &[String],
-) -> Result<(Vec<Val>, u64), String> {
-    let mut ids = 0;
-    let files = olean::files(&image.files, &mut ids, threads)?;
+) -> Result<Vec<Val>, String> {
+    let files = olean::files(&image.files, threads)?;
     let mut args = vec![Val::str(input)];
     let mut reader = image::Reader::new(&image.args);
-    reader.ids = ids;
     reader.fns = fns;
     let n = reader.u64()?;
     if !files.is_empty() || n > 0 {
@@ -281,7 +279,7 @@ pub fn arguments(
     if n > 0 {
         args.push(Val::array(outputs.iter().map(|s| Val::str(s.clone())).collect()));
     }
-    Ok((args, ids + image.ids))
+    Ok(args)
 }
 
 /// The text for a program to work on: a file, after a line with the name of its module if given.

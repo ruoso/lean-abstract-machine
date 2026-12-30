@@ -13,9 +13,6 @@ version = "0.1.0"
 [[package]]
 name = "lean-machine-obj"
 version = "0.1.0"
-dependencies = [
- "lean-machine-alloc",
-]
 
 [[package]]
 name = "lean-machine-runtime"

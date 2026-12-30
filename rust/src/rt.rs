@@ -1,7 +1,7 @@
 //! What programs compiled to Rust need while they run. `LeanMachine/ToRust.lean` writes them.
 //!
-//! A compiled program has the same values, operations and allocation numbers as an interpreted
-//! one, if it runs one thread at a time. It doesn't count steps. `threads.rs` has Lean's tasks. A
+//! A compiled program has the same values and operations as an interpreted one. It doesn't count
+//! steps. `threads.rs` has Lean's tasks. A
 //! trap ends the process.
 
 pub use crate::image::Sys;
@@ -104,7 +104,7 @@ macro_rules! sizes {
             /// nothing else refers to it.
             #[inline(never)]
             pub fn $ctors(&mut self, tag: u32, scalars: Scalars, fields: [Val; $n]) -> Val {
-                let head = Head::new(tag, self.id(), scalars);
+                let head = Head::new(tag, scalars);
                 self.$make(head, fields)
             }
             /// A new constructor.
@@ -174,8 +174,6 @@ pub struct Out<const N: usize> {
     pub kind: u32,
     /// How many fields it has. The others are erased.
     pub len: u32,
-    /// Its allocation number, or 0.
-    pub id: u64,
     pub f: [Val; N],
 }
 
@@ -184,12 +182,10 @@ pub const OUT: usize = 3;
 
 /// What one system thread has for itself, and where to find the rest.
 pub struct Rt {
-    /// The last allocation number used.
+    /// The last number used for a value not in memory (`Shared::ids`).
     pub ids: u64,
     /// The last one that this thread may use.
     pub(crate) last: u64,
-    /// Up to which one they are counted.
-    pub(crate) counted: u64,
     pub(crate) shared: &'static Shared,
     /// Which of Lean's threads is running: 0 for the main one.
     pub(crate) current: u64,
@@ -234,10 +230,10 @@ pub fn main_(parts: &'static [&'static Part], start: Entry, functions: &'static 
             }
         }
         let (files, names) = crate::Outputs::open(&outputs).unwrap_or_else(|e| crate::fail(&e));
-        let (mut args, ids) = arguments(&args, image, &index, threads, &names).unwrap_or_else(|e| crate::fail(&e));
+        let mut args = arguments(&args, image, &index, threads, &names).unwrap_or_else(|e| crate::fail(&e));
         crate::lock();
         // It is there until the program ends.
-        let mut shared = Shared::new(threads, ids, fns, files);
+        let mut shared = Shared::new(threads, fns, files);
         shared.functions = (functions, index);
         let mut m = Rt::new(Box::leak(Box::new(shared)));
         m.enter();
@@ -276,10 +272,10 @@ fn arguments(
     fns: &Index,
     threads: usize,
     outputs: &[String],
-) -> Result<(Vec<Val>, u64), String> {
+) -> Result<Vec<Val>, String> {
     let input = crate::input(&names.iter().collect::<Vec<_>>())?.ok_or(USAGE)?;
     match image {
-        None => Ok((vec![Val::str(input)], 0)),
+        None => Ok(vec![Val::str(input)]),
         Some(path) => {
             let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
             crate::arguments(&crate::image::Reader::new(&bytes).image()?, input, Some(fns), threads, outputs)
@@ -315,7 +311,7 @@ pub fn uint(ty: Ty, r: Res<Val>) -> Res<u64> {
 
 impl Rt {
     pub(crate) fn new(shared: &'static Shared) -> Rt {
-        Rt { ids: 0, last: 0, counted: 0, shared, current: 0, empty: Empty::default(), held: Default::default() }
+        Rt { ids: 0, last: 0, shared, current: 0, empty: Empty::default(), held: Default::default() }
     }
     #[cold]
     #[inline(never)]
@@ -335,7 +331,7 @@ impl Rt {
         }
     }
 
-    /// Where to take the next allocation number from.
+    /// Where to take the next number for a value not in memory from (`Val::addr`).
     #[inline(always)]
     fn ids(&mut self) -> &mut u64 {
         if self.ids == self.last {
@@ -344,32 +340,24 @@ impl Rt {
         &mut self.ids
     }
 
-    /// The next allocation number.
-    #[inline(always)]
-    pub fn id(&mut self) -> u64 {
-        let id = self.ids();
-        *id += 1;
-        *id
-    }
     #[inline(always)]
     fn head(&mut self, tag: u32, scalars: usize) -> Head {
-        Head::new(tag, self.id(), Scalars::zeros(scalars))
+        Head::new(tag, Scalars::zeros(scalars))
     }
 
     /// The object that `o` stands for.
     #[inline(always)]
     pub fn close<const N: usize>(&mut self, mut o: Out<N>) -> Val {
-        let v = self.close_(o.kind, o.len, o.id, &mut o.f);
+        let v = self.close_(o.kind, o.len, &mut o.f);
         std::mem::forget(o);
         v
     }
     /// Leaves nothing in `f` that has to be freed.
     #[inline(never)]
-    fn close_(&mut self, kind: u32, len: u32, id: u64, f: &mut [Val]) -> Val {
-        let head = Head::new(kind, id, Scalars::NONE);
+    fn close_(&mut self, kind: u32, len: u32, f: &mut [Val]) -> Val {
+        let head = Head::new(kind, Scalars::NONE);
         match (len, f) {
-            (0, _) if id == 0 => Val::Enum(kind as u64),
-            (0, _) => self.make0(head, []),
+            (0, _) => Val::Enum(kind as u64),
             (1, [a, ..]) => self.make1(head, [take(a)]),
             (2, [a, b, ..]) => self.make2(head, [take(a), take(b)]),
             (3, [a, b, c, ..]) => self.make3(head, [take(a), take(b), take(c)]),
@@ -381,13 +369,13 @@ impl Rt {
     #[inline(always)]
     pub fn out<const N: usize>(&mut self, v: Val) -> Out<N> {
         let mut f = [const { Val::ERASED }; N];
-        let (kind, len, id) = self.out_(v, &mut f);
-        Out { kind, len, id, f }
+        let (kind, len) = self.out_(v, &mut f);
+        Out { kind, len, f }
     }
     #[inline(never)]
-    fn out_(&mut self, v: Val, f: &mut [Val]) -> (u32, u32, u64) {
+    fn out_(&mut self, v: Val, f: &mut [Val]) -> (u32, u32) {
         if let Some(n) = v.as_enum() {
-            return (n as u32, 0, 0);
+            return (n as u32, 0);
         }
         let v = match v.into_obj() {
             Ok(o) if (1..=OUT).contains(&o.len()) && o.scalars().is_empty() => o,
@@ -396,7 +384,7 @@ impl Rt {
         };
         match v {
             mut o => {
-                let r = (o.tag(), o.len() as u32, o.id());
+                let r = (o.tag(), o.len() as u32);
                 match o.get_mut() {
                     Some((_, fs, _)) => {
                         f.iter_mut().zip(fs.iter_mut()).for_each(|(to, x)| *to = take(x));
@@ -413,16 +401,16 @@ impl Rt {
         }
     }
     #[inline(never)]
-    fn out_many(&mut self, v: Val, f: &mut [Val]) -> (u32, u32, u64) {
+    fn out_many(&mut self, v: Val, f: &mut [Val]) -> (u32, u32) {
         let kind = v.branch();
         let kind = self.ok(kind).min(u32::MAX as u64) as u32;
         let r = match v.as_ctor() {
             Some(c) => {
                 f.iter_mut().enumerate().for_each(|(i, to)| *to = c.get(i).map_or(Val::ERASED, B::val));
                 // With scalars it can't be closed again.
-                (kind, if c.data().is_empty() { c.len() as u32 } else { u32::MAX }, c.id())
+                (kind, if c.data().is_empty() { c.len() as u32 } else { u32::MAX })
             }
-            None => (kind, u32::MAX, 0),
+            None => (kind, u32::MAX),
         };
         self.done(v);
         r
@@ -434,7 +422,7 @@ impl Rt {
         for (i, x) in o.f.into_iter().enumerate() {
             if i < M { f[i] = x } else { self.done(x) }
         }
-        Out { kind: o.kind, len: o.len, id: o.id, f }
+        Out { kind: o.kind, len: o.len, f }
     }
     /// What a closure returns for this.
     #[inline(always)]
@@ -448,7 +436,7 @@ impl Rt {
             // There was nothing.
             std::mem::forget(std::mem::replace(to, x));
         }
-        Val::Held(o.id)
+        Val::Held(0)
     }
 
     /// A constructor with more fields than those below.
@@ -591,9 +579,9 @@ impl Rt {
     pub fn apply(&mut self, f: Val, args: &mut [Val]) -> Val {
         let v = self.call(f, args);
         match v.v() {
-            V::Held(id) => {
+            V::Held(_) => {
                 let (kind, len, mut f) = take(&mut self.held);
-                self.close_(kind, len, id, &mut f)
+                self.close_(kind, len, &mut f)
             }
             _ => v,
         }
@@ -602,14 +590,14 @@ impl Rt {
     #[inline(always)]
     pub fn apply_out<const N: usize>(&mut self, f: Val, args: &mut [Val]) -> Out<N> {
         let mut f_ = [const { Val::ERASED }; N];
-        let (kind, len, id) = self.apply_out_(f, args, &mut f_);
-        Out { kind, len, id, f: f_ }
+        let (kind, len) = self.apply_out_(f, args, &mut f_);
+        Out { kind, len, f: f_ }
     }
     #[inline(never)]
-    fn apply_out_(&mut self, f: Val, args: &mut [Val], out: &mut [Val]) -> (u32, u32, u64) {
+    fn apply_out_(&mut self, f: Val, args: &mut [Val], out: &mut [Val]) -> (u32, u32) {
         let v = self.call(f, args);
         match v.v() {
-            V::Held(id) => {
+            V::Held(_) => {
                 for (i, x) in self.held.2.iter_mut().enumerate() {
                     let x = take(x);
                     match out.get_mut(i) {
@@ -617,7 +605,7 @@ impl Rt {
                         None => x.done(),
                     }
                 }
-                (self.held.0, self.held.1, id)
+                (self.held.0, self.held.1)
             }
             _ => self.out_(v, out),
         }
@@ -796,7 +784,7 @@ impl Rt {
             (Sys::FindFunction, 2) => {
                 let (table, index) = &self.shared.functions;
                 // A function that the program does not have is the one that traps.
-                crate::functions::found(table, &x, &y, |f| index.get(&(f as u32)).copied().unwrap_or(0), self.ids())?
+                crate::functions::found(table, &x, &y, |f| index.get(&(f as u32)).copied().unwrap_or(0))?
             }
             (Sys::WriteFile, 3) => {
                 lock(&self.shared.files).write(&x, &y, &z)?;
@@ -811,7 +799,7 @@ impl Rt {
                 self.shared.initialized.store(true, Relaxed);
                 Val::UNIT
             }
-            (Sys::MkCtor, 3) => Val::make(&x, &y, &z, self.ids())?,
+            (Sys::MkCtor, 3) => Val::make(&x, &y, &z)?,
             (Sys::Instantiate, 3) => {
                 let r = crate::instantiate::run(self, x.b(), y.b(), z.branch()? != 0)?;
                 self.done(x);
@@ -850,7 +838,7 @@ impl Rt {
 impl crate::instantiate::Alloc for Rt {
     #[inline]
     fn make<const N: usize>(&mut self, tag: u32, scalars: &[u8], fields: [Val; N]) -> Val {
-        let head = Head::new(tag, self.id(), Scalars::of(scalars));
+        let head = Head::new(tag, Scalars::of(scalars));
         Val::ctor_array(head, fields)
     }
     #[inline]

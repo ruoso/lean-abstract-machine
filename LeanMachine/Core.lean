@@ -428,9 +428,15 @@ def dispatch (ids : Nat) (h : Heap) : Act :=
           .local { control := .ret v, stack, ids, heap := { h with ready, later := [] } }
         | [] => .trap .deadlock
 
-/-- An object's address is eight times its allocation number. A value that Lean
-represents as a tagged word gets an odd number. Anything else gets a new number
-each time, so it is never found equal to anything. -/
+/-- What `ptrAddrUnsafe` gives. Here an object's address is eight times its allocation number,
+a value that Lean represents as a tagged word gets an odd number, and anything else gets a new
+number each time, so it is never found equal to anything. This is one choice of many: as with
+Lean, where it is the address in memory, the address of an object only has to stay the same
+while the object lives and differ from that of every other object alive, and a tagged word's
+is odd. The Rust implementations give the address in memory, so their runs can differ from this
+one, and from each other, wherever a program depends on the addresses, as in Lean. Lean's own
+code only uses them to find work already done, which changes how many steps a run takes, but
+not its results. -/
 def addrOf (v : Val) (ids : Nat) : Val × Nat :=
   let fresh := (Val.uint .usize (8 * .ofNat (ids + 1)), ids + 1)
   match v with

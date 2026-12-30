@@ -63,10 +63,8 @@ pub struct Machine<'p> {
     base: usize,
     pub pc: usize,
     pub steps: u64,
-    /// The last allocation number used.
+    /// The last number used for a value not in memory (`Val::addr`).
     pub ids: u64,
-    /// The last one in the input, which is plain data.
-    input_ids: u64,
     refs: Vec<Val>,
     cache: crate::cache::Table,
     thunks: Vec<Thunk>,
@@ -136,15 +134,14 @@ fn slide(stack: &mut Vec<Val>, to: usize, n: usize) {
 }
 
 impl<'p> Machine<'p> {
-    pub fn new(prog: &'p Program, ids: u64) -> Machine<'p> {
+    pub fn new(prog: &'p Program) -> Machine<'p> {
         Machine {
             prog,
             thread: Thread::default(),
             base: 0,
             pc: 0,
             steps: 0,
-            ids,
-            input_ids: ids,
+            ids: 0,
             refs: vec![],
             cache: Default::default(),
             thunks: vec![],
@@ -386,9 +383,7 @@ impl<'p> Machine<'p> {
                 V::Clo(c) if !c.args.is_empty() && seen.insert(v.bits() as usize) => todo.extend(c.args.iter()),
                 V::Array(xs) if !xs.is_empty() && seen.insert(v.bits() as usize) => todo.extend(xs.iter()),
                 V::C(o) => {
-                    let id = o.id();
-                    let input = id != 0 && id <= self.input_ids;
-                    if !input && !o.is_empty() && seen.insert(o.addr()) {
+                    if !o.is_empty() && seen.insert(o.addr()) {
                         match o.fields() {
                             [c] if o.tag() == PROMISE && let V::Cell(i) = c.v() => { found.insert(i); }
                             _ if o.tag() == PROMISE => {}
@@ -461,17 +456,15 @@ impl<'p> Machine<'p> {
             },
             (Sys::NewCell, 0) => {
                 let i = self.new_cell(Cell::Pending(vec![]));
-                self.ids += 1;
-                Val::ctor(Head::new(PROMISE, self.ids, Scalars::NONE), 1, |_| Val::Cell(i))
+                Val::ctor(Head::new(PROMISE, Scalars::NONE), 1, |_| Val::Cell(i))
             }
             (Sys::ResolveCell, 2) => {
                 let i = match y.v() {
                     V::C(o) if o.tag() == PROMISE && o.len() == 1 => cell(&o.fields()[0])?,
                     _ => return Err(Trap::notPromise.into()),
                 };
-                self.ids += 1;
                 let mut x = x;
-                self.finish(i, Val::ctor(Head::new(1, self.ids, Scalars::NONE), 1, |_| take(&mut x)))?;
+                self.finish(i, Val::ctor(Head::new(1, Scalars::NONE), 1, |_| take(&mut x)))?;
                 Val::UNIT
             }
             (Sys::Output, 1) => {
@@ -479,7 +472,7 @@ impl<'p> Machine<'p> {
                 Val::UNIT
             }
             (Sys::AskFile, 1) => Val::Bytes(crate::ask_file(x.as_str()?)),
-            (Sys::FindFunction, 2) => crate::functions::found(&self.prog.functions, &x, &y, |f| f as u32, &mut self.ids)?,
+            (Sys::FindFunction, 2) => crate::functions::found(&self.prog.functions, &x, &y, |f| f as u32)?,
             (Sys::WriteFile, 3) => {
                 self.files.write(&x, &y, &z)?;
                 Val::UNIT
@@ -493,19 +486,19 @@ impl<'p> Machine<'p> {
                 self.initialized = true;
                 Val::UNIT
             }
-            (Sys::MkCtor, 3) => Val::make(&x, &y, &z, &mut self.ids)?,
-            (Sys::Instantiate, 3) => crate::instantiate::run(&mut crate::instantiate::Ids(&mut self.ids), x.b(), y.b(), z.branch()? != 0)?,
+            (Sys::MkCtor, 3) => Val::make(&x, &y, &z)?,
+            (Sys::Instantiate, 3) => crate::instantiate::run(&mut crate::instantiate::Plain, x.b(), y.b(), z.branch()? != 0)?,
             (Sys::CacheFind, 2) => match self.cache.find(x.uint(crate::val::Ty::U64)?, y.b())? {
-                Some(v) => crate::instantiate::Alloc::make(&mut crate::instantiate::Ids(&mut self.ids), 1, &[], [v]),
+                Some(v) => crate::instantiate::Alloc::make(&mut crate::instantiate::Plain, 1, &[], [v]),
                 None => Val::Enum(0),
             },
             (Sys::CacheAdd, 3) => {
                 self.cache.add(x.uint(crate::val::Ty::U64)?, y, z)?;
                 Val::UNIT
             }
-            (Sys::Leaves, 1) => crate::instantiate::leaves(&mut crate::instantiate::Ids(&mut self.ids), x.b())?,
+            (Sys::Leaves, 1) => crate::instantiate::leaves(&mut crate::instantiate::Plain, x.b())?,
             (Sys::ReplaceLeaves, 2) => {
-                crate::instantiate::replace_leaves(&mut crate::instantiate::Ids(&mut self.ids), x.b(), y.b())?
+                crate::instantiate::replace_leaves(&mut crate::instantiate::Plain, x.b(), y.b())?
             }
             _ => return Err(Trap::primArity.into()),
         })
@@ -565,9 +558,8 @@ impl<'p> Machine<'p> {
                 Instr::Enum(tag) => push!(Val::Enum(tag as u64)),
                 Instr::Erased => push!(Val::ERASED),
                 Instr::Ctor { tag, n, scalars, args } => {
-                    self.ids += 1;
                     let uses = &prog.uses[args as usize..args as usize + n as usize];
-                    let head = Head::new(tag as u32, self.ids, Scalars::zeros(scalars as usize));
+                    let head = Head::new(tag as u32, Scalars::zeros(scalars as usize));
                     let v = Val::ctor(head, n as usize, |i| get!(uses[i]));
                     push!(v)
                 }

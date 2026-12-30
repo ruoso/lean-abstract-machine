@@ -87,17 +87,14 @@ pub fn find(table: &[u8], set: &[u8], v: &Val) -> Option<(u64, u64)> {
 }
 
 /// The result of `findFunction`: `some` of the name, its number of arguments and a closure of the
-/// function, which `place` gives as the program numbers it, or `none`. The two objects take the
-/// next allocation numbers, the outer one last.
-pub fn found(table: &[u8], set: &Val, v: &Val, place: impl Fn(u64) -> u32, ids: &mut u64) -> Res<Val> {
+/// function, which `place` gives as the program numbers it, or `none`.
+pub fn found(table: &[u8], set: &Val, v: &Val, place: impl Fn(u64) -> u32) -> Res<Val> {
     let Some((arity, f)) = find(table, set.as_bytes()?, v) else { return Ok(Val::Enum(0)) };
     let clo = Val::Clo(Clo { f: place(f), args: Default::default() });
     let mut fields = [v.clone(), Val::Nat(arity), clo].into_iter();
-    *ids += 1;
-    let one = Val::ctor(Head::new(0, *ids, Scalars::NONE), 3, |_| fields.next().unwrap_or_default());
-    *ids += 1;
+    let one = Val::ctor(Head::new(0, Scalars::NONE), 3, |_| fields.next().unwrap_or_default());
     let mut one = Some(one);
-    Ok(Val::ctor(Head::new(1, *ids, Scalars::NONE), 1, |_| one.take().unwrap_or_default()))
+    Ok(Val::ctor(Head::new(1, Scalars::NONE), 1, |_| one.take().unwrap_or_default()))
 }
 
 #[cfg(test)]
@@ -118,7 +115,7 @@ mod tests {
                 C::N(n) => (2, Val::Nat(*n)),
             };
             let mut fs = [p, x].into_iter();
-            Val::ctor(Head::new(tag, 0, Scalars::of(&hash.to_le_bytes())), 2, |_| fs.next().unwrap_or_default())
+            Val::ctor(Head::new(tag, Scalars::of(&hash.to_le_bytes())), 2, |_| fs.next().unwrap_or_default())
         })
     }
 
@@ -199,16 +196,14 @@ mod tests {
     #[test]
     fn the_result_is_some_of_the_entry() {
         let t = table(&mut [(&[S("f")], 5, 0, 1, 10)]);
-        let mut ids = 40;
-        let v = found(&t, &Val::Bytes(vec![1]), &name(&[S("f")], 5), |f| f as u32 + 1, &mut ids).unwrap();
-        assert_eq!(ids, 42);
+        let v = found(&t, &Val::Bytes(vec![1]), &name(&[S("f")], 5), |f| f as u32 + 1).unwrap();
         let c = v.as_ctor().unwrap();
-        assert_eq!((c.tag(), c.id(), c.len()), (1, 42, 1));
+        assert_eq!((c.tag(), c.len()), (1, 1));
         let b = c.field(0).as_ctor().unwrap();
-        assert_eq!((b.tag(), b.id(), b.len()), (0, 41, 3));
+        assert_eq!((b.tag(), b.len()), (0, 3));
         assert!(b.field(1).as_nat() == Some(1));
         assert!(matches!(b.field(2).v(), V::Clo(c) if c.f == 11));
-        let none = found(&t, &Val::Bytes(vec![1]), &name(&[S("g")], 5), |f| f as u32, &mut ids).unwrap();
-        assert!(matches!(none.v(), V::Enum(0)) && ids == 42);
+        let none = found(&t, &Val::Bytes(vec![1]), &name(&[S("g")], 5), |f| f as u32).unwrap();
+        assert!(matches!(none.v(), V::Enum(0)));
     }
 }

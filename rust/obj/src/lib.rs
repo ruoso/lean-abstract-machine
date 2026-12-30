@@ -2,9 +2,7 @@
 //! files and `lean-machine-sandbox` for the system.
 //!
 //! An object is one allocation: a header of 8 bytes, as in Lean's runtime, with the reference count,
-//! the tag and the number of fields and of bytes of scalars; then the fields; then the scalars. Its
-//! allocation number is in a word that the allocator keeps for it elsewhere (`alloc::number`), as
-//! it is seldom read, so that the objects that are read most take less room in the caches. A value
+//! the tag and the number of fields and of bytes of scalars; then the fields; then the scalars. A value
 //! that refers to it is one pointer, and reading a field is reading at a place that the header
 //! does not change, as in Lean's runtime. With `std::rc::Rc`, objects of different numbers of
 //! fields are of different types, and every use of one goes through a jump table over them.
@@ -13,7 +11,7 @@
 //! and changed only through `&mut` when this is the only reference (`get_mut`), or after copying it
 //! (`make_mut`), as with `Rc`.
 
-use std::alloc::{handle_alloc_error, Layout};
+use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
@@ -22,28 +20,24 @@ type Count = std::cell::Cell<u32>;
 #[cfg(feature = "atomic")]
 type Count = std::sync::atomic::AtomicU32;
 
-/// The allocation number, and the tag in the lowest 16 bits.
+/// What an object is besides its fields and scalars: its tag.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
-pub struct Info(u64);
+pub struct Info(u32);
 
 impl Info {
     #[inline(always)]
-    pub fn new(tag: u32, id: u64) -> Info {
-        debug_assert!(tag <= MAX_TAG as u32 && id < 1 << 48);
-        Info(id << 16 | tag as u64)
+    pub fn new(tag: u32) -> Info {
+        debug_assert!(tag <= MAX_TAG as u32);
+        Info(tag)
     }
     #[inline(always)]
     pub fn tag(self) -> u32 {
-        self.0 as u16 as u32
-    }
-    #[inline(always)]
-    pub fn id(self) -> u64 {
-        self.0 >> 16
+        self.0
     }
     #[inline(always)]
     pub fn set_tag(&mut self, tag: u32) {
-        *self = Info::new(tag, self.id())
+        *self = Info::new(tag)
     }
 }
 
@@ -56,26 +50,23 @@ fn tag_of(info: Info) -> u8 {
     }
 }
 
-/// The tag and the allocation number of an object, to change: see `Obj::get_mut`.
+/// The tag of an object, to change: see `Obj::get_mut`.
 pub struct InfoMut<'a> {
     tag: &'a mut u8,
-    id: &'a mut u64,
 }
 
 impl InfoMut<'_> {
     #[inline(always)]
     pub fn get(&self) -> Info {
-        Info::new(*self.tag as u32, *self.id)
+        Info::new(*self.tag as u32)
     }
     #[inline(always)]
     pub fn set(&mut self, info: Info) {
         *self.tag = tag_of(info);
-        *self.id = info.id();
     }
     #[inline(always)]
     pub fn set_tag(&mut self, tag: u32) {
-        let id = *self.id;
-        self.set(Info::new(tag, id))
+        self.set(Info::new(tag))
     }
 }
 
@@ -160,23 +151,9 @@ impl<'a, F> ObjRef<'a, F> {
     pub fn tag(self) -> u32 {
         self.header().tag as u32
     }
-    /// The allocation number.
-    #[inline(always)]
-    pub fn id(self) -> u64 {
-        // SAFETY: the object came from `alloc::object` in the size of its layout, and lives for
-        // `'a`; its number was written when it was made.
-        unsafe { alloc::number(self.ptr.as_ptr() as *mut u8, self.size()).read() }
-    }
-    /// The tag and the allocation number.
     #[inline(always)]
     pub fn info(self) -> Info {
-        Info::new(self.tag(), self.id())
-    }
-    /// The size of its allocation.
-    #[inline(always)]
-    fn size(self) -> usize {
-        let h = self.header();
-        layout::<F>(h.fields as usize, h.scalars as usize).0.size()
+        Info::new(self.tag())
     }
     #[inline(always)]
     pub fn len(self) -> usize {
@@ -225,10 +202,10 @@ impl<F> Obj<F> {
         let (n, m) = (u8::try_from(fields).unwrap_or_else(|_| too_large()), u16::try_from(scalars).unwrap_or_else(|_| too_large()));
         let (l, at_fields, at_scalars) = layout::<F>(fields, scalars);
         // SAFETY: the layout is not empty, as it has the header. Every part is written before the
-        // object is given out: the header, its number, each field, and the scalars. If `f` panics,
-        // the allocation and the fields written so far are leaked, which is safe.
+        // object is given out: the header, each field, and the scalars. If `f` panics, the
+        // allocation and the fields written so far are leaked, which is safe.
         unsafe {
-            let p = Self::alloc(l, info);
+            let p = Self::alloc(l);
             let h = p as *mut Header;
             h.write(Header { count: Count::new(1), tag: tag_of(info), fields: n, scalars: m });
             let fs = p.add(at_fields) as *mut F;
@@ -247,7 +224,7 @@ impl<F> Obj<F> {
         // SAFETY: as in `new`. The fields are in order after the header, so they are an array of
         // `N`, which is aligned as `F` is; the scalars are `scalars.len()` bytes at `at_scalars`.
         unsafe {
-            let p = Self::alloc(l, info);
+            let p = Self::alloc(l);
             let h = p as *mut Header;
             h.write(Header { count: Count::new(1), tag: tag_of(info), fields: n, scalars: m });
             (p.add(at_fields) as *mut [F; N]).write(fields);
@@ -255,19 +232,18 @@ impl<F> Obj<F> {
             Obj { ptr: NonNull::new_unchecked(h), _fields: PhantomData }
         }
     }
-    /// Memory for an object of layout `l`, with its number written.
+    /// Memory for an object of layout `l`.
     ///
     /// # Safety
     ///
     /// The header, fields and scalars are written before the object is used.
     #[inline(always)]
-    unsafe fn alloc(l: Layout, info: Info) -> *mut u8 {
-        let p = alloc::object(l.size());
+    unsafe fn alloc(l: Layout) -> *mut u8 {
+        // SAFETY: the layout is not empty, as it has the header.
+        let p = unsafe { alloc(l) };
         if p.is_null() {
             handle_alloc_error(l)
         }
-        // SAFETY: `p` came from `alloc::object` in this size, and is not freed.
-        unsafe { alloc::number(p, l.size()).write(info.id()) };
         p
     }
     #[inline(always)]
@@ -287,10 +263,6 @@ impl<F> Obj<F> {
     #[inline(always)]
     pub fn tag(&self) -> u32 {
         self.borrow().tag()
-    }
-    #[inline(always)]
-    pub fn id(&self) -> u64 {
-        self.borrow().id()
     }
     #[inline(always)]
     pub fn len(&self) -> usize {
@@ -333,21 +305,19 @@ impl<F> Obj<F> {
             return None;
         }
         let (fs, s, n, m) = self.places();
-        let size = self.borrow().size();
         // SAFETY: nothing else refers to the object, and `&mut self` keeps it so while these live.
-        // The parts do not overlap: the tag, the number (kept apart, `alloc::number`), the fields
-        // and the scalars.
+        // The parts do not overlap: the tag, the fields and the scalars.
         unsafe {
             let p = self.ptr.as_ptr();
-            let info = InfoMut { tag: &mut (*p).tag, id: &mut *alloc::number(p as *mut u8, size) };
+            let info = InfoMut { tag: &mut (*p).tag };
             Some((info, std::slice::from_raw_parts_mut(fs, n), std::slice::from_raw_parts_mut(s, m)))
         }
     }
 }
 
 impl<F: Clone> Obj<F> {
-    /// The same as `get_mut`, but copies the object first if something else refers to it. The copy
-    /// has the same allocation number, as with `Rc::make_mut`.
+    /// The same as `get_mut`, but copies the object first if something else refers to it, as with
+    /// `Rc::make_mut`.
     #[inline]
     pub fn make_mut(&mut self) -> (InfoMut<'_>, &mut [F], &mut [u8]) {
         if self.count() != 1 {
@@ -422,7 +392,7 @@ impl<F> Obj<F> {
         // dropped once, and then the allocation is given back in the size it was made with.
         unsafe {
             std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(fs, n));
-            alloc::free_object(self.ptr.as_ptr() as *mut u8, l.size());
+            dealloc(self.ptr.as_ptr() as *mut u8, l);
         }
     }
 }
@@ -909,29 +879,29 @@ mod tests {
 
     #[test]
     fn fields_and_scalars() {
-        let o = Obj::new(Info::new(3, 77), 3, 5, |i| i * 10);
+        let o = Obj::new(Info::new(3), 3, 5, |i| i * 10);
         assert_eq!(o.fields(), &[0, 10, 20]);
         assert_eq!(o.scalars(), &[0; 5]);
-        assert_eq!((o.info().tag(), o.info().id()), (3, 77));
+        assert_eq!(o.info().tag(), 3);
         assert_eq!(o.len(), 3);
     }
 
     #[test]
     fn from_an_array() {
-        let o = Obj::from_array(Info::new(5, 9), [Rc::new(1), Rc::new(2)], &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let o = Obj::from_array(Info::new(5), [Rc::new(1), Rc::new(2)], &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
         assert_eq!((*o.fields()[0], *o.fields()[1]), (1, 2));
         assert_eq!(o.scalars(), &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        assert_eq!((o.info().tag(), o.info().id(), o.len()), (5, 9, 2));
+        assert_eq!((o.info().tag(), o.len()), (5, 2));
         let f = o.fields()[1].clone();
         drop(o);
         assert_eq!(Rc::strong_count(&f), 1);
-        let e: Obj<u64> = Obj::from_array(Info::new(0, 0), [], &[]);
+        let e: Obj<u64> = Obj::from_array(Info::new(0), [], &[]);
         assert!(e.is_empty() && e.scalars().is_empty());
     }
 
     #[test]
     fn sharing_and_changing() {
-        let mut a = Obj::new(Info::new(1, 5), 2, 3, |i| Rc::new(i));
+        let mut a = Obj::new(Info::new(1), 2, 3, |i| Rc::new(i));
         {
             let (mut info, fs, s) = a.get_mut().unwrap();
             info.set_tag(4);
@@ -947,7 +917,7 @@ mod tests {
         assert_eq!((a.count(), b.count()), (1, 1));
         assert_eq!((*a.fields()[0], *a.fields()[1], a.scalars()), (0, 9, &[0, 0, 7][..]));
         assert_eq!((*b.fields()[0], *b.fields()[1], b.scalars()), (8, 9, &[1, 0, 7][..]));
-        assert_eq!((b.info().tag(), b.info().id()), (4, 5));
+        assert_eq!(b.info().tag(), 4);
         // The field that both have is shared, and freed once.
         assert_eq!(Rc::strong_count(&a.fields()[1]), 2);
         drop(a);
@@ -956,9 +926,9 @@ mod tests {
 
     #[test]
     fn empty_and_large() {
-        let o: Obj<u64> = Obj::new(Info::new(0, 0), 0, 0, |_| 0);
+        let o: Obj<u64> = Obj::new(Info::new(0), 0, 0, |_| 0);
         assert!(o.is_empty() && o.scalars().is_empty());
-        let o = Obj::new(Info::new(0, 1), 255, 100, |i| vec![i]);
+        let o = Obj::new(Info::new(0), 255, 100, |i| vec![i]);
         assert_eq!(o.fields()[254], vec![254]);
         assert_eq!(o.scalars().len(), 100);
     }
@@ -966,7 +936,7 @@ mod tests {
     #[test]
     fn freed_once() {
         let x = Rc::new(());
-        let o = Obj::new(Info::new(0, 0), 4, 0, |_| x.clone());
+        let o = Obj::new(Info::new(0), 4, 0, |_| x.clone());
         let p = o.clone();
         assert_eq!(Rc::strong_count(&x), 5);
         drop(o);
@@ -984,7 +954,7 @@ mod tests {
         let i = W::imm(7, (1 << 57) - 1).unwrap();
         assert!(matches!(i.is(), Is::Imm(7, x) if x == (1 << 57) - 1));
         assert!(W::imm(32, 0).is_none() && W::imm(0, 1 << 57).is_none());
-        let o = W::from_obj(Obj::new(Info::new(2, 9), 2, 1, |i| i as u64 + 40));
+        let o = W::from_obj(Obj::new(Info::new(2), 2, 1, |i| i as u64 + 40));
         let p = o.clone();
         match p.is() {
             Is::Obj(x) => assert_eq!((x.fields(), x.info().tag(), x.count()), (&[40u64, 41][..], 2, 2)),
@@ -1041,7 +1011,7 @@ mod tests {
     #[test]
     fn refs() {
         type W = Word<u64>;
-        let o = W::from_obj(Obj::new(Info::new(4, 1), 2, 3, |i| i as u64 + 5));
+        let o = W::from_obj(Obj::new(Info::new(4), 2, 3, |i| i as u64 + 5));
         let r = o.borrow();
         let fs = match r.is() {
             Is::Obj(x) => x.fields(),

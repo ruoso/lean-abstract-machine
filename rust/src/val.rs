@@ -141,8 +141,8 @@ impl Scalars {
     }
 }
 
-/// What a new constructor has besides its fields: see `Val::ctor`. The object keeps the tag and
-/// the allocation number in its header (`Info`), and the scalars after its fields.
+/// What a new constructor has besides its fields: see `Val::ctor`. The object keeps the tag in its
+/// header (`Info`), and the scalars after its fields.
 #[derive(Clone)]
 pub struct Head {
     pub info: Info,
@@ -151,26 +151,17 @@ pub struct Head {
 
 impl Head {
     #[inline]
-    pub fn new(tag: u32, id: u64, scalars: Scalars) -> Head {
-        Head { info: Info::new(tag, id), scalars }
+    pub fn new(tag: u32, scalars: Scalars) -> Head {
+        Head { info: Info::new(tag), scalars }
     }
     #[inline]
     pub fn tag(&self) -> u32 {
         self.info.tag()
     }
-    #[inline]
-    pub fn id(&self) -> u64 {
-        self.info.id()
-    }
 }
 
 pub use obj::Info;
 
-/// `Ctor::key` of an object of a file, from its allocation number.
-#[inline(always)]
-pub fn file_key(id: u64) -> u64 {
-    if id == 0 { 0 } else { 2 * id + 1 }
-}
 /// An object of a constructor: its fields and scalars are in the same allocation as its header.
 pub type Object = obj::Obj<Val>;
 
@@ -299,7 +290,7 @@ pub enum V<'a> {
     /// The number means nothing.
     Erased(u64),
     Nat(u64),
-    /// A constructor without fields, scalars or allocation number.
+    /// A constructor without fields or scalars.
     Enum(u64),
     /// Fixed-width numbers: see `Val::num` and `Val::as_num`.
     U8(u64),
@@ -311,7 +302,7 @@ pub enum V<'a> {
     Float(u64),
     Float32(u64),
     /// What a closure of a compiled program returns instead of an object that is only needed to say
-    /// what its fields are. They are in `Rt::held`, and this is the allocation number.
+    /// what its fields are. They are in `Rt::held`; the number is not used.
     #[cfg(feature = "threads")]
     Held(u64),
     Ref(RefV<'a>),
@@ -331,7 +322,7 @@ pub enum V<'a> {
     /// An object of a file, where it is: the file and the place of the object in it. It is never a
     /// number. See `olean.rs`.
     Mapped(&'static Region, u32),
-    /// A constructor with fields, scalars or an allocation number.
+    /// A constructor with fields or scalars.
     C(ObjRef<'a>),
 }
 
@@ -618,13 +609,13 @@ impl Val {
         }
         Val::C(o)
     }
-    /// Without an allocation number.
+    /// A constructor, or the enumeration value of its tag if it has no fields.
     pub fn plain(tag: u32, fields: Vec<Val>) -> Val {
         if fields.is_empty() {
             return Val::Enum(tag as u64);
         }
         let mut it = fields.into_iter();
-        Val::ctor(Head::new(tag, 0, Scalars::NONE), it.len(), |_| it.next().unwrap_or_default())
+        Val::ctor(Head::new(tag, Scalars::NONE), it.len(), |_| it.next().unwrap_or_default())
     }
     pub const UNIT: Val = Val(obj::Word::imm_const(imm::ENUM, 0));
     pub const ERASED: Val = Val(obj::Word::imm_const(imm::ERASED, 0));
@@ -770,7 +761,7 @@ impl Val {
 
 
     /// A constructor made from a tag, an array of fields and a number of scalar bytes.
-    pub fn make(tag: &Val, fields: &Val, scalars: &Val, ids: &mut u64) -> Res<Val> {
+    pub fn make(tag: &Val, fields: &Val, scalars: &Val) -> Res<Val> {
         let fs = fields.as_array()?;
         let n = scalars.small_nat()?.filter(|n| *n < 1 << 16).ok_or(Trap::tooLarge)?;
         // As in Lean's runtime: at most 255 fields, and the tags below that of a promise.
@@ -778,8 +769,7 @@ impl Val {
         if fs.len() > 255 {
             return Err(Trap::tooLarge);
         }
-        *ids += 1;
-        let head = Head::new(tag as u32, *ids, Scalars::zeros(n as usize));
+        let head = Head::new(tag as u32, Scalars::zeros(n as usize));
         Ok(Val::ctor(head, fs.len(), |i| fs.get(i).map_or(Val::ERASED, B::val)))
     }
 
@@ -1110,12 +1100,13 @@ impl<'a> B<'a> {
         self.as_array()?.get(i as usize).ok_or(Trap::outOfRange)
     }
 
-    /// An object's address is eight times its allocation number, and that of a tagged word is
-    /// odd. Anything else gets a new number each time, so it is never equal to anything.
+    /// As in Lean's runtime, an object's address is where it is in memory, and that of a tagged
+    /// word is odd. Anything else gets a new number each time, above any address, so it is never
+    /// equal to anything.
     #[inline(always)]
     pub fn addr(self, ids: &mut u64) -> u64 {
         match self.as_obj() {
-            Some(o) if o.id() != 0 => 8 * o.id(),
+            Some(o) => o.addr() as u64,
             _ => self.other_addr(ids),
         }
     }
@@ -1126,12 +1117,14 @@ impl<'a> B<'a> {
             V::Nat(n) | V::U8(n) | V::U16(n) | V::U32(n) | V::U64(n) | V::Usize(n) if n < 1 << 63 => 2 * n + 1,
             V::Erased(_) => 1,
             _ => match self.as_ctor() {
-                Some(c) if c.id() != 0 => 8 * c.id(),
-                // Without an allocation number, but with scalars and no fields.
+                Some(c) if c.key() != 0 => c.key(),
+                // Not in memory, but with scalars and no fields.
                 Some(c) if c.len() == 0 => 2 * c.tag() as u64 + 1,
+                // Any other object in memory.
+                _ if self.0.is_ptr() => self.bits(),
                 _ => {
                     *ids += 1;
-                    8 * *ids
+                    1 << 63 | 8 * *ids
                 }
             },
         }
@@ -1505,25 +1498,13 @@ impl<'a> Ctor<'a> {
             C::M(_, _, t, _) | C::N(t) => t,
         }
     }
-    /// The allocation number, or 0.
-    #[inline(always)]
-    pub fn id(&self) -> u64 {
-        match self.0 {
-            C::R(o) => o.id(),
-            C::M(r, at, ..) => r.id(at),
-            C::N(_) => 0,
-        }
-    }
-    /// What tells this object apart from every other one alive, or 0: the address of one in
-    /// memory, which is even, and for one of a file its allocation number, made odd. Equal for
-    /// two views of the same object. For the runtime's own comparisons and caches, which only
-    /// ask whether two objects are the same one, and not for addresses that Lean code sees: those
-    /// are the allocation numbers.
+    /// Where it is in memory, which tells it apart from every other object alive, or 0 if it is
+    /// not in memory. Equal for two views of the same object. As `ptrAddrUnsafe` gives it.
     #[inline(always)]
     pub fn key(&self) -> u64 {
         match self.0 {
             C::R(o) => o.addr() as u64,
-            C::M(r, at, ..) => file_key(r.id(at)),
+            C::M(r, at, ..) => r.addr(at),
             C::N(_) => 0,
         }
     }

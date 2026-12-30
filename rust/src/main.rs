@@ -57,12 +57,12 @@ fn command(args: &[String]) -> Result<i32, String> {
     eprintln!("{} functions, {} instructions in {} ms", prog.fns.len(), prog.code.len(), t.elapsed().as_millis());
     let t = Instant::now();
     let (files, outputs) = Outputs::open(args)?;
-    let (args, ids) = arguments(&image, input, None, 1, &outputs)?;
+    let args = arguments(&image, input, None, 1, &outputs)?;
     eprintln!("files opened in {} ms", t.elapsed().as_millis());
     lean_machine_runtime::lock();
 
     let t = Instant::now();
-    let mut m = Machine::new(&prog, ids);
+    let mut m = Machine::new(&prog);
     m.files = files;
     let mut stop = m.start(image.start, args).err();
     for n in stops.iter() {
@@ -71,7 +71,7 @@ fn command(args: &[String]) -> Result<i32, String> {
                 Stop::Limit => None,
                 s => Some(s),
             };
-            eprintln!("--- after {} steps, {} allocations", m.steps, m.ids - ids);
+            eprintln!("--- after {} steps", m.steps);
             m.trace(&m.thread, Some(m.pc));
         }
     }
@@ -88,8 +88,7 @@ fn command(args: &[String]) -> Result<i32, String> {
     match stop {
         Stop::Finish(v) => {
             eprintln!("finished after {steps} steps, {ms} ms: {}", m.show(&v, 3));
-            // Those that the program made, not those of its arguments.
-            eprintln!("finished, {} allocations", m.ids - ids);
+            eprintln!("finished");
             // The result of an `IO` action: the first constructor means success.
             Ok(if v.branch() == Ok(0) { 0 } else { 1 })
         }
@@ -113,9 +112,8 @@ fn command(args: &[String]) -> Result<i32, String> {
     }
 }
 
-/// Whether two results are the same, including their allocation numbers if `exact`. Objects of a
-/// file have the allocation numbers of their places in it, and the constructors without fields in it
-/// are natural numbers.
+/// Whether two results are the same. Unless `exact`, a constructor without fields and the natural
+/// number of its tag are the same, as they are when written to a file.
 fn same(a: &Val, b: &Val, exact: bool) -> bool {
     let (a, b) = (&*a.view(), &*b.view());
     let all = |a: &[Val], b: &[Val]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b, exact));
@@ -138,7 +136,7 @@ fn same(a: &Val, b: &Val, exact: bool) -> bool {
         _ => match (a.as_ctor(), b.as_ctor()) {
             (Some(h), Some(k)) => {
                 let fields = |c: Ctor| (0..c.len()).map(|i| c.field(i).val()).collect::<Vec<_>>();
-                h.tag() == k.tag() && (!exact || h.id() == k.id()) && h.data() == k.data() && all(&fields(h), &fields(k))
+                h.tag() == k.tag() && h.data() == k.data() && all(&fields(h), &fields(k))
             }
             _ => false,
         },
@@ -156,7 +154,7 @@ fn later(vs: &[Val]) -> Vec<Val> {
 /// Do the operations give the results that Lean wrote? Also for arguments from a file.
 fn prims(bytes: &[u8]) -> Result<i32, String> {
     let prog = image::Program::default();
-    let m = Machine::new(&prog, 0);
+    let m = Machine::new(&prog);
     let mut r = Reader::new(bytes);
     let (mut n, mut bad) = (0, 0);
     while r.byte()? == 1 {

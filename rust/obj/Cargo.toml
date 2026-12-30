@@ -7,6 +7,3 @@ publish = false
 [features]
 # Reference counts that threads can share: for compiled programs, as `threads` in the runtime.
 atomic = []
-
-[dependencies]
-alloc = { package = "lean-machine-alloc", path = "../alloc" }

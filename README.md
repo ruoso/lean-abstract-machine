@@ -39,7 +39,7 @@ Time, randomness and platform queries return fixed values. Anything else, Lean's
 Lean's compiler produces an intermediate representation (IR) of every function, including the elaborator's own. The machine's programs are made from that IR, for all of Lean plus [`Compile.lean`](LeanMachine/Compile.lean), the program that compiles a file and writes the export. There are three ways to run them:
 
 - **The reference**, in Lean ([`Core.lean`](LeanMachine/Core.lean), [`Run.lean`](LeanMachine/Run.lean)): the definition that the proofs are about. It is slow.
-- **An interpreter in Rust** ([`rust/`](rust/src/main.rs)), which must print the same after the same number of steps. The tests compare the two, on whole compiles and on each primitive operation.
+- **An interpreter in Rust** ([`rust/`](rust/src/main.rs)), which must print the same and end in the same way. Its objects have their addresses in memory for `ptrAddrUnsafe`, as in Lean, so the number of steps can differ a little. The tests compare the two, on whole compiles and on each primitive operation.
 - **The compiler translated to Rust** ([`ToRust.lean`](LeanMachine/ToRust.lean)): 12 million lines in 269 crates, with Lean's types used to keep plain values unboxed. This is what Lake uses.
 
 The machine has no addresses or reference counts, so where Lean's runtime behaves differently by them, as in its caches, the rewritten functions follow what Lean does as closely as can be told from outside. Imported files are mapped into memory, read-only, and their objects are used where they are, without copies, as Lean does: parallel builds share the memory of the files they import. Each object is checked when it is read: a damaged file ends the run without outputs, and so does one that changes during the run.

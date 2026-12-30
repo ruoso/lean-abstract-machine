@@ -120,8 +120,6 @@ pub struct Image {
     pub start: u32,
     /// Where each file is, and what the program calls it.
     pub files: Vec<Vec<(String, String)>>,
-    /// How many allocation numbers `args` uses.
-    pub ids: u64,
     /// The arguments, still encoded.
     pub args: Vec<u8>,
 }
@@ -129,7 +127,7 @@ pub struct Image {
 /// The positions of functions by their numbers.
 pub type Index = HashMap<u32, u32, std::hash::BuildHasherDefault<Spread>>;
 
-/// For numbers that come from hashes already, or allocation numbers, which nobody outside chooses:
+/// For numbers that come from hashes already, or addresses, which nobody outside chooses:
 /// this only has to spread them over all the bits.
 #[derive(Default)]
 pub struct Spread(u64);
@@ -158,10 +156,8 @@ impl std::hash::Hasher for Spread {
 pub struct Reader<'a> {
     pub b: &'a [u8],
     pub p: usize,
-    /// Objects already read, by allocation number.
+    /// Objects already read, by their number in the image.
     pub seen: HashMap<u64, Val>,
-    /// Added to allocation numbers.
-    pub ids: u64,
     /// The position of each function, if the image has them by another number.
     pub fns: Option<&'a Index>,
 }
@@ -170,7 +166,7 @@ pub type Read<T> = Result<T, String>;
 
 impl<'a> Reader<'a> {
     pub fn new(b: &'a [u8]) -> Reader<'a> {
-        Reader { b, p: 0, seen: HashMap::new(), ids: 0, fns: None }
+        Reader { b, p: 0, seen: HashMap::new(), fns: None }
     }
     pub fn byte(&mut self) -> Read<u8> {
         let b = *self.b.get(self.p).ok_or("the image ends too early")?;
@@ -276,8 +272,7 @@ impl<'a> Reader<'a> {
                 if tag as u32 > crate::val::PROMISE || n > 255 {
                     return Err(format!("a constructor with tag {tag} and {n} fields"));
                 }
-                let number = if id == 0 { 0 } else { id + self.ids };
-                let head = Head::new(tag as u32, number, Scalars::of(scalars));
+                let head = Head::new(tag as u32, Scalars::of(scalars));
                 let mut many = many.into_iter();
                 let v = Val::ctor(head, n, |i| if n <= few.len() { std::mem::take(&mut few[i]) } else { many.next().unwrap_or_default() });
                 if id != 0 {
@@ -320,9 +315,10 @@ impl<'a> Reader<'a> {
         p.names = self.all(|r| Ok(Rc::from(r.str()?)))?;
         let start = self.small()?;
         let files = self.all(|r| r.all(|r| Ok((r.str()?.to_string(), r.str()?.to_string()))))?;
-        let ids = self.u64()?;
+        // How many objects the arguments have, which nothing needs any more.
+        self.u64()?;
         p.functions = self.raw()?.to_vec();
-        Ok(Image { program: p, start, files, ids, args: self.b[self.p..].to_vec() })
+        Ok(Image { program: p, start, files, args: self.b[self.p..].to_vec() })
     }
 
     /// Uses of variables below `depth`, in the order in which they are read. If one is used

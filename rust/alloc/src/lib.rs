@@ -11,10 +11,6 @@
 //! the lists is not given back to the system: a program's small objects come and go, and the room
 //! is used again. The cost is memory: room freed by objects of one size is not used for another.
 //!
-//! Chunks are aligned to their size, and each starts with the size of its blocks and a word for each
-//! block, which the machine's objects keep their allocation number in (`object`, `number`), so that
-//! the objects themselves need no room for it. Objects too large for a list have it just before.
-//!
 //! Its tests run under Miri with `MIRIFLAGS=-Zmiri-ignore-leaks`, as the chunks stay allocated.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -28,15 +24,12 @@ const STEP: usize = 16;
 const SIZES: usize = 32;
 /// The largest size kept.
 pub const LARGEST: usize = STEP * SIZES;
-/// How much memory a list gets at a time: a chunk, aligned to its size.
+/// How much memory a list gets at a time: a chunk.
 const CHUNK: usize = 1 << 16;
 /// How much memory is asked of the system at a time, to cut into chunks: aligned to 2 MiB, so that
 /// the system can give it in pages of that size.
 const SLAB: usize = 1 << 25;
 const SLAB_ALIGN: usize = 1 << 21;
-/// The start of a chunk: where its first block is, and `2^32 / size` of its blocks, rounded up, to
-/// find a block's number by multiplying instead of dividing.
-const META: usize = 16;
 
 /// The allocator: see the crate's documentation.
 pub struct Small;
@@ -78,19 +71,6 @@ fn chunk() -> *mut u8 {
     c
 }
 
-/// How many blocks of `b` bytes a chunk has, and where the first is.
-#[inline(always)]
-fn cut(b: usize) -> (usize, usize) {
-    let mut n = (CHUNK - META) / (b + 8);
-    loop {
-        let first = (META + 8 * n).next_multiple_of(16);
-        if first + n * b <= CHUNK {
-            return (n, first);
-        }
-        n -= 1;
-    }
-}
-
 /// A new chunk for list `i`, cut into blocks: the first is given out, and the others go to the list,
 /// which is empty.
 #[cold]
@@ -101,20 +81,18 @@ fn refill(head: &Cell<*mut u8>, i: usize) -> *mut u8 {
     if chunk.is_null() {
         return chunk;
     }
-    let (n, first) = cut(b);
-    // SAFETY: the chunk is `CHUNK` bytes, aligned to `CHUNK`, and nothing else uses it: its start
-    // says what it is cut in, and block `k` is in it, aligned for a pointer, and not given out.
+    let n = CHUNK / b;
+    // SAFETY: the chunk is `CHUNK` bytes, aligned to `CHUNK`, and nothing else uses it: block `k`
+    // is in it, aligned for a pointer, and not given out.
     unsafe {
-        (chunk as *mut usize).write(first);
-        (chunk as *mut u64).add(1).write((1u64 << 32).div_ceil(b as u64));
         let mut next = null_mut();
         for k in (1..n).rev() {
-            let p = chunk.add(first + k * b);
+            let p = chunk.add(k * b);
             (p as *mut *mut u8).write(next);
             next = p;
         }
         head.set(next);
-        chunk.add(first)
+        chunk
     }
 }
 
@@ -194,101 +172,9 @@ unsafe impl GlobalAlloc for Small {
     }
 }
 
-/// The list of an object of `size` bytes, if it is kept in one.
-#[inline(always)]
-fn object_list(size: usize) -> Option<usize> {
-    (size <= LARGEST).then(|| size.max(1).div_ceil(STEP) - 1)
-}
-
-/// The layout of an object of `size` bytes that no list keeps: 16 bytes before it, for its number.
-#[inline(always)]
-fn large(size: usize) -> Layout {
-    Layout::from_size_align(size.checked_add(16).unwrap_or(usize::MAX), 16).unwrap_or_else(|_| std::process::abort())
-}
-
-/// Memory for an object of `size` bytes, aligned to 16, with a word for its number (`number`); or
-/// null. It is given back with `free_object`, of the same size.
-#[inline(always)]
-pub fn object(size: usize) -> *mut u8 {
-    match object_list(size) {
-        // SAFETY: the size is below `LARGEST`, and the alignment is `STEP`, so this is list `i`.
-        Some(_) => unsafe { Small.alloc(Layout::from_size_align_unchecked(size.max(1), STEP)) },
-        None => {
-            // SAFETY: the layout is not empty.
-            let p = unsafe { System.alloc(large(size)) };
-            if p.is_null() { p } else { p.wrapping_add(16) }
-        }
-    }
-}
-
-/// Gives back an object's memory.
-///
-/// # Safety
-///
-/// `p` came from `object(size)`, with the same `size`, and is not used again.
-#[inline(always)]
-pub unsafe fn free_object(p: *mut u8, size: usize) {
-    match object_list(size) {
-        // SAFETY: as `object` made it.
-        Some(_) => unsafe { Small.dealloc(p, Layout::from_size_align_unchecked(size.max(1), STEP)) },
-        None => unsafe { System.dealloc(p.sub(16), large(size)) },
-    }
-}
-
-/// The word that the object at `p`, of `size` bytes, keeps its number in.
-///
-/// # Safety
-///
-/// `p` came from `object(size)`, with the same `size`, and is not freed. The word is the object's:
-/// it is read and written as its other parts are.
-#[inline(always)]
-pub unsafe fn number(p: *mut u8, size: usize) -> *mut u64 {
-    match object_list(size) {
-        Some(_) => {
-            // SAFETY: the block is in a chunk aligned to `CHUNK`, which starts with where the first
-            // block is and the inverse of their size, then a word for each block. A block starts a
-            // multiple of the size after the first, `k * b`, and `k * b * ceil(2^32 / b) / 2^32` is
-            // `k` for `k * b` below 2^16, as the excess is below `k * b / 2^32`.
-            unsafe {
-                let chunk = p.sub(p as usize & (CHUNK - 1));
-                let first = (chunk as *const usize).read();
-                let inv = (chunk as *const u64).add(1).read();
-                let k = ((p as usize - chunk as usize - first) as u64 * inv >> 32) as usize;
-                chunk.add(META + 8 * k) as *mut u64
-            }
-        }
-        // SAFETY: `object` left 16 bytes before it.
-        None => unsafe { p.sub(8) as *mut u64 },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn numbers_of_objects() {
-        let sizes = [8, 16, 24, 40, 100, 512, 513, 2000];
-        let mut objs = vec![];
-        for (k, &size) in sizes.iter().cycle().take(sizes.len() * 50).enumerate() {
-            let p = object(size);
-            assert!(!p.is_null() && p as usize % 16 == 0);
-            unsafe {
-                p.write_bytes(0xAB, size);
-                number(p, size).write(k as u64);
-            }
-            objs.push((p, size, k as u64));
-        }
-        for &(p, size, k) in &objs {
-            unsafe {
-                assert_eq!(number(p, size).read(), k, "a number kept");
-                assert!((0..size).all(|j| *p.add(j) == 0xAB), "an object kept: numbers are elsewhere");
-            }
-        }
-        for (p, size, _) in objs {
-            unsafe { free_object(p, size) };
-        }
-    }
 
     #[test]
     fn blocks_are_used_again() {

@@ -14,7 +14,7 @@ use crate::big;
 use crate::val::*;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 /// What says that a file is the same: where it is, its length and when it was changed.
@@ -41,8 +41,6 @@ pub struct Region {
     /// Whether large numbers are stored as GMP does.
     gmp: bool,
     root: u64,
-    /// An object has this allocation number plus its place, in words.
-    first: AtomicU64,
     /// The files before this one of the same module, to which it can refer.
     deps: Vec<&'static Region>,
     /// Its number in `REGIONS`, by which a value refers to its objects.
@@ -168,7 +166,7 @@ impl Region {
         let b = bytes;
         let (base, stop) = bounds(b)?;
         let (gmp, root) = (b[6] & 1 == 1, word(b, 96)?);
-        Ok(Region { path: path.into(), file, bytes, base, stop, gmp, root, first: AtomicU64::new(0), deps, index: 0 })
+        Ok(Region { path: path.into(), file, bytes, base, stop, gmp, root, deps, index: 0 })
     }
 
     /// Kept until the program ends.
@@ -258,11 +256,12 @@ impl Region {
         (tag <= CTOR).then_some((tag, (h >> 48 & 0xff) as usize))
     }
 
-    /// The allocation number of the object at `at`.
+    /// Where the object at `at` is in memory.
     #[inline]
-    pub fn id(&self, at: u32) -> u64 {
-        self.first.load(Relaxed) + at as u64 / 8
+    pub fn addr(&self, at: u32) -> u64 {
+        self.bytes.as_ptr() as u64 + at as u64
     }
+
 
     /// The value of the word at `off` in the object at `at`, which is a number or refers to an
     /// object before it, in this file or an earlier one. So no value can contain itself. The caller
@@ -357,7 +356,7 @@ impl Region {
         match self.kind(at) {
             Kind::Ctor { tag, n, data } => {
                 let scalars = if data.is_empty() { Scalars::NONE } else { Scalars::of(data) };
-                Val::ctor(Head::new(tag, self.id(at), scalars), n, |i| self.get(at, 8 + 8 * i).val())
+                Val::ctor(Head::new(tag, scalars), n, |i| self.get(at, 8 + 8 * i).val())
             }
             Kind::Array(n) => Val::array((0..n).map(|i| self.get(at, 24 + 8 * i).val()).collect()),
             Kind::Bytes(b) => Val::Bytes(b.to_vec()),
@@ -422,9 +421,9 @@ fn root(r: &'static Region) -> Result<Val, String> {
     })
 }
 
-/// All files, as the array that the program expects. `ids` is the last allocation number in use.
+/// All files, as the array that the program expects.
 /// Each file takes as many as it has words.
-pub fn files(groups: &[Vec<(String, String)>], ids: &mut u64, threads: usize) -> Result<Vec<Val>, String> {
+pub fn files(groups: &[Vec<(String, String)>], threads: usize) -> Result<Vec<Val>, String> {
     #[cfg(feature = "threads")]
     let opened = each(threads.min(8), groups.len(), |i| group(&groups[i]))?;
     #[cfg(not(feature = "threads"))]
@@ -437,8 +436,6 @@ pub fn files(groups: &[Vec<(String, String)>], ids: &mut u64, threads: usize) ->
     for (files, regions) in groups.iter().zip(opened) {
         for ((path, name), r) in files.iter().zip(regions) {
             let size = r.bytes().len();
-            r.first.store(*ids, Relaxed);
-            *ids += size.div_ceil(8) as u64;
             let root = root(r).map_err(|e| format!("{path}: {e}"))?;
             out.push(Val::plain(0, vec![Val::str(name.clone()), Val::Nat(size as u64), root]));
         }
@@ -446,11 +443,9 @@ pub fn files(groups: &[Vec<(String, String)>], ids: &mut u64, threads: usize) ->
     Ok(out)
 }
 
-/// A file with `v` in it, as Lean writes them, if all of it can be. Its objects get allocation numbers
-/// from 2^40 on that no other file has. This is for tests: of this module, and of the operations
-/// with values of files (`lean-machine-interp --prims`).
+/// A file with `v` in it, as Lean writes them, if all of it can be. This is for tests: of this
+/// module, and of the operations with values of files (`lean-machine-interp --prims`).
 pub fn written(v: &Val) -> Option<Val> {
-    static NEXT: AtomicU64 = AtomicU64::new(1 << 40);
     // A word is not an object of a file.
     if v.is_flat() && !matches!(v.v(), V::Mapped(..)) {
         return None;
@@ -466,12 +461,11 @@ pub fn written(v: &Val) -> Option<Val> {
     b[88..96].copy_from_slice(&n.to_le_bytes());
     b[96..104].copy_from_slice(&top.to_le_bytes());
     let r = Region::new("(written)", None, Box::leak(b.into_boxed_slice()), vec![]).ok()?.keep();
-    r.first.store(NEXT.fetch_add(r.bytes().len() as u64 / 8 + 1, Relaxed), Relaxed);
     root(r).ok()
 }
 
-/// Write `v` and what it refers to, and give the word that refers to it. A constructor with an
-/// allocation number is written once: `seen` has where.
+/// Write `v` and what it refers to, and give the word that refers to it. A constructor in memory
+/// is written once: `seen` has where.
 fn write(b: &mut Vec<u8>, base: u64, v: &Val, seen: &mut std::collections::HashMap<u64, u64>) -> Option<u64> {
     let boxed = |n: u64| (n < 1 << 63).then_some(2 * n + 1);
     let object = |b: &mut Vec<u8>, header: u64, words: &[u64], bytes: &[u8]| {
@@ -592,20 +586,19 @@ mod tests {
 
     #[test]
     fn files_that_are_not_there_or_not_compiled() {
-        let mut ids = 0;
         let missing = vec![vec![("/nonexistent/X.olean".to_string(), "lib/X.olean".to_string())]];
-        let e = files(&missing, &mut ids, 1).err().unwrap();
+        let e = files(&missing, 1).err().unwrap();
         assert!(e.starts_with("/nonexistent/X.olean: "), "{e}");
         let path = std::env::temp_dir().join(format!("lean-machine-test-{}.olean", std::process::id()));
         std::fs::write(&path, b"#!/bin/sh\nnot a compiled file, but long enough to have a header at all, which is 104 bytes or more\n").unwrap();
         let p = path.to_string_lossy().into_owned();
-        let e = files(&[vec![(p.clone(), "lib/X.olean".to_string())]], &mut ids, 1).err().unwrap();
+        let e = files(&[vec![(p.clone(), "lib/X.olean".to_string())]], 1).err().unwrap();
         assert!(e.contains("not a compiled Lean file"), "{e}");
         std::fs::remove_file(&path).unwrap();
     }
 
     fn sample() -> Val {
-        let name = Val::ctor(Head::new(1, 0, Scalars::of(&7u64.to_le_bytes())), 2, |i| {
+        let name = Val::ctor(Head::new(1, Scalars::of(&7u64.to_le_bytes())), 2, |i| {
             if i == 0 { Val::Nat(0) } else { Val::str("héllo".into()) }
         });
         let big = Val::big_nat(vec![1, 2, 3]);
@@ -618,7 +611,7 @@ mod tests {
         let v = written(&sample()).unwrap();
         let V::Mapped(r, at) = v.v() else { panic!("not in the file") };
         let c = v.as_ctor().unwrap();
-        assert_eq!((c.tag(), c.len(), c.id()), (3, 4, r.id(at)));
+        assert_eq!((c.tag(), c.len(), c.key()), (3, 4, r.addr(at)));
         let name = c.get(0).unwrap();
         let n = name.as_ctor().unwrap();
         assert_eq!((n.tag(), n.data()), (1, &7u64.to_le_bytes()[..]));

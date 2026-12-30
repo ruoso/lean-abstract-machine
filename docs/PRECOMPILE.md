@@ -101,7 +101,7 @@ plugins and shared libraries for the same reason.
   hash, the translator's version and the runtime's build. What it finds is used from the start of
   the run; what it does not find is interpreted this time and compiled in the background for the
   next build. The output does not change, since the tests already require translated and
-  interpreted code to give the same results, with the same allocations on one thread. Two ways to
+  interpreted code to give the same results. Two ways to
   give a run the compiled code:
   - link a new compiler binary for each set of modules, statically as today: no unsafe code, but a
     link of 300 MB or more each time (without today's fat link-time optimization, or it takes many

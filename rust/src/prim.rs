@@ -790,7 +790,6 @@ impl F {
 #[derive(Clone, Copy)]
 struct FCtor {
     tag: u32,
-    id: u64,
     data: &'static [u8],
     r: &'static Region,
     at: u32,
@@ -803,7 +802,7 @@ impl Term<'static> for F {
     fn ctor_view(self) -> Option<FCtor> {
         match self {
             F::M(r, at) => match r.kind(at) {
-                olean::Kind::Ctor { tag, n, data } => Some(FCtor { tag, id: r.id(at), data, r, at, n }),
+                olean::Kind::Ctor { tag, n, data } => Some(FCtor { tag, data, r, at, n }),
                 _ => None,
             },
             // A word is a number, never a constructor.
@@ -840,7 +839,7 @@ impl Fields<'static, F> for FCtor {
     }
     #[inline(always)]
     fn key(&self) -> u64 {
-        crate::val::file_key(self.id)
+        self.r.addr(self.at)
     }
     #[inline(always)]
     fn data(&self) -> &'static [u8] {

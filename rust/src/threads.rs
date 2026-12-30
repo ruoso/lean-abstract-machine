@@ -114,14 +114,11 @@ pub(crate) struct Shared {
     /// How many threads may run at the same time.
     limit: usize,
     pool: Mutex<Pool>,
-    /// The last allocation number that was used, or given to a thread to use.
+    /// The last of the numbers that values not in memory get for `ptrAddrUnsafe` (`Val::addr`) that
+    /// was used, or given to a thread to use.
     ids: AtomicU64,
     /// The table of functions by name, and the position of each function by its number.
     pub(crate) functions: (&'static [u8], crate::image::Index),
-    /// The allocation numbers that the arguments use, which the program did not allocate.
-    given: u64,
-    /// How many of those given to threads were used.
-    used: AtomicU64,
     cells: AtomicU64,
     /// The machine's table of results.
     pub(crate) cache: crate::cache::Table,
@@ -130,7 +127,7 @@ pub(crate) struct Shared {
 /// The stack of every thread but the first. Only what is used takes memory.
 const STACK: usize = 1 << 30;
 
-/// How many allocation numbers a thread gets at a time.
+/// How many numbers for values not in memory (`Val::addr`) a thread gets at a time.
 const BLOCK: u64 = 1 << 20;
 
 /// A system thread that can go on now. It counts as running already.
@@ -162,7 +159,7 @@ impl Pool {
 }
 
 impl Shared {
-    pub fn new(limit: usize, ids: u64, fns: Vec<(u32, Entry)>, files: crate::Outputs) -> Shared {
+    pub fn new(limit: usize, fns: Vec<(u32, Entry)>, files: crate::Outputs) -> Shared {
         Shared {
             fns,
             initialized: AtomicBool::new(false),
@@ -170,10 +167,8 @@ impl Shared {
             files: Mutex::new(files),
             limit,
             pool: Mutex::new(Pool { running: 1, ..Pool::default() }),
-            ids: AtomicU64::new(ids),
+            ids: AtomicU64::new(0),
             functions: (&[], Default::default()),
-            given: ids,
-            used: AtomicU64::new(ids),
             cells: AtomicU64::new(0),
             cache: Default::default(),
         }
@@ -267,8 +262,7 @@ impl Shared {
     /// The end of the program, with its result.
     fn exit(&self, v: Val) -> ! {
         let _ = lock(&self.out).flush();
-        let n = if self.limit == 1 { &self.ids } else { &self.used };
-        eprintln!("finished, {} allocations", n.load(Relaxed) - self.given);
+        eprintln!("finished");
         let success = v.branch() == Ok(0);
         if let Err(e) = lock(&self.files).finish(success) {
             eprintln!("{e}");
@@ -289,9 +283,6 @@ impl Rt {
     fn leave(&mut self) {
         if self.shared.limit == 1 {
             self.shared.ids.store(self.ids, Relaxed);
-        } else {
-            self.shared.used.fetch_add(self.ids - self.counted, Relaxed);
-            self.counted = self.ids;
         }
     }
     /// Before this thread runs. If there is only one at a time, they all continue the same
@@ -305,9 +296,7 @@ impl Rt {
     #[cold]
     #[inline(never)]
     pub(crate) fn more_ids(&mut self) {
-        self.shared.used.fetch_add(self.ids - self.counted, Relaxed);
         self.ids = self.shared.ids.fetch_add(BLOCK, Relaxed);
-        self.counted = self.ids;
         self.last = self.ids + BLOCK;
         if self.last >= 1 << 48 {
             self.stop(Trap::tooLarge)

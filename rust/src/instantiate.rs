@@ -1,31 +1,30 @@
 //! The machine's operation `instantiate`: Lean's `Expr.instantiate` and its variants, done by the
 //! runtime as Lean's own runtime does in C++, instead of by `LeanMachine.Support.instantiateCore`.
-//! The traversal, the cache, the results and the allocation numbers they get are those of
-//! `instantiateCore`, as `Core.instantiate` in `LeanMachine/Core.lean` says: terms are the same
-//! object when they have the same allocation number, as `ptrAddrUnsafe` tells them apart. Where
-//! it would need anything else (a large number, too many bound variables, a term without an
-//! allocation number) it gives up, and the program goes on with `instantiateCore`.
+//! The traversal, the cache and the results are those of `instantiateCore`, as `Core.instantiate`
+//! in `LeanMachine/Core.lean` says: terms are the same object when they have the same address, as
+//! `ptrAddrUnsafe` tells them apart. Where it would need anything else (a large number, too many
+//! bound variables, a term not in memory) it gives up, and the program goes on with
+//! `instantiateCore`.
 
 use crate::prim::{mix_hash, mix_hash32};
 use crate::val::*;
 use crate::image::{SpreadMap as HashMap, SpreadSet};
 
-/// How the operation makes objects: each with the next allocation number.
+/// How the operation makes objects.
 pub(crate) trait Alloc {
     fn make<const N: usize>(&mut self, tag: u32, scalars: &[u8], fields: [Val; N]) -> Val;
     fn forget(&mut self, v: Val);
 }
 
-/// The interpreter's: its allocation numbers.
+/// The interpreter's.
 #[cfg(not(feature = "threads"))]
-pub(crate) struct Ids<'a>(pub &'a mut u64);
+pub(crate) struct Plain;
 
 #[cfg(not(feature = "threads"))]
-impl Alloc for Ids<'_> {
+impl Alloc for Plain {
     fn make<const N: usize>(&mut self, tag: u32, scalars: &[u8], fields: [Val; N]) -> Val {
-        *self.0 += 1;
         let mut it = fields.into_iter();
-        Val::ctor(Head::new(tag, *self.0, Scalars::of(scalars)), N, |_| it.next().unwrap_or_default())
+        Val::ctor(Head::new(tag, Scalars::of(scalars)), N, |_| it.next().unwrap_or_default())
     }
     fn forget(&mut self, v: Val) {
         drop(v)
@@ -81,7 +80,7 @@ enum Leaf<'s> {
 
 struct Run<'s> {
     leaf: Leaf<'s>,
-    /// By the allocation number of a term and the number of binders crossed.
+    /// By the address of a term and the number of binders crossed.
     cache: HashMap<(u64, u64), Val>,
     /// The next of the replacements `Given`.
     next: usize,
