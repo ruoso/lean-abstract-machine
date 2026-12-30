@@ -154,3 +154,9 @@ Less than the slow paths cost: the check of each object reached is about 2.4 G i
 many objects are reached only to be passed on, and much of its time is the first read of the
 object's header, which the program would mostly do later anyway. Dropping and opening a value of
 a file now goes through the code for objects, which is about 1 G more.
+
+With `--trust-files` (`rust/trust`), what an object of a file refers to is not checked, as in
+Lean's runtime: only its kind is read, to tell large numbers apart. On `Par` that is 67.8 G
+instructions instead of 70.4 G, but no faster: 8.2–8.8 s against 8.3–8.4 s with one thread, 4.15
+against 4.08 s with 16. The time of the check was mostly the wait for the object's header, which
+is still read.

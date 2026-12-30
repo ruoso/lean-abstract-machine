@@ -14,7 +14,7 @@
 use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 #[cfg(not(feature = "atomic"))]
 type Count = std::cell::Cell<u32>;
@@ -1130,6 +1130,22 @@ unsafe fn reach_obj(base: NonNull<u8>, w: u64, below: usize) -> Option<NonNull<H
     ok.then(|| NonNull::new(p as *mut Header)).flatten()
 }
 
+/// Whether objects of files are trusted: see `trust_files`.
+static TRUSTED: AtomicBool = AtomicBool::new(false);
+
+/// From now on, what a field or an element of an object of a file refers to is not checked
+/// (`Span`): it is taken to be an object of the same files, as Lean's runtime takes it. Only the
+/// root of each file is still checked. Reading files is then faster.
+///
+/// # Safety
+///
+/// Every file that is read, now or later, is as Lean writes them: each word of an object that is
+/// not a number refers to an object of a span that was made from the files of the same module.
+/// A damaged file is then undefined behaviour, and not an error.
+pub unsafe fn trust_files() {
+    TRUSTED.store(true, Ordering::Relaxed)
+}
+
 /// A field of a constructor, or an element of an array.
 pub enum Field<'a, F> {
     /// Of an object in memory of its own.
@@ -1206,6 +1222,14 @@ impl<'a, F> FileRef<'a, F> {
         let w = self.word(off);
         if w & 1 == 1 {
             return Field::Word(Ref::of_bits(w));
+        }
+        if TRUSTED.load(Ordering::Relaxed) {
+            let p = self.ptr.as_ptr().with_addr(w as usize);
+            // SAFETY: the files are trusted (`trust_files`): what a field of one refers to is an
+            // object of the same files, which stay until the program ends.
+            if let Some(p) = NonNull::new(p).filter(|p| unsafe { p.as_ref().kind } != FILE_BIG) {
+                return Field::Word(Ref { ptr: p, _fields: PhantomData });
+            }
         }
         match self.reach(w) {
             Some(p) => Field::Word(Ref { ptr: p, _fields: PhantomData }),

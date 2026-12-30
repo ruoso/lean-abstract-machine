@@ -130,6 +130,23 @@ damaged() {
   echo "ok: damaged: $(ls "$d/kinds" | wc -l) kinds of damage noticed"
 }
 damaged || echo damaged >> "$out/failures"
+# The same with the files trusted (--trust-files), and with them copied, as when the addresses
+# they were written for are taken.
+others() {
+  local n=UsesLean how
+  [ -e "$out/$n.compiled" ] || return 0
+  for how in trusted copied; do
+    if [ $how = trusted ]; then
+      timeout 1800 "$compiled" --trust-files --args="$out/$n.args" --olean="$out/$n.$how.olean" tests/UsesLean.lean UsesLean > "$out/$n.$how" 2> "$out/$n.$how.err"
+    else
+      LEAN_MACHINE_COPY_FILES=1 timeout 1800 "$compiled" --args="$out/$n.args" --olean="$out/$n.$how.olean" tests/UsesLean.lean UsesLean > "$out/$n.$how" 2> "$out/$n.$how.err"
+    fi
+    cmp "$out/$n.compiled" "$out/$n.$how" && sameFiles "$out/$n.compiled.olean" "$out/$n.$how.olean" ||
+      { echo "FAILED: $n, files $how: not the same"; return 1; }
+  done
+  echo "ok: $n: the same with the files trusted, and copied"
+}
+others || echo others >> "$out/failures"
 # All of Lean, compared with Lean itself here: tests/run.sh does not try it, as the machine in Lean
 # would take too long.
 if [ -e "$out/UsesLean.compiled" ]; then

@@ -194,7 +194,7 @@ pub struct Rt {
     held: (u32, u32, [Val; OUT]),
 }
 
-const USAGE: &str = "usage: lean-machine-compiler [--threads=N] [--args=IMAGE] [--olean=PATH] [--ilean=PATH] [--c=PATH] [--export=PATH] [--ask] [--sandbox=MODE] [FILE [MODULE]]";
+const USAGE: &str = "usage: lean-machine-compiler [--threads=N] [--args=IMAGE] [--olean=PATH] [--ilean=PATH] [--c=PATH] [--export=PATH] [--ask] [--sandbox=MODE] [--trust-files] [FILE [MODULE]]";
 
 /// Run a program, starting with `start`. The image on the command line has no code, only arguments.
 /// `functions` is the table of `functions.rs`.
@@ -251,7 +251,7 @@ fn options() -> Result<(Vec<String>, Option<String>, usize, Vec<String>), String
             image = Some(path.to_string());
         } else if crate::Outputs::is_option(&a) {
             outputs.push(a);
-        } else if crate::ask_option(&a) {
+        } else if crate::ask_option(&a) || crate::trust_option(&a) {
         } else if let Some(m) = crate::sandbox_option(&a) {
             m?;
         } else if let Some(n) = a.strip_prefix("--threads=") {

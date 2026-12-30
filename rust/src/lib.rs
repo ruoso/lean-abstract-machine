@@ -137,6 +137,17 @@ pub fn ask_option(a: &str) -> bool {
     is
 }
 
+/// Whether `a` is the option `--trust-files`, and if so, trust the compiled files that the program
+/// reads: what their objects refer to is then not checked (`lean-machine-trust`). This has to be
+/// before they are opened.
+pub fn trust_option(a: &str) -> bool {
+    let is = a == "--trust-files";
+    if is {
+        trust::files();
+    }
+    is
+}
+
 /// What the host answers for a file: 0 for none, 1 for a directory, or 2 and the bytes of the file.
 ///
 /// A request is the line `\x01ask N` and the N bytes of the path. An answer is a line with a number

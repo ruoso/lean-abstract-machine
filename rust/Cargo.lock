@@ -22,8 +22,16 @@ dependencies = [
  "lean-machine-map",
  "lean-machine-obj",
  "lean-machine-sandbox",
+ "lean-machine-trust",
 ]
 
 [[package]]
 name = "lean-machine-sandbox"
 version = "0.1.0"
+
+[[package]]
+name = "lean-machine-trust"
+version = "0.1.0"
+dependencies = [
+ "lean-machine-obj",
+]

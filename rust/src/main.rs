@@ -12,7 +12,7 @@ use lean_machine_runtime::val::{Ctor, Trap, Val, V};
 use lean_machine_runtime::{arguments, fail, olean, input, prim, with_stack, Outputs};
 use std::time::Instant;
 
-const USAGE: &str = "usage: lean-machine-interp IMAGE [FILE [MODULE]] [--olean=PATH] [--ilean=PATH] [--c=PATH] [--export=PATH] [--ask] [--sandbox=MODE] [--trace] [--at=N]
+const USAGE: &str = "usage: lean-machine-interp IMAGE [FILE [MODULE]] [--olean=PATH] [--ilean=PATH] [--c=PATH] [--export=PATH] [--ask] [--sandbox=MODE] [--trust-files] [--trace] [--at=N]
        lean-machine-interp --prims PATH
        lean-machine-interp --sandbox=MODE --sandbox-test=open|socket|exec|fork";
 
@@ -41,7 +41,7 @@ fn command(args: &[String]) -> Result<i32, String> {
     for a in args {
         if let Some(n) = a.strip_prefix("--at=") {
             stops.push(n.parse::<u64>().map_err(|e| format!("{a}: {e}"))?);
-        } else if a.starts_with("--") && a != "--trace" && !Outputs::is_option(a) && !lean_machine_runtime::ask_option(a) && lean_machine_runtime::sandbox_option(a).transpose()?.is_none() {
+        } else if a.starts_with("--") && a != "--trace" && !Outputs::is_option(a) && !lean_machine_runtime::ask_option(a) && !lean_machine_runtime::trust_option(a) && lean_machine_runtime::sandbox_option(a).transpose()?.is_none() {
             return Err(USAGE.into());
         }
     }
