@@ -14,6 +14,7 @@
 use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 #[cfg(not(feature = "atomic"))]
 type Count = std::cell::Cell<u32>;
@@ -70,10 +71,15 @@ impl InfoMut<'_> {
     }
 }
 
-/// What every object starts with: see `Word`. The kind of a constructor is its tag.
+/// What every object starts with, as in Lean's runtime: the reference count, a size, a byte that
+/// says more and the kind, which for a constructor is its tag. For a constructor the size is that
+/// of the whole object and the byte its number of fields. A count of 0 is an object that is never
+/// freed: one of a file (`Span`).
 #[repr(C)]
-struct Prefix {
+struct Header {
     count: Count,
+    size: u16,
+    other: u8,
     kind: u8,
 }
 
@@ -87,13 +93,6 @@ fn is_ctor(kind: u8) -> bool {
     kind <= MAX_TAG
 }
 
-#[repr(C)]
-struct Header {
-    count: Count,
-    tag: u8,
-    fields: u8,
-    scalars: u16,
-}
 
 /// A reference to an object with fields of type `F`.
 #[repr(transparent)]
@@ -115,6 +114,30 @@ fn layout<F>(fields: usize, scalars: usize) -> (Layout, usize, usize) {
     let (l, at_fields) = head.extend(fs).unwrap_or_else(|_| too_large());
     let (l, at_scalars) = l.extend(Layout::array::<u8>(scalars).unwrap_or_else(|_| too_large())).unwrap_or_else(|_| too_large());
     (l.pad_to_align(), at_fields, at_scalars)
+}
+
+/// The header of a constructor of `fields` fields and `scalars` bytes of scalars, counted once.
+#[inline(always)]
+fn ctor_header<F>(info: Info, fields: usize, scalars: usize) -> Header {
+    let n = u8::try_from(fields).unwrap_or_else(|_| too_large());
+    let (_, _, at_scalars) = layout::<F>(fields, scalars);
+    let size = u16::try_from(at_scalars + scalars).unwrap_or_else(|_| too_large());
+    Header { count: Count::new(1), size, other: n, kind: tag_of(info) }
+}
+
+/// The numbers of fields and of bytes of scalars of the constructor with header `h`.
+#[inline(always)]
+fn ctor_counts<F>(h: &Header) -> (usize, usize) {
+    let n = h.other as usize;
+    let (_, _, at_scalars) = layout::<F>(n, 0);
+    (n, (h.size as usize).saturating_sub(at_scalars))
+}
+
+/// The largest number of bytes of scalars that a constructor of `fields` fields can have: its size
+/// has to fit in 16 bits, as in Lean's runtime.
+pub fn max_scalars<F>(fields: usize) -> usize {
+    let (_, _, at_scalars) = layout::<F>(fields.min(255), 0);
+    (u16::MAX as usize).saturating_sub(at_scalars)
 }
 
 #[cold]
@@ -149,7 +172,7 @@ impl<'a, F> ObjRef<'a, F> {
     }
     #[inline(always)]
     pub fn tag(self) -> u32 {
-        self.header().tag as u32
+        self.header().kind as u32
     }
     #[inline(always)]
     pub fn info(self) -> Info {
@@ -157,7 +180,7 @@ impl<'a, F> ObjRef<'a, F> {
     }
     #[inline(always)]
     pub fn len(self) -> usize {
-        self.header().fields as usize
+        self.header().other as usize
     }
     #[inline(always)]
     pub fn is_empty(self) -> bool {
@@ -165,8 +188,7 @@ impl<'a, F> ObjRef<'a, F> {
     }
     #[inline(always)]
     fn places(self) -> (*mut F, *mut u8, usize, usize) {
-        let h = self.header();
-        let (n, m) = (h.fields as usize, h.scalars as usize);
+        let (n, m) = ctor_counts::<F>(self.header());
         let (_, at_fields, at_scalars) = layout::<F>(n, m);
         let p = self.ptr.as_ptr() as *mut u8;
         // SAFETY: both are within the allocation, which `layout` gave for these numbers.
@@ -199,7 +221,7 @@ impl<F> Obj<F> {
     /// An object of `fields` fields, `f(i)` for each in order, and `scalars` bytes of scalars, all 0.
     #[inline]
     pub fn new(info: Info, fields: usize, scalars: usize, mut f: impl FnMut(usize) -> F) -> Obj<F> {
-        let (n, m) = (u8::try_from(fields).unwrap_or_else(|_| too_large()), u16::try_from(scalars).unwrap_or_else(|_| too_large()));
+        let head = ctor_header::<F>(info, fields, scalars);
         let (l, at_fields, at_scalars) = layout::<F>(fields, scalars);
         // SAFETY: the layout is not empty, as it has the header. Every part is written before the
         // object is given out: the header, each field, and the scalars. If `f` panics, the
@@ -207,7 +229,7 @@ impl<F> Obj<F> {
         unsafe {
             let p = Self::alloc(l);
             let h = p as *mut Header;
-            h.write(Header { count: Count::new(1), tag: tag_of(info), fields: n, scalars: m });
+            h.write(head);
             let fs = p.add(at_fields) as *mut F;
             for i in 0..fields {
                 fs.add(i).write(f(i));
@@ -219,14 +241,14 @@ impl<F> Obj<F> {
     /// An object with these fields and these scalars: the same as `new`, in fewer steps.
     #[inline]
     pub fn from_array<const N: usize>(info: Info, fields: [F; N], scalars: &[u8]) -> Obj<F> {
-        let (n, m) = (u8::try_from(N).unwrap_or_else(|_| too_large()), u16::try_from(scalars.len()).unwrap_or_else(|_| too_large()));
+        let head = ctor_header::<F>(info, N, scalars.len());
         let (l, at_fields, at_scalars) = layout::<F>(N, scalars.len());
         // SAFETY: as in `new`. The fields are in order after the header, so they are an array of
         // `N`, which is aligned as `F` is; the scalars are `scalars.len()` bytes at `at_scalars`.
         unsafe {
             let p = Self::alloc(l);
             let h = p as *mut Header;
-            h.write(Header { count: Count::new(1), tag: tag_of(info), fields: n, scalars: m });
+            h.write(head);
             (p.add(at_fields) as *mut [F; N]).write(fields);
             std::ptr::copy_nonoverlapping(scalars.as_ptr(), p.add(at_scalars), scalars.len());
             Obj { ptr: NonNull::new_unchecked(h), _fields: PhantomData }
@@ -309,7 +331,7 @@ impl<F> Obj<F> {
         // The parts do not overlap: the tag, the fields and the scalars.
         unsafe {
             let p = self.ptr.as_ptr();
-            let info = InfoMut { tag: &mut (*p).tag };
+            let info = InfoMut { tag: &mut (*p).kind };
             Some((info, std::slice::from_raw_parts_mut(fs, n), std::slice::from_raw_parts_mut(s, m)))
         }
     }
@@ -410,25 +432,27 @@ impl<T: 'static> Payload for T {}
 /// What a boxed object's header points to: what its payload is, and how to free it.
 struct VTable {
     id: std::any::TypeId,
-    free: unsafe fn(NonNull<Prefix>),
+    free: unsafe fn(NonNull<Header>),
 }
 
+/// Its header's other byte says what it is, to whoever made it: see `Word::boxed`.
 #[repr(C)]
 struct BoxHeader {
-    count: Count,
-    kind: u8,
-    /// Says what it is, to whoever made it: see `Word::boxed`.
-    tag: u8,
+    head: Header,
     vt: &'static VTable,
 }
 
-/// A number of 64 bits, which does not fit in a word, with its kind.
+/// A number of 64 bits, which does not fit in a word. Its header's other byte is its kind.
 #[repr(C)]
 struct WideObj {
-    count: Count,
-    kind: u8,
-    sub: u8,
+    head: Header,
     n: u64,
+}
+
+/// The header of an object that is not a constructor.
+#[inline(always)]
+const fn other_header(kind: u8, other: u8) -> Header {
+    Header { count: Count::new(1), size: 0, other, kind }
 }
 
 /// Numbers of 64 bits are made and freed in loops: those freed are kept for the next, rather than
@@ -492,39 +516,50 @@ impl<T: Payload> Table<T> {
 }
 
 /// SAFETY: `p` is a boxed object of `T` that nothing refers to any more.
-unsafe fn free_boxed<T>(p: NonNull<Prefix>) {
+unsafe fn free_boxed<T>(p: NonNull<Header>) {
     drop(Box::from_raw(p.as_ptr() as *mut BoxObj<T>));
 }
 
+/// One more reference, unless the object is never freed: its count is 0.
 #[inline(always)]
 fn count_inc(c: &Count) {
     #[cfg(not(feature = "atomic"))]
     {
-        let n = c.get().wrapping_add(1);
+        let n = c.get();
         if n == 0 {
+            return;
+        }
+        if n == u32::MAX {
             std::process::abort()
         }
-        c.set(n);
+        c.set(n + 1);
     }
     #[cfg(feature = "atomic")]
-    if c.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > i32::MAX as u32 {
-        std::process::abort()
+    {
+        use std::sync::atomic::Ordering;
+        // Whether it is 0 never changes.
+        if c.load(Ordering::Relaxed) != 0 && c.fetch_add(1, Ordering::Relaxed) > i32::MAX as u32 {
+            std::process::abort()
+        }
     }
 }
 
-/// Whether this was the last reference.
+/// One reference less: whether it was the last. An object that is never freed has a count of 0.
 #[inline(always)]
 fn count_dec(c: &Count) -> bool {
     #[cfg(not(feature = "atomic"))]
     {
-        let n = c.get() - 1;
-        c.set(n);
-        n == 0
+        let n = c.get();
+        if n == 0 {
+            return false;
+        }
+        c.set(n - 1);
+        n == 1
     }
     #[cfg(feature = "atomic")]
     {
         use std::sync::atomic::{fence, Ordering};
-        if c.fetch_sub(1, Ordering::Release) != 1 {
+        if c.load(Ordering::Relaxed) == 0 || c.fetch_sub(1, Ordering::Release) != 1 {
             return false;
         }
         fence(Ordering::Acquire);
@@ -551,7 +586,7 @@ fn count_get(c: &Count) -> usize {
 /// one that is a number are the same type.
 #[repr(transparent)]
 pub struct Word<F> {
-    ptr: NonNull<Prefix>,
+    ptr: NonNull<Header>,
     _fields: PhantomData<F>,
 }
 
@@ -564,7 +599,7 @@ unsafe impl<F: Send + Sync> Sync for Word<F> {}
 /// can be passed by value, in a register, and read as the word is.
 #[repr(transparent)]
 pub struct Ref<'a, F> {
-    ptr: NonNull<Prefix>,
+    ptr: NonNull<Header>,
     _fields: PhantomData<&'a Word<F>>,
 }
 
@@ -583,7 +618,7 @@ unsafe impl<F: Send + Sync> Sync for Ref<'_, F> {}
 
 impl<'a, F> Ref<'a, F> {
     #[inline(always)]
-    const fn of_bits(w: u64) -> Ref<'static, F> {
+    const fn of_bits(w: u64) -> Ref<'a, F> {
         match std::num::NonZeroUsize::new(w as usize) {
             Some(n) => Ref { ptr: NonNull::without_provenance(n), _fields: PhantomData },
             None => panic!("a word is never 0"),
@@ -613,6 +648,12 @@ impl<'a, F> Ref<'a, F> {
         // was borrowed from does, for `'a`.
         self.is_ptr().then(|| unsafe { self.ptr.as_ref().kind })
     }
+    /// Whether it is a constructor in memory of its own, not of a file: one with a count.
+    #[inline(always)]
+    fn is_obj(self) -> bool {
+        // SAFETY: as for `kind`.
+        self.is_ptr() && unsafe { is_ctor(self.ptr.as_ref().kind) && count_get(&self.ptr.as_ref().count) != 0 }
+    }
     #[inline(always)]
     pub fn is(self) -> Is<'a, F> {
         let w = self.bits();
@@ -621,23 +662,46 @@ impl<'a, F> Ref<'a, F> {
         } else if w & 2 == 2 {
             Is::Imm((w >> 2) as u32 & 31, w >> 7)
         } else {
-            // SAFETY: as for `kind`. Each kind of object starts with the same `Prefix`.
+            // SAFETY: as for `kind`. Each kind of object starts with the same `Header`.
             unsafe {
-                match self.ptr.as_ref().kind {
-                    k if is_ctor(k) => Is::Obj(ObjRef { ptr: self.ptr.cast::<Header>(), _fields: PhantomData }),
+                let h = self.ptr.as_ref();
+                match h.kind {
+                    k if is_ctor(k) && count_get(&h.count) != 0 => Is::Obj(ObjRef { ptr: self.ptr.cast::<Header>(), _fields: PhantomData }),
                     WIDE => {
                         let o = self.ptr.cast::<WideObj>().as_ref();
-                        Is::Wide(o.sub, o.n)
+                        Is::Wide(o.head.other, o.n)
                     }
-                    _ => Is::Boxed(self.ptr.cast::<BoxHeader>().as_ref().tag),
+                    BOXED => Is::Boxed(self.ptr.cast::<BoxHeader>().as_ref().head.other),
+                    // Only an object of a file is anything else.
+                    _ => Is::File(FileRef { ptr: self.ptr, _fields: PhantomData }),
                 }
             }
         }
     }
+    /// The object of a file that it refers to, if it is not a constructor in memory of its own.
+    #[inline(always)]
+    pub fn as_file(self) -> Option<FileRef<'a, F>> {
+        if !self.is_ptr() {
+            return None;
+        }
+        // SAFETY: as for `kind`.
+        let h = unsafe { self.ptr.as_ref() };
+        let file = match h.kind {
+            k if is_ctor(k) => count_get(&h.count) == 0,
+            WIDE | BOXED => false,
+            _ => true,
+        };
+        file.then_some(FileRef { ptr: self.ptr, _fields: PhantomData })
+    }
+    /// The constructor it refers to, in memory of its own or of a file.
+    #[inline(always)]
+    pub fn as_ctor(self) -> Option<CtorRef<'a, F>> {
+        self.kind().is_some_and(is_ctor).then(|| CtorRef { ptr: self.ptr, _fields: PhantomData })
+    }
     /// The constructor it refers to.
     #[inline(always)]
     pub fn as_obj(self) -> Option<ObjRef<'a, F>> {
-        self.kind().is_some_and(is_ctor).then(|| ObjRef { ptr: self.ptr.cast::<Header>(), _fields: PhantomData })
+        self.is_obj().then(|| ObjRef { ptr: self.ptr.cast::<Header>(), _fields: PhantomData })
     }
     #[inline(always)]
     fn boxed_of<T: Payload>(self) -> Option<NonNull<BoxObj<T>>> {
@@ -686,6 +750,8 @@ pub enum Is<'a, F> {
     Wide(u8, u64),
     /// Another boxed value, with the tag it was made with: see `Word::downcast`.
     Boxed(u8),
+    /// An object of a file.
+    File(FileRef<'a, F>),
 }
 
 impl<F> Word<F> {
@@ -725,10 +791,6 @@ impl<F> Word<F> {
     pub fn is_ptr(&self) -> bool {
         self.borrow().is_ptr()
     }
-    #[inline(always)]
-    fn kind(&self) -> Option<u8> {
-        self.borrow().kind()
-    }
     /// What it is.
     #[inline(always)]
     pub fn is(&self) -> Is<'_, F> {
@@ -737,22 +799,22 @@ impl<F> Word<F> {
     #[inline(always)]
     pub fn as_obj(&self) -> Option<&Obj<F>> {
         // SAFETY: a constructor's word is the same pointer as its `Obj`, and both are transparent.
-        self.kind().is_some_and(is_ctor).then(|| unsafe { &*(self as *const Word<F> as *const Obj<F>) })
+        self.borrow().is_obj().then(|| unsafe { &*(self as *const Word<F> as *const Obj<F>) })
     }
     #[inline(always)]
     pub fn as_obj_mut(&mut self) -> Option<&mut Obj<F>> {
         // SAFETY: as for `as_obj`. `Obj` only ever puts another constructor in its place.
-        self.kind().is_some_and(is_ctor).then(|| unsafe { &mut *(self as *mut Word<F> as *mut Obj<F>) })
+        self.borrow().is_obj().then(|| unsafe { &mut *(self as *mut Word<F> as *mut Obj<F>) })
     }
     #[inline(always)]
     pub fn from_obj(o: Obj<F>) -> Word<F> {
-        let ptr = o.ptr.cast::<Prefix>();
+        let ptr = o.ptr.cast::<Header>();
         std::mem::forget(o);
         Word { ptr, _fields: PhantomData }
     }
     #[inline(always)]
     pub fn into_obj(self) -> Result<Obj<F>, Word<F>> {
-        if !self.kind().is_some_and(is_ctor) {
+        if !self.borrow().is_obj() {
             return Err(self);
         }
         let ptr = self.ptr.cast::<Header>();
@@ -762,9 +824,9 @@ impl<F> Word<F> {
     /// A value of another type, in an object of its own.
     #[inline]
     pub fn boxed<T: Payload>(tag: u8, value: T) -> Word<F> {
-        let b = Box::new(BoxObj { head: BoxHeader { count: Count::new(1), kind: BOXED, tag, vt: &Table::<T>::VT }, value });
+        let b = Box::new(BoxObj { head: BoxHeader { head: other_header(BOXED, tag), vt: &Table::<T>::VT }, value });
         // SAFETY: `Box::into_raw` is never null.
-        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(b)) }.cast::<Prefix>();
+        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(b)) }.cast::<Header>();
         Word { ptr, _fields: PhantomData }
     }
     /// A number of 64 bits, with a kind.
@@ -773,13 +835,13 @@ impl<F> Word<F> {
         let p = match pool::take() {
             Some(p) => {
                 // SAFETY: an object of the pool is one that nothing refers to.
-                unsafe { p.as_ptr().write(WideObj { count: Count::new(1), kind: WIDE, sub, n }) };
+                unsafe { p.as_ptr().write(WideObj { head: other_header(WIDE, sub), n }) };
                 p
             }
             // SAFETY: `Box::into_raw` is never null.
-            None => unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(WideObj { count: Count::new(1), kind: WIDE, sub, n }))) },
+            None => unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(WideObj { head: other_header(WIDE, sub), n }))) },
         };
-        Word { ptr: p.cast::<Prefix>(), _fields: PhantomData }
+        Word { ptr: p.cast::<Header>(), _fields: PhantomData }
     }
     #[inline(always)]
     fn boxed_of<T: Payload>(&self) -> Option<NonNull<BoxObj<T>>> {
@@ -803,7 +865,7 @@ impl<F> Word<F> {
         let v = self.downcast::<T>()?;
         if self.count() != 1 {
             // SAFETY: the type was checked, so this is a boxed object.
-            let tag = unsafe { self.ptr.cast::<BoxHeader>().as_ref().tag };
+            let tag = unsafe { self.ptr.cast::<BoxHeader>().as_ref().head.other };
             *self = Word::boxed(tag, v.clone());
         }
         self.downcast_mut::<T>()
@@ -869,6 +931,407 @@ impl<F> Word<F> {
                 (vt.free)(self.ptr)
             }
         }
+    }
+}
+
+/// The largest tag of a constructor in a file, as Lean's runtime writes them.
+const FILE_MAX_TAG: u8 = 243;
+/// Kinds of objects that only files have, as Lean's runtime writes them.
+const FILE_ARRAY: u8 = 246;
+const FILE_BYTES: u8 = 248;
+const FILE_STR: u8 = 249;
+const FILE_BIG: u8 = 250;
+
+/// Memory with objects as Lean's runtime writes them in files (`.olean`), which are used where they
+/// are. It stays as it is until the program ends.
+///
+/// An object of a span is checked when a value is first made to refer to it: by `Span::reach`, or
+/// by reading a field of another (`CtorRef::field`, `FileRef::get`). It has to be a constructor,
+/// an array, a byte array or a string, with a count of 0, all of it before the object that refers
+/// to it, in the same span. Then the value is an ordinary pointer: its tag, fields and scalars are
+/// where those of a constructor in memory of its own are, and are read the same way. Its count says
+/// that it is never freed or changed. What its fields refer to is checked when they are read, so a
+/// damaged file stops the program at the first bad object it reaches, and nothing is read before.
+///
+/// A span starts at a multiple of 64 KiB, so that a table of which span each 64 KiB of memory is in
+/// gives the span of an object, to check what it refers to.
+#[derive(Clone, Copy)]
+pub struct Span {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+// A span is never written, and stays until the program ends.
+unsafe impl Send for Span {}
+unsafe impl Sync for Span {}
+
+const CHUNK_BITS: usize = 16;
+const LEAF_BITS: usize = 9;
+/// Addresses are below 2^47.
+const TOP_BITS: usize = 47 - CHUNK_BITS - LEAF_BITS;
+type Leaf = [AtomicPtr<u8>; 1 << LEAF_BITS];
+/// The start of the span that each 64 KiB of memory is in, or null.
+static SPANS: [AtomicPtr<Leaf>; 1 << TOP_BITS] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 1 << TOP_BITS];
+
+/// The start of the span that the memory at `addr` is in.
+#[inline(always)]
+fn span_of(addr: usize) -> Option<NonNull<u8>> {
+    let leaf = SPANS.get(addr >> (CHUNK_BITS + LEAF_BITS))?.load(Ordering::Acquire);
+    if leaf.is_null() {
+        return None;
+    }
+    // SAFETY: a leaf is made once, and never freed.
+    let p = unsafe { &*leaf }[(addr >> CHUNK_BITS) & ((1 << LEAF_BITS) - 1)].load(Ordering::Acquire);
+    NonNull::new(p)
+}
+
+impl Span {
+    /// Where a span has to start.
+    pub const ALIGN: usize = 1 << CHUNK_BITS;
+
+    /// These bytes, kept until the program ends. That they are borrowed for good, and only here,
+    /// is what says that nothing else writes to them or gives them back.
+    pub fn new(bytes: &'static mut [u8]) -> Result<Span, &'static str> {
+        let (ptr, len) = (bytes.as_mut_ptr(), bytes.len());
+        let start = ptr as usize;
+        if start % Self::ALIGN != 0 {
+            return Err("memory for objects of files has to start at a multiple of 64 KiB");
+        }
+        if len > 0 {
+            let last = start.checked_add(len - 1).filter(|l| l >> (CHUNK_BITS + LEAF_BITS + TOP_BITS) == 0);
+            let Some(last) = last else { return Err("memory for objects of files is too high") };
+            for c in (start >> CHUNK_BITS)..=(last >> CHUNK_BITS) {
+                let top = &SPANS[c >> LEAF_BITS];
+                let mut leaf = top.load(Ordering::Acquire);
+                if leaf.is_null() {
+                    // Spans are far apart, so most leaves have one: they are small, and the top is
+                    // large, but only the pages of it that are written to take memory.
+                    let l = Layout::new::<Leaf>();
+                    // SAFETY: the layout is not empty. A null `AtomicPtr` is all zeros.
+                    let new = unsafe { std::alloc::alloc_zeroed(l) } as *mut Leaf;
+                    if new.is_null() {
+                        handle_alloc_error(l)
+                    }
+                    leaf = match top.compare_exchange(std::ptr::null_mut(), new, Ordering::AcqRel, Ordering::Acquire) {
+                        Ok(_) => new,
+                        Err(other) => {
+                            // SAFETY: made just now, and not given to anything else.
+                            drop(unsafe { Box::from_raw(new) });
+                            other
+                        }
+                    };
+                }
+                // SAFETY: as in `span_of`. No other span has this memory: it is borrowed for good.
+                let leaf = unsafe { &*leaf };
+                leaf[c & ((1 << LEAF_BITS) - 1)].store(ptr, Ordering::Release);
+            }
+        }
+        // `as_mut_ptr` of a slice is never null.
+        Ok(Span { ptr: NonNull::new(ptr).unwrap_or(NonNull::dangling()), len })
+    }
+
+    /// The bytes.
+    #[inline]
+    pub fn bytes(self) -> &'static [u8] {
+        // SAFETY: they stay, and nothing writes to them (`new`).
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    /// Where it is in memory.
+    #[inline]
+    pub fn addr(self) -> usize {
+        self.ptr.as_ptr() as usize
+    }
+
+    /// The value that word `w` stands for, as Lean writes it: a number, or an object of this span
+    /// that ends at or before `below` bytes from its start. `None` if it is neither.
+    pub fn reach<F: 'static>(self, w: u64, below: usize) -> Option<Reach<'static, F>> {
+        // SAFETY: the span is memory that stays, and nothing writes to it.
+        unsafe { reach(self.ptr, w, self.addr() + below.min(self.len)) }
+    }
+}
+
+/// What a word of a file stands for.
+pub enum Reach<'a, F> {
+    /// A number, or an object that is a value: see `Span`.
+    Word(Ref<'a, F>),
+    /// A number too large for a word, as Lean writes it (with GMP): the whole object.
+    Big(&'static [u8]),
+}
+
+/// The value of word `w`, if it is a number or an object between `base` and `below`, whole.
+///
+/// # Safety
+///
+/// The memory from `base` to `below` stays, nothing writes to it, and pointers to it can be made
+/// from `base`.
+#[inline(always)]
+unsafe fn reach<'a, F>(base: NonNull<u8>, w: u64, below: usize) -> Option<Reach<'a, F>> {
+    const { assert!(std::mem::size_of::<F>() == 8 && std::mem::align_of::<F>() <= 8) };
+    if w & 1 == 1 {
+        return Some(Reach::Word(Ref::of_bits(w)));
+    }
+    // SAFETY: as for this function.
+    if let Some(p) = unsafe { reach_obj(base, w, below) } {
+        return Some(Reach::Word(Ref { ptr: p, _fields: PhantomData }));
+    }
+    // A large number, or nothing.
+    let a = w as usize;
+    let (p, room) = (base.as_ptr().with_addr(a), below.checked_sub(a)?);
+    if a % 8 != 0 || a < base.as_ptr() as usize || room < 16 {
+        return None;
+    }
+    // SAFETY: the 16 bytes at `p` are between `base` and `below`, and aligned.
+    let (h, n) = unsafe { (&*(p as *const Header), (p.add(8) as *const u64).read()) };
+    if count_get(&h.count) != 0 || h.kind != FILE_BIG {
+        return None;
+    }
+    // The sign is that of the number of 64-bit digits.
+    let digits = ((n >> 32) as i32).unsigned_abs() as usize;
+    let len = digits.checked_mul(8)?.checked_add(24)?;
+    // SAFETY: the same for all of it.
+    (len <= room).then(|| Reach::Big(unsafe { std::slice::from_raw_parts(p, len) }))
+}
+
+/// The object that `w`, a word that is not a number, refers to, if it is a value between `base`
+/// and `below`, whole: a constructor, an array, a byte array or a string.
+///
+/// # Safety
+///
+/// As for `reach`.
+#[inline(always)]
+unsafe fn reach_obj(base: NonNull<u8>, w: u64, below: usize) -> Option<NonNull<Header>> {
+    let a = w as usize;
+    let lo = base.as_ptr() as usize;
+    if a % 8 != 0 || a < lo || a >= below || below - a < 8 {
+        return None;
+    }
+    let room = below - a;
+    let p = base.as_ptr().with_addr(a);
+    // SAFETY: the 8 bytes at `p` are between `base` and `below`, and aligned.
+    let h = unsafe { &*(p as *const Header) };
+    if count_get(&h.count) != 0 {
+        return None;
+    }
+    let n = h.other as usize;
+    let ok = if h.kind <= FILE_MAX_TAG {
+        h.size as usize >= 8 + 8 * n && h.size as usize <= room
+    } else {
+        // SAFETY: the same for each word that `room` has room for.
+        let word = |off: usize| (off + 8 <= room).then(|| unsafe { (p.add(off) as *const u64).read() });
+        let fits = |at: usize, n: u64, each: usize| room >= at && n <= ((room - at) / each) as u64;
+        match h.kind {
+            FILE_ARRAY => word(8).is_some_and(|len| fits(24, len, 8)),
+            FILE_BYTES => n == 1 && word(8).is_some_and(|len| fits(24, len, 1)),
+            FILE_STR => word(8).is_some_and(|len| len >= 1 && fits(32, len, 1)),
+            _ => false,
+        }
+    };
+    ok.then(|| NonNull::new(p as *mut Header)).flatten()
+}
+
+/// A field of a constructor, or an element of an array.
+pub enum Field<'a, F> {
+    /// Of an object in memory of its own.
+    Heap(&'a F),
+    /// Of a file: see `Reach`.
+    Word(Ref<'a, F>),
+    Big(&'static [u8]),
+    /// A word of a file that is not a value: the file is damaged.
+    Bad,
+}
+
+/// What an object of a file is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileKind {
+    Ctor,
+    Array,
+    Bytes,
+    Str,
+}
+
+/// An object of a file, borrowed as `Ref` is. It was checked when it was reached (`Span`).
+pub struct FileRef<'a, F> {
+    ptr: NonNull<Header>,
+    _fields: PhantomData<&'a Word<F>>,
+}
+
+impl<F> Clone for FileRef<'_, F> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<F> Copy for FileRef<'_, F> {}
+
+#[cfg(feature = "atomic")]
+unsafe impl<F: Send + Sync> Send for FileRef<'_, F> {}
+#[cfg(feature = "atomic")]
+unsafe impl<F: Send + Sync> Sync for FileRef<'_, F> {}
+
+impl<'a, F> FileRef<'a, F> {
+    #[inline(always)]
+    fn header(self) -> &'a Header {
+        // SAFETY: an object of a file stays until the program ends.
+        unsafe { self.ptr.as_ref() }
+    }
+    #[inline(always)]
+    pub fn kind(self) -> FileKind {
+        match self.header().kind {
+            0..=FILE_MAX_TAG => FileKind::Ctor,
+            FILE_ARRAY => FileKind::Array,
+            FILE_BYTES => FileKind::Bytes,
+            _ => FileKind::Str,
+        }
+    }
+    /// Where it is in memory.
+    #[inline(always)]
+    pub fn addr(self) -> usize {
+        self.ptr.as_ptr() as usize
+    }
+    /// The tag of a constructor.
+    #[inline(always)]
+    pub fn tag(self) -> u32 {
+        self.header().kind as u32
+    }
+    /// The word at `off`, which the object has: see `reach`.
+    #[inline(always)]
+    fn word(self, off: usize) -> u64 {
+        // SAFETY: the object was checked to have it.
+        unsafe { (self.ptr.as_ptr() as *const u8).add(off).cast::<u64>().read() }
+    }
+    /// The value of the word at `off`, which is a field or an element.
+    #[inline(always)]
+    fn get(self, off: usize) -> Field<'a, F> {
+        let w = self.word(off);
+        if w & 1 == 1 {
+            return Field::Word(Ref::of_bits(w));
+        }
+        match self.reach(w) {
+            Some(p) => Field::Word(Ref { ptr: p, _fields: PhantomData }),
+            None => self.other(w),
+        }
+    }
+    /// What `w` refers to, if it is an object that is a value; see `other`.
+    #[inline(never)]
+    fn reach(self, w: u64) -> Option<NonNull<Header>> {
+        let at = self.addr();
+        // SAFETY: the span stays and is not written to, and the object is in it.
+        span_of(at).and_then(|base| unsafe { reach_obj(base, w, at) })
+    }
+    /// What else `w` refers to: a large number, or nothing.
+    #[cold]
+    #[inline(never)]
+    fn other(self, w: u64) -> Field<'a, F> {
+        let at = self.addr();
+        // SAFETY: as for `reach`.
+        match span_of(at).and_then(|base| unsafe { reach(base, w, at) }) {
+            Some(Reach::Word(r)) => Field::Word(r),
+            Some(Reach::Big(b)) => Field::Big(b),
+            None => Field::Bad,
+        }
+    }
+    /// How many fields, elements or bytes it has.
+    #[inline(always)]
+    pub fn len(self) -> usize {
+        match self.kind() {
+            FileKind::Ctor => self.header().other as usize,
+            FileKind::Str => self.word(8) as usize - 1,
+            _ => self.word(8) as usize,
+        }
+    }
+    #[inline(always)]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+    /// Field `i` of a constructor, or element `i` of an array.
+    #[inline(always)]
+    pub fn get_field(self, i: usize) -> Option<Field<'a, F>> {
+        match self.kind() {
+            FileKind::Ctor if i < self.len() => Some(self.get(8 + 8 * i)),
+            FileKind::Array if i < self.len() => Some(self.get(24 + 8 * i)),
+            _ => None,
+        }
+    }
+    /// The scalars of a constructor; the bytes of a byte array, or of a string without the 0 at
+    /// the end.
+    #[inline(always)]
+    pub fn bytes(self) -> &'a [u8] {
+        let (at, n) = match self.kind() {
+            FileKind::Ctor => {
+                let n = self.header().other as usize;
+                (8 + 8 * n, self.header().size as usize - 8 - 8 * n)
+            }
+            FileKind::Array => (24, 0),
+            FileKind::Bytes => (24, self.len()),
+            FileKind::Str => (32, self.len()),
+        };
+        // SAFETY: the object was checked to have them.
+        unsafe { std::slice::from_raw_parts((self.ptr.as_ptr() as *const u8).add(at), n) }
+    }
+}
+
+/// A constructor, in memory of its own or of a file, borrowed as `Ref` is: what is the same for
+/// both is read the same way.
+pub struct CtorRef<'a, F> {
+    ptr: NonNull<Header>,
+    _fields: PhantomData<&'a Word<F>>,
+}
+
+impl<F> Clone for CtorRef<'_, F> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<F> Copy for CtorRef<'_, F> {}
+
+#[cfg(feature = "atomic")]
+unsafe impl<F: Send + Sync> Send for CtorRef<'_, F> {}
+#[cfg(feature = "atomic")]
+unsafe impl<F: Send + Sync> Sync for CtorRef<'_, F> {}
+
+impl<'a, F> CtorRef<'a, F> {
+    #[inline(always)]
+    fn header(self) -> &'a Header {
+        // SAFETY: as for `Ref::kind`.
+        unsafe { self.ptr.as_ref() }
+    }
+    #[inline(always)]
+    pub fn tag(self) -> u32 {
+        self.header().kind as u32
+    }
+    #[inline(always)]
+    pub fn len(self) -> usize {
+        self.header().other as usize
+    }
+    #[inline(always)]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+    #[inline(always)]
+    pub fn addr(self) -> usize {
+        self.ptr.as_ptr() as usize
+    }
+    #[inline(always)]
+    pub fn scalars(self) -> &'a [u8] {
+        ObjRef::<'a, F> { ptr: self.ptr, _fields: PhantomData }.scalars()
+    }
+    /// The constructor, if it is in memory of its own.
+    #[inline(always)]
+    pub fn obj(self) -> Option<ObjRef<'a, F>> {
+        (count_get(&self.header().count) != 0).then_some(ObjRef { ptr: self.ptr, _fields: PhantomData })
+    }
+    /// Field `i`, if it has one.
+    #[inline(always)]
+    pub fn field(self, i: usize) -> Option<Field<'a, F>> {
+        if i >= self.len() {
+            return None;
+        }
+        Some(match self.obj() {
+            Some(o) => Field::Heap(&o.fields()[i]),
+            None => FileRef { ptr: self.ptr, _fields: PhantomData }.get(8 + 8 * i),
+        })
     }
 }
 
@@ -1006,6 +1469,118 @@ mod tests {
             matches!(w.is(), Is::Wide(1, 2))
         });
         assert!(t.join().unwrap());
+    }
+
+    /// Memory for a span, at a multiple of 64 KiB, kept for good.
+    fn span_memory(len: usize) -> &'static mut [u8] {
+        let l = Layout::from_size_align(len, Span::ALIGN).unwrap();
+        // SAFETY: the layout is not empty, and the memory is zeroed, kept and given out once.
+        unsafe {
+            let p = std::alloc::alloc_zeroed(l);
+            assert!(!p.is_null());
+            std::slice::from_raw_parts_mut(p, len)
+        }
+    }
+
+    fn put(b: &mut [u8], at: usize, words: &[u64]) {
+        for (i, w) in words.iter().enumerate() {
+            b[at + 8 * i..at + 8 * i + 8].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    /// A header as Lean writes one: count 0, then the size, the other byte and the kind.
+    fn head(size: u64, other: u64, kind: u64) -> u64 {
+        kind << 56 | other << 48 | size << 32
+    }
+
+    type W = Word<u64>;
+
+    #[test]
+    fn objects_of_files() {
+        let b = span_memory(256);
+        let base = b.as_ptr() as u64;
+        // A string, a constructor with two fields and 8 bytes of scalars, and an array of two.
+        put(b, 16, &[head(0, 0, 249), 3, 3, 2]);
+        b[48..51].copy_from_slice(b"hi\0");
+        put(b, 56, &[head(32, 2, 1), base + 16, 5 << 1 | 1, 7]);
+        put(b, 88, &[head(0, 0, 246), 2, 2, base + 56, 1]);
+        let span = Span::new(b).unwrap();
+        let Some(Reach::Word(r)) = span.reach::<W>(base + 88, 256) else { panic!() };
+        let Is::File(a) = r.is() else { panic!() };
+        assert_eq!((a.kind(), a.len(), a.addr() as u64), (FileKind::Array, 2, base + 88));
+        assert!(r.as_obj().is_none() && r.as_ctor().is_none() && r.downcast::<String>().is_none());
+        assert!(matches!(a.get_field(1), Some(Field::Word(n)) if matches!(n.is(), Is::Nat(0))));
+        assert!(a.get_field(2).is_none());
+        let Some(Field::Word(c)) = a.get_field(0) else { panic!() };
+        let ctor = c.as_ctor().unwrap();
+        assert!(c.as_obj().is_none() && ctor.obj().is_none());
+        assert_eq!((ctor.tag(), ctor.len(), ctor.scalars(), ctor.addr() as u64), (1, 2, &7u64.to_le_bytes()[..], base + 56));
+        assert!(matches!(ctor.field(1), Some(Field::Word(n)) if matches!(n.is(), Is::Nat(5))));
+        let Some(Field::Word(s)) = ctor.field(0) else { panic!() };
+        let Is::File(s) = s.is() else { panic!() };
+        assert_eq!((s.kind(), s.bytes()), (FileKind::Str, &b"hi"[..]));
+        // Never counted, and never freed.
+        let w = c.to_owned();
+        let more = w.clone();
+        assert_eq!((w.count(), c.count()), (0, 0));
+        drop((w, more));
+        assert_eq!(ctor.tag(), 1);
+    }
+
+    #[test]
+    fn what_a_file_cannot_refer_to() {
+        let b = span_memory(512);
+        let base = b.as_ptr() as u64;
+        put(b, 0, &[head(16, 1, 0), 1]);
+        // Fields that refer to: itself; after it; not to the start of a word; before the span;
+        // an object that is counted; one of a kind that files do not have; one that is too long.
+        put(b, 16, &[head(16, 1, 0), base + 16]);
+        put(b, 32, &[head(16, 1, 0), base + 48]);
+        put(b, 48, &[head(16, 1, 0), base + 4]);
+        put(b, 64, &[head(16, 1, 0), base - 8]);
+        put(b, 80, &[head(8, 0, 0) | 1]);
+        put(b, 88, &[head(16, 1, 0), base + 80]);
+        put(b, 104, &[head(8, 0, 254)]);
+        put(b, 112, &[head(16, 1, 0), base + 104]);
+        put(b, 128, &[head(64, 0, 0)]);
+        put(b, 136, &[head(16, 1, 0), base + 128]);
+        put(b, 152, &[head(0, 0, 246), u64::MAX]);
+        put(b, 168, &[head(16, 1, 0), base + 152]);
+        let span = Span::new(b).unwrap();
+        for at in [16, 32, 48, 64, 88, 112, 136, 168] {
+            let Some(Reach::Word(r)) = span.reach::<W>(base + at, 512) else { panic!("{at}") };
+            assert!(matches!(r.as_ctor().unwrap().field(0), Some(Field::Bad)), "{at}");
+        }
+        // A word that is a number is one.
+        assert!(matches!(span.reach::<W>(base + 0, 512), Some(Reach::Word(_))));
+        assert!(span.reach::<W>(base + 16, 16).is_none(), "beyond what was asked");
+        assert!(span.reach::<W>(base + 80, 512).is_none(), "counted");
+        assert!(span.reach::<W>(base + 512, 1024).is_none(), "beyond the span");
+        // Not at a multiple of 64 KiB.
+        let odd = span_memory(Span::ALIGN + 8);
+        assert!(Span::new(&mut odd[8..]).is_err());
+    }
+
+    #[test]
+    fn large_numbers_of_files() {
+        let b = span_memory(128);
+        let base = b.as_ptr() as u64;
+        // Two digits, negative.
+        put(b, 0, &[head(0, 0, 250), ((-2i32) as u32 as u64) << 32 | 2, 0, 3, 4]);
+        put(b, 40, &[head(16, 1, 0), base]);
+        let span = Span::new(b).unwrap();
+        let Some(Reach::Word(r)) = span.reach::<W>(base + 40, 128) else { panic!() };
+        let Some(Field::Big(d)) = r.as_ctor().unwrap().field(0) else { panic!() };
+        assert_eq!(d.len(), 40);
+        assert!(matches!(span.reach::<W>(base, 39), None));
+    }
+
+    #[test]
+    fn constructors_of_both_kinds() {
+        let o = W::from_obj(Obj::new(Info::new(3), 2, 3, |i| i as u64));
+        let c = o.borrow().as_ctor().unwrap();
+        assert_eq!((c.tag(), c.len(), c.scalars().len()), (3, 2, 3));
+        assert!(c.obj().is_some() && matches!(c.field(1), Some(Field::Heap(1))) && c.field(2).is_none());
     }
 
     #[test]

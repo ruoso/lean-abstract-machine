@@ -125,3 +125,32 @@ Measured on the laptop, best of three, interleaved:
 | translated `sieve` | | 452 ms | 352 ms |
 
 Lean takes 4.4 s on `Par` with one thread and 2.1 s with 16. The interpreter is unchanged.
+
+## What was done: objects of files as pointers
+
+An object of a file was an immediate value: the number of its file and its place in it. Every
+read of one looked the file up in a table, checked the place, and decoded the header from the
+file's bytes, out of line: about 4 G instructions of `Par`'s 71 G. Now, as in Lean's runtime, the
+files of each module are mapped at the addresses they were written for (or copied elsewhere and
+relocated, if those are taken), and a value of a file is a pointer to its object. Objects have
+Lean's header byte for byte, so the tag, fields and scalars of an object of a file are read by
+the same code as those of any other. Its count is 0, which means it is never freed or changed.
+
+What is checked moved: an object is checked when a value is first made to refer to it, the root
+of a file or what a field or element refers to (`obj::Span`). It has to be a value of a kind that
+files have, whole, before the object that refers to it, in the same module's memory; a table of
+which module each 64 KiB of memory is in gives that.
+
+Measured on the laptop, `Par`, release builds with their own profiles, interleaved:
+
+| | before | pointers |
+|---|---|---|
+| instructions, 1 thread | 71.5 G | 70.4 G |
+| user time, 1 thread | 8.6–9.2 s | 8.4–9.1 s |
+| wall time, 16 threads | 3.9–4.0 s | 4.0 s |
+| memory, 1 thread | 1.49 GB | 1.51 GB |
+
+Less than the slow paths cost: the check of each object reached is about 2.4 G instructions, as
+many objects are reached only to be passed on, and much of its time is the first read of the
+object's header, which the program would mostly do later anyway. Dropping and opening a value of
+a file now goes through the code for objects, which is about 1 G more.

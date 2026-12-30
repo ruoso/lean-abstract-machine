@@ -2,7 +2,6 @@
 //! function is that of the operation. `tests/run.sh` compares all of them with Lean.
 
 use crate::big;
-use crate::olean::{self, Region, Raw};
 use crate::val::*;
 use std::cmp::Ordering;
 
@@ -687,11 +686,6 @@ trait Term<'a>: Copy {
     fn is_zero(self) -> bool;
     fn str_bytes(self) -> Option<&'a [u8]>;
     fn nat_eq(self, other: Self) -> Option<bool>;
-    /// Both, if they are objects of files.
-    #[inline(always)]
-    fn files(_: Self, _: Self) -> Option<(F, F)> {
-        None
-    }
 }
 
 /// A constructor of `T`s.
@@ -731,10 +725,6 @@ impl<'a> Term<'a> for B<'a> {
         let nat = |v: B<'_>| matches!(v.v(), V::Nat(_) | V::BigNat(_));
         if nat(self) && nat(y) { nat_cmp(self, y).ok().map(|o| o.is_eq()) } else { None }
     }
-    #[inline(always)]
-    fn files(a: Self, b: Self) -> Option<(F, F)> {
-        Some((F::of(a)?, F::of(b)?))
-    }
 }
 
 impl<'a> Fields<'a, B<'a>> for Ctor<'a> {
@@ -764,117 +754,8 @@ impl<'a> Fields<'a, B<'a>> for Ctor<'a> {
     }
 }
 
-/// A value of a file: an object, or a number in a field.
-#[derive(Clone, Copy)]
-enum F {
-    M(&'static Region, u32),
-    N(u64),
-}
-
-impl F {
-    #[inline(always)]
-    fn of(b: B<'_>) -> Option<F> {
-        b.mapped().map(|(r, at)| F::M(r, at))
-    }
-    /// The word at `off` of the object at `at`, which is a value of a file.
-    #[inline(always)]
-    fn get(r: &'static Region, at: u32, off: usize) -> F {
-        match r.raw(at, off) {
-            Raw::M(r, at) => F::M(r, at),
-            Raw::N(n) => F::N(n),
-        }
-    }
-}
-
-/// A constructor of a file.
-#[derive(Clone, Copy)]
-struct FCtor {
-    tag: u32,
-    data: &'static [u8],
-    r: &'static Region,
-    at: u32,
-    n: usize,
-}
-
-impl Term<'static> for F {
-    type C = FCtor;
-    #[inline(always)]
-    fn ctor_view(self) -> Option<FCtor> {
-        match self {
-            F::M(r, at) => match r.kind(at) {
-                olean::Kind::Ctor { tag, n, data } => Some(FCtor { tag, data, r, at, n }),
-                _ => None,
-            },
-            // A word is a number, never a constructor.
-            F::N(_) => None,
-        }
-    }
-    #[inline(always)]
-    fn is_zero(self) -> bool {
-        matches!(self, F::N(0))
-    }
-    #[inline(always)]
-    fn str_bytes(self) -> Option<&'static [u8]> {
-        match self {
-            F::M(r, at) => match r.kind(at) {
-                olean::Kind::Str(b) => Some(b),
-                _ => None,
-            },
-            F::N(_) => None,
-        }
-    }
-    fn nat_eq(self, y: Self) -> Option<bool> {
-        match (self, y) {
-            (F::N(a), F::N(b)) => Some(a == b),
-            (F::M(r, at), F::M(s, bt)) => B::M(r, at).nat_eq(B::M(s, bt)),
-            (F::M(r, at), F::N(n)) | (F::N(n), F::M(r, at)) => B::M(r, at).nat_eq(B::N(n)),
-        }
-    }
-}
-
-impl Fields<'static, F> for FCtor {
-    #[inline(always)]
-    fn tag(&self) -> u32 {
-        self.tag
-    }
-    #[inline(always)]
-    fn key(&self) -> u64 {
-        self.r.addr(self.at)
-    }
-    #[inline(always)]
-    fn data(&self) -> &'static [u8] {
-        self.data
-    }
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.n
-    }
-    #[inline(always)]
-    fn field(&self, i: usize) -> F {
-        if i < self.n {
-            F::get(self.r, self.at, 8 + 8 * i)
-        } else {
-            F::N(0)
-        }
-    }
-    #[inline(always)]
-    fn fields<const N: usize>(&self) -> Option<[F; N]> {
-        if self.n != N {
-            return None;
-        }
-        let mut out = [F::N(0); N];
-        for (i, f) in out.iter_mut().enumerate() {
-            *f = F::get(self.r, self.at, 8 + 8 * i);
-        }
-        Some(out)
-    }
-}
-
 fn names_eq<'a, T: Term<'a>>(a: T, b: T) -> Res<bool> {
-    match T::files(a, b) {
-        Some((a, b)) => names_eq_of(a, b),
-        None => names_eq_of(a, b),
-    }
+    names_eq_of(a, b)
 }
 
 fn names_eq_of<'a, T: Term<'a>>(mut a: T, mut b: T) -> Res<bool> {
@@ -1055,10 +936,7 @@ fn kvmap_eq<'a, T: Term<'a>>(mut a: T, mut b: T) -> Option<bool> {
 
 impl ExprEq {
     fn expr<'a, T: Term<'a>>(&mut self, a: T, b: T) -> Option<bool> {
-        match T::files(a, b) {
-            Some((a, b)) => self.expr_of(a, b),
-            None => self.expr_of(a, b),
-        }
+        self.expr_of(a, b)
     }
 
     fn expr_of<'a, T: Term<'a>>(&mut self, a: T, b: T) -> Option<bool> {

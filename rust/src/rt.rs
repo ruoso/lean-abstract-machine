@@ -461,10 +461,12 @@ impl Rt {
     /// have to prepare for the other, which takes many registers.
     #[inline(never)]
     fn free(&mut self, v: Val) {
-        if v.count() > 1 {
-            return drop(v.object());
+        match v.count() {
+            1 => self.free_last(v),
+            // Something else refers to it, or it is an object of a file, which is never freed.
+            0 => v.done(),
+            _ => drop(v.object()),
         }
-        self.free_last(v)
     }
     /// The last field of each object is next in the loop, so a long list doesn't need a deep stack.
     #[inline(never)]
@@ -511,7 +513,8 @@ impl Rt {
     /// refers to it, they don't have to be counted.
     #[inline(never)]
     pub fn open_some(&mut self, mut v: Val, fields: &[usize], out: &mut [Val]) {
-        if v.count() > 1 {
+        // Something else refers to it, or it is an object of a file, which is never changed.
+        if v.count() != 1 {
             v = match v.object() {
                 Ok(o) => {
                     if !fields.iter().zip(out).all(|(i, v)| o.fields().get(*i).map(|f| *v = f.clone()).is_some()) {
