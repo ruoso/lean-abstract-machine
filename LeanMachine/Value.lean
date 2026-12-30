@@ -285,8 +285,9 @@ where
 
 end Val
 
-/-- The tag of the object that stands for a Lean promise. Lean's constructors have smaller ones. -/
-def promiseTag : Nat := 1000
+/-- The tag of the object that stands for a Lean promise: as in Lean's runtime, the largest an object
+can have. Lean's constructors have smaller ones. -/
+def promiseTag : Nat := 244
 
 /-- The cell that a promise refers to. -/
 def promiseResult : Val → Except CoreTrap Val

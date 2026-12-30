@@ -1318,7 +1318,7 @@ pub fn look1(p: Prim, x: B<'_>) -> Res<Val> {
         },
         PromiseResult => match x.v() {
             // In compiled programs there is something else in it, as a second field.
-            V::C(o) if o.info().tag() == PROMISE && matches!(o.len(), 1 | 2) => o.fields()[0].clone(),
+            V::C(o) if o.tag() == PROMISE && matches!(o.len(), 1 | 2) => o.fields()[0].clone(),
             _ => return Err(Trap::notPromise),
         },
         FirstScalar => Val::num(Ty::U64, read_bytes(ctor_of(x)?.data(), 0, 8)?),

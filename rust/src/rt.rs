@@ -117,9 +117,9 @@ macro_rules! sizes {
             fn $make(&mut self, head: Head, fields: [Val; $n]) -> Val {
                 if head.scalars.bytes().is_empty() {
                     if let Some(mut o) = self.empty.objects[$n].pop() {
-                        if let Some((info, fs, _)) = o.get_mut() {
+                        if let Some((mut info, fs, _)) = o.get_mut() {
                             if let Ok(fs) = <&mut [Val; $n]>::try_from(fs) {
-                                *info = head.info;
+                                info.set(head.info);
                                 // There was nothing in the fields.
                                 std::mem::forget(std::mem::replace(fs, fields));
                                 return Val::C(o);
@@ -396,7 +396,7 @@ impl Rt {
         };
         match v {
             mut o => {
-                let r = (o.info().tag(), o.len() as u32, o.info().id());
+                let r = (o.tag(), o.len() as u32, o.id());
                 match o.get_mut() {
                     Some((_, fs, _)) => {
                         f.iter_mut().zip(fs.iter_mut()).for_each(|(to, x)| *to = take(x));

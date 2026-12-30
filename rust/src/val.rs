@@ -596,8 +596,9 @@ macro_rules! object {
     };
 }
 
-/// The tag of the object that stands for a promise.
-pub const PROMISE: u32 = 1000;
+/// The tag of the object that stands for a promise: as in Lean's runtime, the largest an object
+/// can have, which no constructor of Lean's has.
+pub const PROMISE: u32 = obj::MAX_TAG as u32;
 
 impl Val {
     /// A constructor with these fields.
@@ -701,14 +702,14 @@ impl Val {
 
     /// The same, to write to. Copies the object first if something else refers to it.
     #[inline]
-    pub fn parts_mut(&mut self) -> Option<(&mut Info, &mut [Val], &mut [u8])> {
+    pub fn parts_mut(&mut self) -> Option<(obj::InfoMut<'_>, &mut [Val], &mut [u8])> {
         if self.as_obj().is_some() {
             return self.as_obj_mut().map(|o| o.make_mut());
         }
         self.mapped_parts_mut()
     }
     #[inline(never)]
-    fn mapped_parts_mut(&mut self) -> Option<(&mut Info, &mut [Val], &mut [u8])> {
+    fn mapped_parts_mut(&mut self) -> Option<(obj::InfoMut<'_>, &mut [Val], &mut [u8])> {
         if !self.unmap() {
             return None;
         }
@@ -761,6 +762,7 @@ impl Val {
     pub fn set_tag(&mut self, tag: u32) -> Res<()> {
         match self.v() {
             V::Enum(_) => *self = Val::Enum(tag as u64),
+            _ if tag >= PROMISE => return Err(Trap::tooLarge),
             _ => self.parts_mut().ok_or(Trap::notCtor)?.0.set_tag(tag),
         }
         Ok(())
@@ -771,7 +773,11 @@ impl Val {
     pub fn make(tag: &Val, fields: &Val, scalars: &Val, ids: &mut u64) -> Res<Val> {
         let fs = fields.as_array()?;
         let n = scalars.small_nat()?.filter(|n| *n < 1 << 16).ok_or(Trap::tooLarge)?;
-        let tag = tag.small_nat()?.filter(|t| *t < 1 << 16).ok_or(Trap::tooLarge)?;
+        // As in Lean's runtime: at most 255 fields, and the tags below that of a promise.
+        let tag = tag.small_nat()?.filter(|t| *t < PROMISE as u64).ok_or(Trap::tooLarge)?;
+        if fs.len() > 255 {
+            return Err(Trap::tooLarge);
+        }
         *ids += 1;
         let head = Head::new(tag as u32, *ids, Scalars::zeros(n as usize));
         Ok(Val::ctor(head, fs.len(), |i| fs.get(i).map_or(Val::ERASED, B::val)))
@@ -1109,7 +1115,7 @@ impl<'a> B<'a> {
     #[inline(always)]
     pub fn addr(self, ids: &mut u64) -> u64 {
         match self.as_obj() {
-            Some(o) if o.info().id() != 0 => 8 * o.info().id(),
+            Some(o) if o.id() != 0 => 8 * o.id(),
             _ => self.other_addr(ids),
         }
     }
@@ -1135,7 +1141,7 @@ impl<'a> B<'a> {
     #[inline]
     pub fn branch(self) -> Res<u64> {
         if let Some(o) = self.as_obj() {
-            return Ok(o.info().tag() as u64);
+            return Ok(o.tag() as u64);
         }
         // A natural number, or an immediate constructor or fixed-width number.
         let w = self.0.bits();
@@ -1172,7 +1178,7 @@ impl<'a> B<'a> {
             V::Enum(t) => Ok(Some(t)),
             V::Erased(_) => Ok(Some(0)),
             V::BigNat(_) => Ok(None),
-            V::C(o) if o.is_empty() => Ok(Some(o.info().tag() as u64)),
+            V::C(o) if o.is_empty() => Ok(Some(o.tag() as u64)),
             V::Mapped(..) => match self.as_ctor() {
                 Some(c) if c.len() == 0 => Ok(Some(c.tag() as u64)),
                 _ => Err(Trap::notNat),
@@ -1495,7 +1501,7 @@ impl<'a> Ctor<'a> {
     #[inline(always)]
     pub fn tag(&self) -> u32 {
         match self.0 {
-            C::R(o) => o.info().tag(),
+            C::R(o) => o.tag(),
             C::M(_, _, t, _) | C::N(t) => t,
         }
     }
@@ -1503,7 +1509,7 @@ impl<'a> Ctor<'a> {
     #[inline(always)]
     pub fn id(&self) -> u64 {
         match self.0 {
-            C::R(o) => o.info().id(),
+            C::R(o) => o.id(),
             C::M(r, at, ..) => r.id(at),
             C::N(_) => 0,
         }

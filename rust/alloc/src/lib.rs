@@ -11,11 +11,16 @@
 //! the lists is not given back to the system: a program's small objects come and go, and the room
 //! is used again. The cost is memory: room freed by objects of one size is not used for another.
 //!
+//! Chunks are aligned to their size, and each starts with the size of its blocks and a word for each
+//! block, which the machine's objects keep their allocation number in (`object`, `number`), so that
+//! the objects themselves need no room for it. Objects too large for a list have it just before.
+//!
 //! Its tests run under Miri with `MIRIFLAGS=-Zmiri-ignore-leaks`, as the chunks stay allocated.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ptr::null_mut;
+use std::sync::Mutex;
 
 /// The step between sizes, which is also the alignment of every block.
 const STEP: usize = 16;
@@ -23,8 +28,15 @@ const STEP: usize = 16;
 const SIZES: usize = 32;
 /// The largest size kept.
 pub const LARGEST: usize = STEP * SIZES;
-/// How much memory a list gets from the system at a time.
+/// How much memory a list gets at a time: a chunk, aligned to its size.
 const CHUNK: usize = 1 << 16;
+/// How much memory is asked of the system at a time, to cut into chunks: aligned to 2 MiB, so that
+/// the system can give it in pages of that size.
+const SLAB: usize = 1 << 25;
+const SLAB_ALIGN: usize = 1 << 21;
+/// The start of a chunk: where its first block is, and `2^32 / size` of its blocks, rounded up, to
+/// find a block's number by multiplying instead of dividing.
+const META: usize = 16;
 
 /// The allocator: see the crate's documentation.
 pub struct Small;
@@ -40,11 +52,43 @@ fn size(l: Layout) -> Option<usize> {
     (l.size() <= LARGEST && l.align() <= STEP).then(|| l.size().max(1).div_ceil(STEP) - 1)
 }
 
-/// A layout of the whole block of list `i`.
+/// The last slab, and how much of it is cut into chunks.
+struct Slab {
+    base: *mut u8,
+    used: usize,
+}
+// SAFETY: the slab is only reached under the lock, and its chunks are given to one list each.
+unsafe impl Send for Slab {}
+static SLABS: Mutex<Slab> = Mutex::new(Slab { base: null_mut(), used: SLAB });
+
+/// A new chunk, aligned to `CHUNK`, or null.
+fn chunk() -> *mut u8 {
+    let mut s = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    if s.used == SLAB {
+        // SAFETY: a nonzero size and a valid alignment.
+        let base = unsafe { System.alloc(Layout::from_size_align_unchecked(SLAB, SLAB_ALIGN)) };
+        if base.is_null() {
+            return base;
+        }
+        *s = Slab { base, used: 0 };
+    }
+    // SAFETY: `used` is below `SLAB`, so the chunk is in the slab.
+    let c = unsafe { s.base.add(s.used) };
+    s.used += CHUNK;
+    c
+}
+
+/// How many blocks of `b` bytes a chunk has, and where the first is.
 #[inline(always)]
-fn block(i: usize) -> Layout {
-    // SAFETY: the size is a multiple of the alignment, a power of two, and small.
-    unsafe { Layout::from_size_align_unchecked((i + 1) * STEP, STEP) }
+fn cut(b: usize) -> (usize, usize) {
+    let mut n = (CHUNK - META) / (b + 8);
+    loop {
+        let first = (META + 8 * n).next_multiple_of(16);
+        if first + n * b <= CHUNK {
+            return (n, first);
+        }
+        n -= 1;
+    }
 }
 
 /// A new chunk for list `i`, cut into blocks: the first is given out, and the others go to the list,
@@ -53,29 +97,51 @@ fn block(i: usize) -> Layout {
 #[inline(never)]
 fn refill(head: &Cell<*mut u8>, i: usize) -> *mut u8 {
     let b = (i + 1) * STEP;
-    let n = CHUNK / b;
-    // SAFETY: a nonzero size and a valid alignment.
-    let chunk = unsafe { System.alloc(Layout::from_size_align_unchecked(n * b, STEP)) };
+    let chunk = chunk();
     if chunk.is_null() {
         return chunk;
     }
-    let mut next = null_mut();
-    for k in (1..n).rev() {
-        // SAFETY: block `k` is in the chunk, aligned for a pointer, and not given out.
-        unsafe {
-            let p = chunk.add(k * b);
+    let (n, first) = cut(b);
+    // SAFETY: the chunk is `CHUNK` bytes, aligned to `CHUNK`, and nothing else uses it: its start
+    // says what it is cut in, and block `k` is in it, aligned for a pointer, and not given out.
+    unsafe {
+        (chunk as *mut usize).write(first);
+        (chunk as *mut u64).add(1).write((1u64 << 32).div_ceil(b as u64));
+        let mut next = null_mut();
+        for k in (1..n).rev() {
+            let p = chunk.add(first + k * b);
             (p as *mut *mut u8).write(next);
             next = p;
         }
+        head.set(next);
+        chunk.add(first)
     }
-    head.set(next);
-    chunk
 }
 
-// SAFETY: a block given out is `(i + 1) * STEP` bytes, aligned to `STEP`, and in no list until it
-// is freed; a layout's size and alignment decide its list, the same when it is freed. When the
-// lists of this thread cannot be reached, as while it ends, the block is made and freed by the
-// system's allocator in the size of the whole block, so that it can go to a list either way.
+/// Lists for when those of the thread cannot be reached, as while it ends: shared, behind a lock.
+static FALLBACK: Mutex<[usize; SIZES]> = Mutex::new([0; SIZES]);
+
+/// A block of list `i` from `FALLBACK`.
+#[cold]
+fn fallback(i: usize) -> *mut u8 {
+    let mut lists = FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
+    let head = Cell::new(lists[i] as *mut u8);
+    let p = head.get();
+    let p = if p.is_null() {
+        refill(&head, i)
+    } else {
+        // SAFETY: a free block starts with the address of the next.
+        head.set(unsafe { (p as *mut *mut u8).read() });
+        p
+    };
+    lists[i] = head.get() as usize;
+    p
+}
+
+// SAFETY: a block given out is `(i + 1) * STEP` bytes, aligned to `STEP`, in a chunk, and in no
+// list until it is freed; a layout's size and alignment decide its list, the same when it is freed.
+// When the lists of this thread cannot be reached, as while it ends, blocks come from `FALLBACK`,
+// which are in chunks too, and one freed then stays allocated.
 unsafe impl GlobalAlloc for Small {
     #[inline(always)]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
@@ -90,7 +156,7 @@ unsafe impl GlobalAlloc for Small {
             head.set(unsafe { (p as *mut *mut u8).read() });
             p
         })
-        .unwrap_or_else(|_| unsafe { System.alloc(block(i)) })
+        .unwrap_or_else(|_| fallback(i))
     }
 
     #[inline(always)]
@@ -128,9 +194,101 @@ unsafe impl GlobalAlloc for Small {
     }
 }
 
+/// The list of an object of `size` bytes, if it is kept in one.
+#[inline(always)]
+fn object_list(size: usize) -> Option<usize> {
+    (size <= LARGEST).then(|| size.max(1).div_ceil(STEP) - 1)
+}
+
+/// The layout of an object of `size` bytes that no list keeps: 16 bytes before it, for its number.
+#[inline(always)]
+fn large(size: usize) -> Layout {
+    Layout::from_size_align(size.checked_add(16).unwrap_or(usize::MAX), 16).unwrap_or_else(|_| std::process::abort())
+}
+
+/// Memory for an object of `size` bytes, aligned to 16, with a word for its number (`number`); or
+/// null. It is given back with `free_object`, of the same size.
+#[inline(always)]
+pub fn object(size: usize) -> *mut u8 {
+    match object_list(size) {
+        // SAFETY: the size is below `LARGEST`, and the alignment is `STEP`, so this is list `i`.
+        Some(_) => unsafe { Small.alloc(Layout::from_size_align_unchecked(size.max(1), STEP)) },
+        None => {
+            // SAFETY: the layout is not empty.
+            let p = unsafe { System.alloc(large(size)) };
+            if p.is_null() { p } else { p.wrapping_add(16) }
+        }
+    }
+}
+
+/// Gives back an object's memory.
+///
+/// # Safety
+///
+/// `p` came from `object(size)`, with the same `size`, and is not used again.
+#[inline(always)]
+pub unsafe fn free_object(p: *mut u8, size: usize) {
+    match object_list(size) {
+        // SAFETY: as `object` made it.
+        Some(_) => unsafe { Small.dealloc(p, Layout::from_size_align_unchecked(size.max(1), STEP)) },
+        None => unsafe { System.dealloc(p.sub(16), large(size)) },
+    }
+}
+
+/// The word that the object at `p`, of `size` bytes, keeps its number in.
+///
+/// # Safety
+///
+/// `p` came from `object(size)`, with the same `size`, and is not freed. The word is the object's:
+/// it is read and written as its other parts are.
+#[inline(always)]
+pub unsafe fn number(p: *mut u8, size: usize) -> *mut u64 {
+    match object_list(size) {
+        Some(_) => {
+            // SAFETY: the block is in a chunk aligned to `CHUNK`, which starts with where the first
+            // block is and the inverse of their size, then a word for each block. A block starts a
+            // multiple of the size after the first, `k * b`, and `k * b * ceil(2^32 / b) / 2^32` is
+            // `k` for `k * b` below 2^16, as the excess is below `k * b / 2^32`.
+            unsafe {
+                let chunk = p.sub(p as usize & (CHUNK - 1));
+                let first = (chunk as *const usize).read();
+                let inv = (chunk as *const u64).add(1).read();
+                let k = ((p as usize - chunk as usize - first) as u64 * inv >> 32) as usize;
+                chunk.add(META + 8 * k) as *mut u64
+            }
+        }
+        // SAFETY: `object` left 16 bytes before it.
+        None => unsafe { p.sub(8) as *mut u64 },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_of_objects() {
+        let sizes = [8, 16, 24, 40, 100, 512, 513, 2000];
+        let mut objs = vec![];
+        for (k, &size) in sizes.iter().cycle().take(sizes.len() * 50).enumerate() {
+            let p = object(size);
+            assert!(!p.is_null() && p as usize % 16 == 0);
+            unsafe {
+                p.write_bytes(0xAB, size);
+                number(p, size).write(k as u64);
+            }
+            objs.push((p, size, k as u64));
+        }
+        for &(p, size, k) in &objs {
+            unsafe {
+                assert_eq!(number(p, size).read(), k, "a number kept");
+                assert!((0..size).all(|j| *p.add(j) == 0xAB), "an object kept: numbers are elsewhere");
+            }
+        }
+        for (p, size, _) in objs {
+            unsafe { free_object(p, size) };
+        }
+    }
 
     #[test]
     fn blocks_are_used_again() {

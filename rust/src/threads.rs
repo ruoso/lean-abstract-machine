@@ -460,7 +460,7 @@ impl Rt {
             }
             (Sys::ResolveCell, 2) => {
                 let V::C(o) = y.v() else { return Err(Trap::notPromise) };
-                let (PROMISE, 2, [c, ..]) = (o.info().tag(), o.len(), o.fields()) else { return Err(Trap::notPromise) };
+                let (PROMISE, 2, [c, ..]) = (o.tag(), o.len(), o.fields()) else { return Err(Trap::notPromise) };
                 let V::Cell(cell) = c.v() else { return Err(Trap::notPromise) };
                 let v = self.ctor1(1, 0, [x]);
                 shared.finish(cell, v);

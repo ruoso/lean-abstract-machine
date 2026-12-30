@@ -272,6 +272,10 @@ impl<'a> Reader<'a> {
                 if n == 0 && scalars.is_empty() && id == 0 {
                     return Ok(Val::Enum(tag as u64));
                 }
+                // As in Lean's runtime, which has no larger objects of constructors.
+                if tag as u32 > crate::val::PROMISE || n > 255 {
+                    return Err(format!("a constructor with tag {tag} and {n} fields"));
+                }
                 let number = if id == 0 { 0 } else { id + self.ids };
                 let head = Head::new(tag as u32, number, Scalars::of(scalars));
                 let mut many = many.into_iter();

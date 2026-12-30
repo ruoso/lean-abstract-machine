@@ -386,12 +386,12 @@ impl<'p> Machine<'p> {
                 V::Clo(c) if !c.args.is_empty() && seen.insert(v.bits() as usize) => todo.extend(c.args.iter()),
                 V::Array(xs) if !xs.is_empty() && seen.insert(v.bits() as usize) => todo.extend(xs.iter()),
                 V::C(o) => {
-                    let id = o.info().id();
+                    let id = o.id();
                     let input = id != 0 && id <= self.input_ids;
                     if !input && !o.is_empty() && seen.insert(o.addr()) {
                         match o.fields() {
-                            [c] if o.info().tag() == PROMISE && let V::Cell(i) = c.v() => { found.insert(i); }
-                            _ if o.info().tag() == PROMISE => {}
+                            [c] if o.tag() == PROMISE && let V::Cell(i) = c.v() => { found.insert(i); }
+                            _ if o.tag() == PROMISE => {}
                             fs => todo.extend(fs),
                         }
                     }
@@ -466,7 +466,7 @@ impl<'p> Machine<'p> {
             }
             (Sys::ResolveCell, 2) => {
                 let i = match y.v() {
-                    V::C(o) if o.info().tag() == PROMISE && o.len() == 1 => cell(&o.fields()[0])?,
+                    V::C(o) if o.tag() == PROMISE && o.len() == 1 => cell(&o.fields()[0])?,
                     _ => return Err(Trap::notPromise.into()),
                 };
                 self.ids += 1;

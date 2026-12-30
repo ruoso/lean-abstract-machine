@@ -1,8 +1,10 @@
 //! The objects of constructors: the only unsafe code for values, as `lean-machine-map` is for
 //! files and `lean-machine-sandbox` for the system.
 //!
-//! An object is one allocation: a header, with the reference count, the tag, the allocation number
-//! and the number of fields and of bytes of scalars; then the fields; then the scalars. A value
+//! An object is one allocation: a header of 8 bytes, as in Lean's runtime, with the reference count,
+//! the tag and the number of fields and of bytes of scalars; then the fields; then the scalars. Its
+//! allocation number is in a word that the allocator keeps for it elsewhere (`alloc::number`), as
+//! it is seldom read, so that the objects that are read most take less room in the caches. A value
 //! that refers to it is one pointer, and reading a field is reading at a place that the header
 //! does not change, as in Lean's runtime. With `std::rc::Rc`, objects of different numbers of
 //! fields are of different types, and every use of one goes through a jump table over them.
@@ -11,14 +13,14 @@
 //! and changed only through `&mut` when this is the only reference (`get_mut`), or after copying it
 //! (`make_mut`), as with `Rc`.
 
-use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
+use std::alloc::{handle_alloc_error, Layout};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 #[cfg(not(feature = "atomic"))]
-type Count = std::cell::Cell<usize>;
+type Count = std::cell::Cell<u32>;
 #[cfg(feature = "atomic")]
-type Count = std::sync::atomic::AtomicUsize;
+type Count = std::sync::atomic::AtomicU32;
 
 /// The allocation number, and the tag in the lowest 16 bits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -28,7 +30,7 @@ pub struct Info(u64);
 impl Info {
     #[inline(always)]
     pub fn new(tag: u32, id: u64) -> Info {
-        debug_assert!(tag < 1 << 16 && id < 1 << 48);
+        debug_assert!(tag <= MAX_TAG as u32 && id < 1 << 48);
         Info(id << 16 | tag as u64)
     }
     #[inline(always)]
@@ -45,25 +47,61 @@ impl Info {
     }
 }
 
-/// What every object starts with: see `Word`.
+/// The tag of `info`, which must be one of a constructor.
+#[inline(always)]
+fn tag_of(info: Info) -> u8 {
+    match u8::try_from(info.tag()) {
+        Ok(t) if t <= MAX_TAG => t,
+        _ => panic!("the tag of a constructor is at most {MAX_TAG}"),
+    }
+}
+
+/// The tag and the allocation number of an object, to change: see `Obj::get_mut`.
+pub struct InfoMut<'a> {
+    tag: &'a mut u8,
+    id: &'a mut u64,
+}
+
+impl InfoMut<'_> {
+    #[inline(always)]
+    pub fn get(&self) -> Info {
+        Info::new(*self.tag as u32, *self.id)
+    }
+    #[inline(always)]
+    pub fn set(&mut self, info: Info) {
+        *self.tag = tag_of(info);
+        *self.id = info.id();
+    }
+    #[inline(always)]
+    pub fn set_tag(&mut self, tag: u32) {
+        let id = *self.id;
+        self.set(Info::new(tag, id))
+    }
+}
+
+/// What every object starts with: see `Word`. The kind of a constructor is its tag.
 #[repr(C)]
 struct Prefix {
     count: Count,
     kind: u8,
 }
 
-const CTOR: u8 = 0;
-const BOXED: u8 = 1;
-const WIDE: u8 = 2;
+/// The largest tag of a constructor, as in Lean's runtime, where the next is that of a promise.
+pub const MAX_TAG: u8 = 244;
+const BOXED: u8 = 254;
+const WIDE: u8 = 253;
+
+#[inline(always)]
+fn is_ctor(kind: u8) -> bool {
+    kind <= MAX_TAG
+}
 
 #[repr(C)]
 struct Header {
     count: Count,
-    kind: u8,
-    _pad: u8,
+    tag: u8,
+    fields: u8,
     scalars: u16,
-    fields: u32,
-    info: Info,
 }
 
 /// A reference to an object with fields of type `F`.
@@ -119,8 +157,26 @@ impl<'a, F> ObjRef<'a, F> {
         unsafe { self.ptr.as_ref() }
     }
     #[inline(always)]
+    pub fn tag(self) -> u32 {
+        self.header().tag as u32
+    }
+    /// The allocation number.
+    #[inline(always)]
+    pub fn id(self) -> u64 {
+        // SAFETY: the object came from `alloc::object` in the size of its layout, and lives for
+        // `'a`; its number was written when it was made.
+        unsafe { alloc::number(self.ptr.as_ptr() as *mut u8, self.size()).read() }
+    }
+    /// The tag and the allocation number.
+    #[inline(always)]
     pub fn info(self) -> Info {
-        self.header().info
+        Info::new(self.tag(), self.id())
+    }
+    /// The size of its allocation.
+    #[inline(always)]
+    fn size(self) -> usize {
+        let h = self.header();
+        layout::<F>(h.fields as usize, h.scalars as usize).0.size()
     }
     #[inline(always)]
     pub fn len(self) -> usize {
@@ -166,18 +222,15 @@ impl<F> Obj<F> {
     /// An object of `fields` fields, `f(i)` for each in order, and `scalars` bytes of scalars, all 0.
     #[inline]
     pub fn new(info: Info, fields: usize, scalars: usize, mut f: impl FnMut(usize) -> F) -> Obj<F> {
-        let (n, m) = (u32::try_from(fields).unwrap_or_else(|_| too_large()), u16::try_from(scalars).unwrap_or_else(|_| too_large()));
+        let (n, m) = (u8::try_from(fields).unwrap_or_else(|_| too_large()), u16::try_from(scalars).unwrap_or_else(|_| too_large()));
         let (l, at_fields, at_scalars) = layout::<F>(fields, scalars);
         // SAFETY: the layout is not empty, as it has the header. Every part is written before the
-        // object is given out: the header, each field, and the scalars. If `f` panics, the
-        // allocation and the fields written so far are leaked, which is safe.
+        // object is given out: the header, its number, each field, and the scalars. If `f` panics,
+        // the allocation and the fields written so far are leaked, which is safe.
         unsafe {
-            let p = alloc(l);
-            if p.is_null() {
-                handle_alloc_error(l)
-            }
+            let p = Self::alloc(l, info);
             let h = p as *mut Header;
-            h.write(Header { count: Count::new(1), kind: CTOR, _pad: 0, scalars: m, fields: n, info });
+            h.write(Header { count: Count::new(1), tag: tag_of(info), fields: n, scalars: m });
             let fs = p.add(at_fields) as *mut F;
             for i in 0..fields {
                 fs.add(i).write(f(i));
@@ -189,21 +242,33 @@ impl<F> Obj<F> {
     /// An object with these fields and these scalars: the same as `new`, in fewer steps.
     #[inline]
     pub fn from_array<const N: usize>(info: Info, fields: [F; N], scalars: &[u8]) -> Obj<F> {
-        let (n, m) = (u32::try_from(N).unwrap_or_else(|_| too_large()), u16::try_from(scalars.len()).unwrap_or_else(|_| too_large()));
+        let (n, m) = (u8::try_from(N).unwrap_or_else(|_| too_large()), u16::try_from(scalars.len()).unwrap_or_else(|_| too_large()));
         let (l, at_fields, at_scalars) = layout::<F>(N, scalars.len());
         // SAFETY: as in `new`. The fields are in order after the header, so they are an array of
         // `N`, which is aligned as `F` is; the scalars are `scalars.len()` bytes at `at_scalars`.
         unsafe {
-            let p = alloc(l);
-            if p.is_null() {
-                handle_alloc_error(l)
-            }
+            let p = Self::alloc(l, info);
             let h = p as *mut Header;
-            h.write(Header { count: Count::new(1), kind: CTOR, _pad: 0, scalars: m, fields: n, info });
+            h.write(Header { count: Count::new(1), tag: tag_of(info), fields: n, scalars: m });
             (p.add(at_fields) as *mut [F; N]).write(fields);
             std::ptr::copy_nonoverlapping(scalars.as_ptr(), p.add(at_scalars), scalars.len());
             Obj { ptr: NonNull::new_unchecked(h), _fields: PhantomData }
         }
+    }
+    /// Memory for an object of layout `l`, with its number written.
+    ///
+    /// # Safety
+    ///
+    /// The header, fields and scalars are written before the object is used.
+    #[inline(always)]
+    unsafe fn alloc(l: Layout, info: Info) -> *mut u8 {
+        let p = alloc::object(l.size());
+        if p.is_null() {
+            handle_alloc_error(l)
+        }
+        // SAFETY: `p` came from `alloc::object` in this size, and is not freed.
+        unsafe { alloc::number(p, l.size()).write(info.id()) };
+        p
     }
     #[inline(always)]
     fn header(&self) -> &Header {
@@ -218,6 +283,14 @@ impl<F> Obj<F> {
     #[inline(always)]
     pub fn info(&self) -> Info {
         self.borrow().info()
+    }
+    #[inline(always)]
+    pub fn tag(&self) -> u32 {
+        self.borrow().tag()
+    }
+    #[inline(always)]
+    pub fn id(&self) -> u64 {
+        self.borrow().id()
     }
     #[inline(always)]
     pub fn len(&self) -> usize {
@@ -255,14 +328,20 @@ impl<F> Obj<F> {
     }
     /// Info, fields and scalars to change, if this is the only reference to the object.
     #[inline(always)]
-    pub fn get_mut(&mut self) -> Option<(&mut Info, &mut [F], &mut [u8])> {
+    pub fn get_mut(&mut self) -> Option<(InfoMut<'_>, &mut [F], &mut [u8])> {
         if self.count() != 1 {
             return None;
         }
         let (fs, s, n, m) = self.places();
+        let size = self.borrow().size();
         // SAFETY: nothing else refers to the object, and `&mut self` keeps it so while these live.
-        // The three parts do not overlap.
-        unsafe { Some((&mut (*self.ptr.as_ptr()).info, std::slice::from_raw_parts_mut(fs, n), std::slice::from_raw_parts_mut(s, m))) }
+        // The parts do not overlap: the tag, the number (kept apart, `alloc::number`), the fields
+        // and the scalars.
+        unsafe {
+            let p = self.ptr.as_ptr();
+            let info = InfoMut { tag: &mut (*p).tag, id: &mut *alloc::number(p as *mut u8, size) };
+            Some((info, std::slice::from_raw_parts_mut(fs, n), std::slice::from_raw_parts_mut(s, m)))
+        }
     }
 }
 
@@ -270,7 +349,7 @@ impl<F: Clone> Obj<F> {
     /// The same as `get_mut`, but copies the object first if something else refers to it. The copy
     /// has the same allocation number, as with `Rc::make_mut`.
     #[inline]
-    pub fn make_mut(&mut self) -> (&mut Info, &mut [F], &mut [u8]) {
+    pub fn make_mut(&mut self) -> (InfoMut<'_>, &mut [F], &mut [u8]) {
         if self.count() != 1 {
             *self = self.copy();
         }
@@ -303,7 +382,7 @@ impl<F> Clone for Obj<F> {
             c.set(n);
         }
         #[cfg(feature = "atomic")]
-        if self.header().count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > isize::MAX as usize {
+        if self.header().count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > i32::MAX as u32 {
             std::process::abort()
         }
         Obj { ptr: self.ptr, _fields: PhantomData }
@@ -340,10 +419,10 @@ impl<F> Obj<F> {
         let (fs, _, n, m) = self.places();
         let (l, _, _) = layout::<F>(n, m);
         // SAFETY: this was the last reference, so nothing reads the object again. Each field is
-        // dropped once, and then the allocation is given back with the layout it was made with.
+        // dropped once, and then the allocation is given back in the size it was made with.
         unsafe {
             std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(fs, n));
-            dealloc(self.ptr.as_ptr() as *mut u8, l);
+            alloc::free_object(self.ptr.as_ptr() as *mut u8, l.size());
         }
     }
 }
@@ -458,7 +537,7 @@ fn count_inc(c: &Count) {
         c.set(n);
     }
     #[cfg(feature = "atomic")]
-    if c.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > isize::MAX as usize {
+    if c.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > i32::MAX as u32 {
         std::process::abort()
     }
 }
@@ -486,9 +565,9 @@ fn count_dec(c: &Count) -> bool {
 #[inline(always)]
 fn count_get(c: &Count) -> usize {
     #[cfg(not(feature = "atomic"))]
-    return c.get();
+    return c.get() as usize;
     #[cfg(feature = "atomic")]
-    return c.load(std::sync::atomic::Ordering::Acquire);
+    return c.load(std::sync::atomic::Ordering::Acquire) as usize;
 }
 
 /// A value in one word, never 0, as in Lean's runtime. In the lowest bits:
@@ -575,7 +654,7 @@ impl<'a, F> Ref<'a, F> {
             // SAFETY: as for `kind`. Each kind of object starts with the same `Prefix`.
             unsafe {
                 match self.ptr.as_ref().kind {
-                    CTOR => Is::Obj(ObjRef { ptr: self.ptr.cast::<Header>(), _fields: PhantomData }),
+                    k if is_ctor(k) => Is::Obj(ObjRef { ptr: self.ptr.cast::<Header>(), _fields: PhantomData }),
                     WIDE => {
                         let o = self.ptr.cast::<WideObj>().as_ref();
                         Is::Wide(o.sub, o.n)
@@ -588,7 +667,7 @@ impl<'a, F> Ref<'a, F> {
     /// The constructor it refers to.
     #[inline(always)]
     pub fn as_obj(self) -> Option<ObjRef<'a, F>> {
-        (self.kind() == Some(CTOR)).then(|| ObjRef { ptr: self.ptr.cast::<Header>(), _fields: PhantomData })
+        self.kind().is_some_and(is_ctor).then(|| ObjRef { ptr: self.ptr.cast::<Header>(), _fields: PhantomData })
     }
     #[inline(always)]
     fn boxed_of<T: Payload>(self) -> Option<NonNull<BoxObj<T>>> {
@@ -688,12 +767,12 @@ impl<F> Word<F> {
     #[inline(always)]
     pub fn as_obj(&self) -> Option<&Obj<F>> {
         // SAFETY: a constructor's word is the same pointer as its `Obj`, and both are transparent.
-        (self.kind() == Some(CTOR)).then(|| unsafe { &*(self as *const Word<F> as *const Obj<F>) })
+        self.kind().is_some_and(is_ctor).then(|| unsafe { &*(self as *const Word<F> as *const Obj<F>) })
     }
     #[inline(always)]
     pub fn as_obj_mut(&mut self) -> Option<&mut Obj<F>> {
         // SAFETY: as for `as_obj`. `Obj` only ever puts another constructor in its place.
-        (self.kind() == Some(CTOR)).then(|| unsafe { &mut *(self as *mut Word<F> as *mut Obj<F>) })
+        self.kind().is_some_and(is_ctor).then(|| unsafe { &mut *(self as *mut Word<F> as *mut Obj<F>) })
     }
     #[inline(always)]
     pub fn from_obj(o: Obj<F>) -> Word<F> {
@@ -703,7 +782,7 @@ impl<F> Word<F> {
     }
     #[inline(always)]
     pub fn into_obj(self) -> Result<Obj<F>, Word<F>> {
-        if self.kind() != Some(CTOR) {
+        if !self.kind().is_some_and(is_ctor) {
             return Err(self);
         }
         let ptr = self.ptr.cast::<Header>();
@@ -809,7 +888,7 @@ impl<F> Word<F> {
         // object by the function of its type.
         unsafe {
             let kind = self.ptr.as_ref().kind;
-            if kind == CTOR {
+            if is_ctor(kind) {
                 let mut o: Obj<F> = Obj { ptr: self.ptr.cast::<Header>(), _fields: PhantomData };
                 o.free();
                 std::mem::forget(o);
@@ -854,7 +933,7 @@ mod tests {
     fn sharing_and_changing() {
         let mut a = Obj::new(Info::new(1, 5), 2, 3, |i| Rc::new(i));
         {
-            let (info, fs, s) = a.get_mut().unwrap();
+            let (mut info, fs, s) = a.get_mut().unwrap();
             info.set_tag(4);
             fs[1] = Rc::new(9);
             s[2] = 7;
@@ -879,8 +958,8 @@ mod tests {
     fn empty_and_large() {
         let o: Obj<u64> = Obj::new(Info::new(0, 0), 0, 0, |_| 0);
         assert!(o.is_empty() && o.scalars().is_empty());
-        let o = Obj::new(Info::new(0, 1), 1000, 100, |i| vec![i]);
-        assert_eq!(o.fields()[999], vec![999]);
+        let o = Obj::new(Info::new(0, 1), 255, 100, |i| vec![i]);
+        assert_eq!(o.fields()[254], vec![254]);
         assert_eq!(o.scalars().len(), 100);
     }
 
